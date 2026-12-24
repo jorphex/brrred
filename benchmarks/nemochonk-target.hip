@@ -46,6 +46,15 @@ int env_int(const char *name, int fallback) {
     return out;
 }
 
+float env_float(const char *name, float fallback) {
+    const char *value = std::getenv(name);
+    if (!value || !*value) return fallback;
+    char *end = nullptr;
+    const float out = std::strtof(value, &end);
+    control::require(end && *end == '\0' && std::isfinite(out), "NemoChonk float setting");
+    return out;
+}
+
 int reply_limit(const char *value) {
     if (!value) return 16384;
     int limit = 0;
@@ -133,7 +142,11 @@ int run_production_impl(const std::string &model_path, const std::string &mtp_pa
         return 31653888ull * (1 + uint64_t(n_cps)) + 10240ull * uint64_t(toks);
     };
 
-    EngineT engine(model_path, mtp_path);
+    const char *lora_env = std::getenv("ENGINE_NEMOCHONK_LORA");
+    const std::string lora_path = lora_env ? lora_env : "";
+    const float lora_scale = env_float("ENGINE_NEMOCHONK_LORA_SCALE", 1.f);
+
+    EngineT engine(model_path, mtp_path, lora_path, lora_scale);
     engine::hip::check(hipDeviceSynchronize());
     engine::hip::check(engine::hip::cleanup_status);
     control::quiet();
@@ -396,13 +409,14 @@ int run_production(const std::string &model_path, const std::string &mtp_path) {
 
 template<class EngineT>
 int run_cli_impl(const std::string &model_path, const std::string &mtp_path,
+                 const std::string &lora_path, float lora_scale,
                  const std::vector<std::pair<std::string, std::vector<int>>> &cases,
                  int gen_tokens, int show_top, const char *mode_name) {
     const auto t_load0 = Clock::now();
-    EngineT engine(model_path, mtp_path);
+    EngineT engine(model_path, mtp_path, lora_path, lora_scale);
     const double load_s = std::chrono::duration<double>(Clock::now() - t_load0).count();
-    printf("Loaded NemoChonk 95B MXFP4%s (%s) across 3 GPUs in %.2f s\n",
-           engine.has_mtp() ? " + MTP blk.40" : "", mode_name, load_s);
+    printf("Loaded NemoChonk 95B MXFP4%s%s (%s) across 3 GPUs in %.2f s\n",
+           engine.has_mtp() ? " + MTP blk.40" : "", lora_path.empty() ? "" : " + LoRA", mode_name, load_s);
     fflush(stdout);
 
     for (const auto &[label, prompt] : cases) {
@@ -507,11 +521,12 @@ int main(int argc, char **argv) {
         return run_production(model_path, mtp_path);
     }
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <model.gguf> [--mtp mtp.gguf] [--pp] [--prompt-ids 1,2,...] [--prompt-file path]... [--gen N] [--top-k K]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <model.gguf> [--mtp mtp.gguf] [--lora lora.gguf] [--lora-scale S] [--pp] [--prompt-ids 1,2,...] [--prompt-file path]... [--gen N] [--top-k K]\n", argv[0]);
         return 1;
     }
     const std::string model_path = argv[1];
-    std::string mtp_path;
+    std::string mtp_path, lora_path;
+    float lora_scale = 1.f;
     std::vector<std::pair<std::string, std::vector<int>>> cases;
     int gen_tokens = 64;
     int show_top = 0;
@@ -525,6 +540,8 @@ int main(int argc, char **argv) {
             cases.push_back({p, load_ids_file(p)});
         }
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+        else if (a == "--lora" && i + 1 < argc) lora_path = argv[++i];
+        else if (a == "--lora-scale" && i + 1 < argc) lora_scale = std::stof(argv[++i]);
         else if (a == "--pp") force_pp = true;
         else if (a == "--gen" && i + 1 < argc) gen_tokens = std::stoi(argv[++i]);
         else if (a == "--top-k" && i + 1 < argc) show_top = std::stoi(argv[++i]);
@@ -533,6 +550,6 @@ int main(int argc, char **argv) {
         cases.push_back({"default", {1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 14603, 1460, 1032, 1050, 1677, 1032, 1050, 1063, 110870, 1724, 3756, 1327, 3824, 1046, 4}});
     }
 
-    if (use_tp3(force_pp)) return run_cli_impl<NemoChonkTpEngine>(model_path, mtp_path, cases, gen_tokens, show_top, "TP=3");
-    return run_cli_impl<NemoChonkEngine>(model_path, mtp_path, cases, gen_tokens, show_top, "PP=3");
+    if (use_tp3(force_pp)) return run_cli_impl<NemoChonkTpEngine>(model_path, mtp_path, lora_path, lora_scale, cases, gen_tokens, show_top, "TP=3");
+    return run_cli_impl<NemoChonkEngine>(model_path, mtp_path, lora_path, lora_scale, cases, gen_tokens, show_top, "PP=3");
 }

@@ -80,6 +80,8 @@ Run `python3 -B -m src.serve <family> <model> [flags]`.
 | `--binary PATH` | All | Path to the compiled native HIP executable. Defaults to `build-prod/engine-<family>-target` (`engine-glimmer-long` for Glimmer). |
 | `--supervisor PATH` | All | Custom supervisor executable. Defaults to `src/supervisor.py`. |
 | `--draft PATH` | All | Path to the matching MTP (`nemochonk`) or DFlash2 (`glimmer`, `swift`) GGUF file. |
+| `--lora PATH` | NemoChonk | Path to a GGUF v3 LoRA adapter file (`F16` or `F32`, applied at runtime on both TP=3 and PP=3). |
+| `--lora-scale FLOAT` | NemoChonk | Multiplier applied on top of `adapter.lora.alpha / rank`. Default is `1.0`. |
 | `--serve-production` | All | Enables 262,144-token production serving. Enabled by default when `--supervisor` is omitted. |
 | `--gpus BDF[,BDF...]` | All | Comma-separated PCI addresses, primary GPU first. Auto-discovered from `/sys/bus/pci/devices` when `--supervisor` is omitted. |
 | `--host ADDR` | All | TCP bind address. Default is `127.0.0.1`. |

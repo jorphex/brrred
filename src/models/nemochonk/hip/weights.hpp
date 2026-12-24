@@ -27,6 +27,8 @@ private:
     int fd = -1;
     uint64_t file_size = 0;
     std::map<std::string, Entry> entries;
+    std::map<std::string, float> meta_f32;
+    std::map<std::string, std::string> meta_str;
     std::vector<char> staging;
 
     static void read_exact(int f, uint64_t off, void *dst, size_t n) {
@@ -128,6 +130,10 @@ public:
             const uint32_t type = c.read<uint32_t>();
             if (key == "general.alignment" && type == 4) {
                 alignment = c.read<uint32_t>();
+            } else if (type == 6 && key == "adapter.lora.alpha") {
+                meta_f32[key] = c.read<float>();
+            } else if (type == 8 && (key == "general.type" || key == "general.architecture" || key == "adapter.type")) {
+                meta_str[key] = c.str();
             } else {
                 c.skip_value(type);
             }
@@ -165,6 +171,42 @@ public:
     }
 
     bool has(const std::string &name) const { return entries.count(name) != 0; }
+
+    std::string get_str(const std::string &key, const std::string &fallback = "") const {
+        const auto it = meta_str.find(key);
+        return it == meta_str.end() ? fallback : it->second;
+    }
+
+    float get_f32(const std::string &key, float fallback) const {
+        const auto it = meta_f32.find(key);
+        return it == meta_f32.end() ? fallback : it->second;
+    }
+
+    std::vector<std::string> tensor_names() const {
+        std::vector<std::string> names;
+        names.reserve(entries.size());
+        for (const auto &kv : entries) names.push_back(kv.first);
+        return names;
+    }
+
+    void read_f32_tensor(const std::string &name, std::vector<float> &out, std::vector<uint64_t> &dims) const {
+        const auto it = entries.find(name);
+        if (it == entries.end()) throw std::runtime_error("Missing GGUF tensor: " + name);
+        const auto &e = it->second;
+        dims = e.dims;
+        uint64_t elems = 1;
+        for (uint64_t d : dims) elems *= d;
+        out.resize(size_t(elems));
+        if (e.kind == 0) {
+            read_exact(fd, e.offset, out.data(), size_t(elems) * sizeof(float));
+        } else if (e.kind == 1) {
+            std::vector<_Float16> tmp(static_cast<size_t>(elems));
+            read_exact(fd, e.offset, tmp.data(), static_cast<size_t>(elems) * sizeof(_Float16));
+            for (size_t i = 0; i < static_cast<size_t>(elems); ++i) out[i] = float(tmp[i]);
+        } else {
+            throw std::runtime_error("LoRA tensor must be F32 or F16: " + name);
+        }
+    }
 
     template<class T>
     void upload(const engine::hip::Stream &s, engine::hip::Buffer<T> &dst,

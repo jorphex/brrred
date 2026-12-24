@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels.cuh"
+#include "lora.hpp"
 #include "weights.hpp"
 
 #include <algorithm>
@@ -75,6 +76,7 @@ struct PartitionScratch {
     Buffer<Activation> moe_mid_q{size_t(max_batch) * n_active * (moe_inner / 32)};
     Buffer<float> moe_down{size_t(max_batch) * n_active * moe_latent};
     Buffer<float> moe_routed_out{size_t(max_batch) * n_embd};
+    Buffer<float> lora_mid{size_t(max_batch) * max_lora_rank};
 };
 
 struct SsmWeights {
@@ -155,8 +157,10 @@ struct Block {
     std::unique_ptr<Buffer<uint16_t>> hc_ffn_mix;
     std::unique_ptr<DenseFfnWeights> dense;
     std::unique_ptr<MoeWeights> moe;
+    std::unique_ptr<LoraPair> lora_wq, lora_wk, lora_wv, lora_wo;
+    std::unique_ptr<LoraPair> lora_up, lora_down, lora_latent_down, lora_latent_up, lora_up_shexp, lora_down_shexp;
 
-    void load(const Stream &s, Weights &w, int il) {
+    void load(const Stream &s, Weights &w, int il, LoraAdapter *lora = nullptr) {
         index = il;
         const std::string p = "blk." + std::to_string(il) + ".";
         w.upload(s, attn_norm, p + "attn_norm.weight", 0);
@@ -177,6 +181,12 @@ struct Block {
             w.upload(s, attn->idx_k_norm_b, p + "indexer.k_norm.bias", 0);
             w.upload(s, attn->idx_q_norm, p + "indexer.q_norm.weight", 0);
             w.upload(s, attn->idx_q_norm_b, p + "indexer.q_norm.bias", 0);
+            if (lora) {
+                lora_wq = lora->load_pair(s, p + "attn_q.weight", n_embd, attn_heads * attn_head_dim);
+                lora_wk = lora->load_pair(s, p + "attn_k.weight", n_embd, attn_head_dim);
+                lora_wv = lora->load_pair(s, p + "attn_v.weight", n_embd, attn_head_dim);
+                lora_wo = lora->load_pair(s, p + "attn_output.weight", attn_heads * attn_head_dim, n_embd);
+            }
         } else {
             ssm = std::make_unique<SsmWeights>();
             w.upload(s, ssm->wq, p + "attn_q.weight", 8);
@@ -190,6 +200,9 @@ struct Block {
             w.upload(s, ssm->ssm_a, p + "ssm_a.weight", 0);
             w.upload(s, ssm->ssm_dt_b, p + "ssm_dt.bias", 0);
             w.upload(s, ssm->ssm_norm, p + "ssm_norm.weight", 0);
+            if (lora) {
+                lora_wo = lora->load_pair(s, p + "attn_output.weight", ssm_inner, n_embd);
+            }
         }
 
         if (!is_no_ffn_layer(il)) {
@@ -205,6 +218,10 @@ struct Block {
                 dense = std::make_unique<DenseFfnWeights>();
                 w.upload(s, dense->up, p + "ffn_up.weight", 8);
                 w.upload(s, dense->down, p + "ffn_down.weight", 8);
+                if (lora) {
+                    lora_up = lora->load_pair(s, p + "ffn_up.weight", n_embd, dense_inner);
+                    lora_down = lora->load_pair(s, p + "ffn_down.weight", dense_inner, n_embd);
+                }
             } else {
                 moe = std::make_unique<MoeWeights>();
                 w.upload(s, moe->hc_moe_read, p + "hc_moe_read.weight", 0);
@@ -218,6 +235,12 @@ struct Block {
                 w.upload(s, moe->down_exps, p + "ffn_down_exps.weight", 39);
                 w.upload(s, moe->up_shexp, p + "ffn_up_shexp.weight", 8);
                 w.upload(s, moe->down_shexp, p + "ffn_down_shexp.weight", 8);
+                if (lora) {
+                    lora_latent_down = lora->load_pair(s, p + "ffn_latent_down.weight", n_embd, moe_latent);
+                    lora_latent_up = lora->load_pair(s, p + "ffn_latent_up.weight", moe_latent, n_embd);
+                    lora_up_shexp = lora->load_pair(s, p + "ffn_up_shexp.weight", n_embd, moe_inner);
+                    lora_down_shexp = lora->load_pair(s, p + "ffn_down_shexp.weight", moe_inner, n_embd);
+                }
             }
         }
     }
@@ -337,10 +360,14 @@ struct Block {
                 sc.ssm_core.data(), sc.ssm_gate.data(), ssm->ssm_norm.data(), sc.act_inner.data());
             engine::hip::check(hipGetLastError());
             run_q8<ssm_inner, n_embd>(s, ssm->wo.data(), sc.act_inner.data(), sc.branch_out.data(), n);
+            apply_lora(s, lora_wo.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.branch_out.data(), n);
         } else {
             run_q8<n_embd, attn_heads * attn_head_dim>(s, attn->wq.data(), sc.act_embd.data(), sc.attn_q.data(), n);
+            apply_lora(s, lora_wq.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.attn_q.data(), n);
             run_q8<n_embd, attn_head_dim>(s, attn->wk.data(), sc.act_embd.data(), sc.attn_k.data(), n);
+            apply_lora(s, lora_wk.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.attn_k.data(), n);
             run_q8<n_embd, attn_head_dim>(s, attn->wv.data(), sc.act_embd.data(), sc.attn_v.data(), n);
+            apply_lora(s, lora_wv.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.attn_v.data(), n);
             kv_append_f16<<<n, attn_head_dim, 0, s>>>(
                 sc.attn_k.data(), sc.attn_v.data(), attn->k_cache.data(), attn->v_cache.data(), d_pos);
             engine::hip::check(hipGetLastError());
@@ -381,6 +408,7 @@ struct Block {
                 sc.idx_scores.data(), d_pos, sc.act_inner.data());
             engine::hip::check(hipGetLastError());
             run_q8<attn_heads * attn_head_dim, n_embd>(s, attn->wo.data(), sc.act_inner.data(), sc.branch_out.data(), n);
+            apply_lora(s, lora_wo.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.branch_out.data(), n);
         }
 
         hc_write_mix<<<dim3((n_embd + 255) / 256, n), 256, 0, s>>>(
@@ -394,15 +422,19 @@ struct Block {
         engine::hip::check(hipGetLastError());
         if (dense) {
             run_q8<n_embd, dense_inner>(s, dense->up.data(), sc.act_embd.data(), sc.dense_mid.data(), n);
+            apply_lora(s, lora_up.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n);
             activate_and_pack_q8<<<n * dense_inner / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
             engine::hip::check(hipGetLastError());
             run_q8<dense_inner, n_embd>(s, dense->down.data(), sc.act_inner.data(), sc.ffn_out.data(), n);
+            apply_lora(s, lora_down.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.ffn_out.data(), n);
         } else {
             // Shared FFN on post-attention norm_x
             run_q8<n_embd, moe_inner>(s, moe->up_shexp.data(), sc.act_embd.data(), sc.dense_mid.data(), n);
+            apply_lora(s, lora_up_shexp.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n);
             activate_and_pack_q8<<<n * moe_inner / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
             engine::hip::check(hipGetLastError());
             run_q8<moe_inner, n_embd>(s, moe->down_shexp.data(), sc.act_inner.data(), sc.ffn_out.data(), n);
+            apply_lora(s, lora_down_shexp.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.ffn_out.data(), n);
 
             // Routed Latent MoE on pre-attention shortcut_x
             if (n % 16 == 0) {
@@ -418,6 +450,7 @@ struct Block {
             engine::hip::check(hipGetLastError());
 
             run_q8<n_embd, moe_latent>(s, moe->latent_down.data(), sc.act_shortcut.data(), sc.moe_latent_in.data(), n);
+            apply_lora(s, lora_latent_down.get(), sc.act_shortcut.data(), sc.lora_mid.data(), sc.moe_latent_in.data(), n);
             pack_q8_kernel<<<n * moe_latent / 256, 256, 0, s>>>(sc.moe_latent_in.data(), sc.moe_latent_q.data());
             engine::hip::check(hipGetLastError());
 
@@ -464,6 +497,7 @@ struct Block {
                 sc.moe_down.data(), sc.moe_weights.data(), moe->routed_norm.data(), sc.moe_latent_q.data());
             engine::hip::check(hipGetLastError());
             run_q8<moe_latent, n_embd>(s, moe->latent_up.data(), sc.moe_latent_q.data(), sc.moe_routed_out.data(), n);
+            apply_lora(s, lora_latent_up.get(), sc.moe_latent_q.data(), sc.lora_mid.data(), sc.moe_routed_out.data(), n);
             add_vec<<<(n * n_embd + 255) / 256, 256, 0, s>>>(sc.ffn_out.data(), sc.moe_routed_out.data(), n * n_embd);
             engine::hip::check(hipGetLastError());
         }
@@ -487,13 +521,13 @@ class Partition {
     } decode_graphs[3][2]; // [n-1 for n in 1..3][sparse_attn]
 
 public:
-    Partition(int device, int first_layer, int end_layer, Weights &w)
+    Partition(int device, int first_layer, int end_layer, Weights &w, LoraAdapter *lora = nullptr)
         : dev_id(device), stream(device) {
         ScopedDevice guard(dev_id);
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_pos), sizeof(Position), hipHostMallocPortable));
         for (int il = first_layer; il < end_layer; ++il) {
             auto blk = std::make_unique<Block>();
-            blk->load(stream, w, il);
+            blk->load(stream, w, il, lora);
             blocks.push_back(std::move(blk));
         }
     }
@@ -986,7 +1020,8 @@ class NemoChonkEngine {
     int pos = 0, mtp_pos = 0;
 
 public:
-    explicit NemoChonkEngine(const std::string &gguf_path, const std::string &mtp_path = "") {
+    explicit NemoChonkEngine(const std::string &gguf_path, const std::string &mtp_path = "",
+                             const std::string &lora_path = "", float lora_scale = 1.f) {
         int ndev = 0;
         engine::hip::check(hipGetDeviceCount(&ndev));
         if (ndev < 3) throw std::runtime_error("NemoChonk requires 3 visible GPUs");
@@ -994,11 +1029,14 @@ public:
         // Balanced 10 / 9 / 9 MoE split loaded in parallel across 3 host threads (~2.5x faster cold load):
         // GPU 0: blk.0..14 (10 MoE), GPU 1: blk.15..26 (9 MoE), GPU 2: blk.27..39 (9 MoE) + Head + MTP
         std::exception_ptr errs[3]{};
+        std::set<std::string> matched[3];
         std::thread t0([&] {
             try {
                 ScopedDevice d0(0);
                 Weights w0(gguf_path);
-                parts[0] = std::make_unique<Partition>(0, 0, 15, w0);
+                std::unique_ptr<LoraAdapter> lora = lora_path.empty() ? nullptr : std::make_unique<LoraAdapter>(lora_path, lora_scale);
+                parts[0] = std::make_unique<Partition>(0, 0, 15, w0, lora.get());
+                if (lora) matched[0] = lora->matched_names();
                 token_embd = std::make_unique<Buffer<Weight>>(size_t(n_vocab) * (n_embd / 32));
                 d_ids = std::make_unique<Buffer<int>>(max_batch);
                 w0.upload(parts[0]->get_stream(), *token_embd, "token_embd.weight", 8);
@@ -1013,14 +1051,18 @@ public:
             try {
                 ScopedDevice d1(1);
                 Weights w1(gguf_path);
-                parts[1] = std::make_unique<Partition>(1, 15, 27, w1);
+                std::unique_ptr<LoraAdapter> lora = lora_path.empty() ? nullptr : std::make_unique<LoraAdapter>(lora_path, lora_scale);
+                parts[1] = std::make_unique<Partition>(1, 15, 27, w1, lora.get());
+                if (lora) matched[1] = lora->matched_names();
             } catch (...) { errs[1] = std::current_exception(); }
         });
         std::thread t2([&] {
             try {
                 ScopedDevice d2(2);
                 Weights w2(gguf_path);
-                parts[2] = std::make_unique<Partition>(2, 27, 40, w2);
+                std::unique_ptr<LoraAdapter> lora = lora_path.empty() ? nullptr : std::make_unique<LoraAdapter>(lora_path, lora_scale);
+                parts[2] = std::make_unique<Partition>(2, 27, 40, w2, lora.get());
+                if (lora) matched[2] = lora->matched_names();
                 head = std::make_unique<Head>();
                 head->load(parts[2]->get_stream(), w2);
                 if (!mtp_path.empty()) mtp = std::make_unique<MtpHead>(parts[2]->get_stream(), w2, &head->output, mtp_path);
@@ -1030,6 +1072,11 @@ public:
         t1.join();
         t2.join();
         for (int i = 0; i < 3; ++i) if (errs[i]) std::rethrow_exception(errs[i]);
+        if (!lora_path.empty()) {
+            std::set<std::string> all;
+            for (int i = 0; i < 3; ++i) all.insert(matched[i].begin(), matched[i].end());
+            LoraAdapter(lora_path, lora_scale).verify_matched_set(all);
+        }
         {
             ScopedDevice d0(0);
             engine::hip::check(hipEventCreateWithFlags(&ev01, hipEventDisableTiming));

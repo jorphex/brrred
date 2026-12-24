@@ -1,9 +1,14 @@
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from src.chat_model import ChatModel, ChatRequest
 from src.models.glimmer.channels import Delta
 from src.models.glimmer.frames import BLOCK, LENGTH, NEMO_TILE, NemoChonkProgress, decode_nemochonk, encode
 from src.models.nemochonk.chat import ARGS, END_THINK, EOS, FIRST_TEXT, THINK, TOOL_CALLS
+from src.serve import SupervisedModel
 
 
 class _FakeNemoTokenizer:
@@ -297,6 +302,33 @@ class NemoChonkProductionTest(unittest.TestCase):
         max_ids = [1000] * 262143
         wire = encode(ChatRequest(max_ids, 1, {"ids": max_ids, "limit": 1, "depth": 1}, True), "nemochonk")
         self.assertEqual(len(wire), MAX_BODY)
+
+    def test_lora_cli_plumbing(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe = root / "exe"
+            exe.write_text("#!/bin/sh\n")
+            exe.chmod(0o755)
+            lora = root / "adapter.gguf"
+            lora.write_bytes(b"GGUF")
+            with patch("src.serve.nemochonk_target", return_value=("", {})), \
+                 patch("src.serve.NemoChonkTokenizer", return_value=SimpleNamespace(max_bytes=0)), \
+                 patch("src.models.glimmer.client.Production") as prod:
+                SupervisedModel(
+                    "nemochonk", exe, exe, exe, None,
+                    gpus="0000:01:00.0,0000:02:00.0,0000:03:00.0",
+                    production=True, lora=lora, lora_scale=0.75,
+                )
+            cmd = prod.call_args.args[0]
+            self.assertIn("--lora", cmd)
+            self.assertEqual(cmd[cmd.index("--lora") + 1], str(lora))
+            self.assertIn("--lora-scale", cmd)
+            self.assertEqual(cmd[cmd.index("--lora-scale") + 1], "0.75")
+            with self.assertRaises(ValueError):
+                SupervisedModel(
+                    "glimmer", exe, exe, exe, exe,
+                    gpus="0000:01:00.0", production=True, lora=lora,
+                )
 
 
 if __name__ == "__main__":

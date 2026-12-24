@@ -249,13 +249,14 @@ class SupervisedModel(ChatModel):
                  prefill_chunk=None, swift_context=None, resident=False, reuse_prefix=False,
                  mirror=False, mirror_three=False, gpus=None, production=False, max_output_tokens=None,
                  checkpoint_step=0, cache_slots=1, cache_generated=False, sample_depth=None,
-                 cache_ram_gb=0):
+                 cache_ram_gb=0, lora=None, lora_scale=1.0):
         self.production = production
         swift_production = production and family == "swift"
         nemochonk_production = production and family == "nemochonk"
         check(family != "nemochonk" or production, "NemoChonk requires production mode")
         check(type(cache_ram_gb) is int and 0 <= cache_ram_gb <= 64 and (not cache_ram_gb or nemochonk_production),
               "cache RAM budget requires NemoChonk production mode (0..64 GiB)")
+        check(lora is None or nemochonk_production, "--lora requires NemoChonk production mode")
         check(sample_depth is None or production and family == "glimmer" and
               type(sample_depth) is int and sample_depth in SAMPLE_DEPTHS,
               "sample depth requires Glimmer production mode and a value in 4..7")
@@ -355,6 +356,10 @@ class SupervisedModel(ChatModel):
                 self.command.append("--cache-generated")
             if cache_ram_gb:
                 self.command.extend(["--cache-ram-gb", str(cache_ram_gb)])
+            if lora is not None:
+                self.command.extend(["--lora", str(lora)])
+                if lora_scale != 1.0:
+                    self.command.extend(["--lora-scale", str(lora_scale)])
             self.session = Production(self.command, self.files, family=family, cache_generated=cache_generated)
             return
         if prefill_chunk == 128:
@@ -433,6 +438,9 @@ def main(argv=None):
     model_group.add_argument("family", choices=MODELS, help="model family")
     model_group.add_argument("model", type=Path, help="target GGUF file (first shard for Swift)")
     model_group.add_argument("--draft", type=Path, help="matching MTP or DFlash2 draft GGUF")
+    model_group.add_argument("--lora", type=Path, help="GGUF LoRA adapter file (NemoChonk production)")
+    model_group.add_argument("--lora-scale", type=float, default=1.0,
+                             help="LoRA multiplier scale (default 1.0)")
     model_group.add_argument("--gpus", action="append", metavar="BDF[,BDF...]",
                              help="comma-separated PCI addresses, primary GPU first (auto-discovered by default)")
     model_group.add_argument("--binary", type=Path,
@@ -537,6 +545,10 @@ def main(argv=None):
         parser.error("--cache-generated requires --serve-production")
     if args.cache_ram_gb and (not nemochonk_production or not 0 <= args.cache_ram_gb <= 64):
         parser.error("--cache-ram-gb requires NemoChonk --serve-production and a value in 0..64")
+    if args.lora is not None and not nemochonk_production:
+        parser.error("--lora requires NemoChonk --serve-production")
+    if args.lora is not None and not args.lora.is_file():
+        parser.error(f"--lora file not found: {args.lora}")
     if args.queue_size < 0:
         parser.error("--queue-size must be nonnegative")
     if not _valid_prefill(args.family, args.prefill_chunk, args.swift_context):
@@ -570,7 +582,9 @@ def main(argv=None):
                             production=args.serve_production, max_output_tokens=args.max_output_tokens,
                             checkpoint_step=args.checkpoint_step or 0, cache_slots=args.cache_slots or 1,
                             cache_generated=args.cache_generated, sample_depth=args.sample_depth,
-                            cache_ram_gb=args.cache_ram_gb)
+                            cache_ram_gb=args.cache_ram_gb,
+                            lora=args.lora.absolute() if args.lora else None,
+                            lora_scale=args.lora_scale)
 
     shutdown_error = None
 

@@ -201,7 +201,8 @@ def _worker(argv, env, log, child_sock):
 
 
 def serve_production(family, control, binary, model, draft, gpus, maximum, *,
-                     second=None, checkpoint_step=0, cache_slots=1, cache_generated=False, cache_ram_gb=0):
+                     second=None, checkpoint_step=0, cache_slots=1, cache_generated=False, cache_ram_gb=0,
+                     lora=None, lora_scale=1.0):
     require(family in ("glimmer", "swift", "nemochonk"), "unsupported production family")
     require(1 <= maximum < WIDE_CONTEXT, "invalid production reply ceiling")
     require(checkpoint_step in CHECKPOINT_STEPS, "invalid checkpoint step")
@@ -230,6 +231,9 @@ def serve_production(family, control, binary, model, draft, gpus, maximum, *,
             env[f"{prefix}_CACHE_GENERATED"] = "1"
         if family == "nemochonk" and cache_ram_gb > 0:
             env["ENGINE_NEMOCHONK_CACHE_RAM_GB"] = str(cache_ram_gb)
+        if family == "nemochonk" and lora is not None:
+            env["ENGINE_NEMOCHONK_LORA"] = str(lora)
+            env["ENGINE_NEMOCHONK_LORA_SCALE"] = str(lora_scale)
 
     args = [str(binary), "--serve-production", str(model),
             *([str(second)] if second else []), *([str(draft)] if draft else [])]
@@ -370,6 +374,8 @@ def main(argv):
     parser.add_argument("--cache-slots", type=int, default=1)
     parser.add_argument("--cache-generated", action="store_true")
     parser.add_argument("--cache-ram-gb", type=int, default=0)
+    parser.add_argument("--lora", type=Path)
+    parser.add_argument("--lora-scale", type=float, default=1.0)
     args = parser.parse_args(argv)
 
     family = args.mode.removesuffix("-production")
@@ -393,6 +399,7 @@ def main(argv):
             family, channel, binary, model, draft, args.gpus, args.max_output_tokens,
             second=second, checkpoint_step=args.checkpoint_step, cache_slots=args.cache_slots,
             cache_generated=args.cache_generated, cache_ram_gb=args.cache_ram_gb,
+            lora=args.lora, lora_scale=args.lora_scale,
         )
 
 

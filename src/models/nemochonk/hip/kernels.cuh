@@ -214,6 +214,41 @@ static __global__ void add_vec(float *__restrict__ dst, const float *__restrict_
     if (i < total) dst[i] += src[i];
 }
 
+// ---------------- LoRA Adapter Kernels (y += scale * B @ (A @ dequant(x_q))) ----------------
+
+static __global__ void lora_a_q8(const Activation *__restrict__ x_q, const float *__restrict__ a,
+                                 float *__restrict__ mid, int in_dim, int rank) {
+    const int rk = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
+    const Activation *xt = x_q + size_t(t) * (in_dim / 32);
+    const float *ar = a + size_t(rk) * in_dim;
+    float acc = 0.f;
+    for (int i = tid; i < in_dim; i += 256) {
+        const Activation &blk = xt[i >> 5];
+        const float xv = float(blk.data.d) * float(blk.qs[i & 31]);
+        acc = fmaf(ar[i], xv, acc);
+    }
+    __shared__ float waves[8];
+    acc = sum32(acc);
+    if (!(tid & 31)) waves[tid >> 5] = acc;
+    __syncthreads();
+    if (tid < 32) {
+        const float tot = sum32(tid < 8 ? waves[tid] : 0.f);
+        if (!tid) mid[size_t(t) * rank + rk] = tot;
+    }
+}
+
+static __global__ void lora_b_add(const float *__restrict__ mid, const float *__restrict__ b,
+                                  float *__restrict__ out, int out_dim, int rank, float scale) {
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    const int t = blockIdx.y;
+    if (d >= out_dim) return;
+    const float *mt = mid + size_t(t) * rank;
+    const float *bd = b + size_t(d) * rank;
+    float acc = 0.f;
+    for (int rk = 0; rk < rank; ++rk) acc = fmaf(bd[rk], mt[rk], acc);
+    out[size_t(t) * out_dim + d] += scale * acc;
+}
+
 // ---------------- Q8_0 Dense Projections (Decode GEMV + Prefill INT8 WMMA) ----------------
 
 template<int Width, int Height>
