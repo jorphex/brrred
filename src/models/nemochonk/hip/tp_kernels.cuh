@@ -1,0 +1,822 @@
+#pragma once
+
+#include "models/nemochonk/hip/kernels.cuh"
+
+namespace engine::nemochonk::hip {
+
+constexpr int tp_ssm_heads = ssm_heads / 3;       // 8
+constexpr int tp_ssm_inner = ssm_inner / 3;       // 512
+constexpr int tp_ssm_channels = ssm_channels / 3; // 5632
+constexpr int tp_ssm_gate_off = tp_ssm_channels;                                   // 5632
+constexpr int tp_ssm_alpha_off = tp_ssm_gate_off + tp_ssm_inner;                   // 6144
+constexpr int tp_ssm_beta_off = tp_ssm_alpha_off + tp_ssm_heads;                   // 6152
+constexpr int tp_ssm_proj_raw = tp_ssm_beta_off + tp_ssm_heads * ssm_r;            // 6176
+constexpr int tp_ssm_proj_dim = (tp_ssm_proj_raw + 63) & ~63;                      // 6208 (97 * 64)
+constexpr int tp_dense_inner = dense_inner / 3;   // 4096
+constexpr int tp_max_batch = 1024;                // 2x MoE tokens/expert & half P2P syncs vs 512
+
+constexpr int ep_start[3] = {0, 171, 342};
+constexpr int ep_count[3] = {171, 171, 170};
+
+constexpr int tp_vocab_off[3] = {0, 87392, 174784};
+constexpr int tp_vocab_cnt[3] = {87392, 87392, 87360};
+
+static __global__ void p2p_copy(float *__restrict__ dst, const float *__restrict__ src, int total) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < total) dst[i] = src[i];
+}
+
+// Dual pre-attention hc_read_norm: reads streams once and produces both attn norm_x/act_embd and MoE shortcut_x/act_shortcut.
+static __global__ void tp_hc_read_norm_dual(const float *__restrict__ streams,
+                                            const float *__restrict__ w1, const float *__restrict__ g1,
+                                            float *__restrict__ out1, Activation *__restrict__ pack1,
+                                            const float *__restrict__ w2, const float *__restrict__ g2,
+                                            float *__restrict__ out2, Activation *__restrict__ pack2) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float w10 = w1[0], w11 = w1[1], w12 = w1[2];
+    const float w20 = w2[0], w21 = w2[1], w22 = w2[2];
+    const float *s0 = streams + size_t(t) * n_streams * n_embd;
+    const float *s1 = s0 + n_embd;
+    const float *s2 = s1 + n_embd;
+    float sq1 = 0.f, sq2 = 0.f;
+    for (int d = tid; d < n_embd; d += 256) {
+        const float a = s0[d], b = s1[d], c = s2[d];
+        const float v1 = w10 * a + w11 * b + w12 * c;
+        const float v2 = w20 * a + w21 * b + w22 * c;
+        sq1 = fmaf(v1, v1, sq1);
+        sq2 = fmaf(v2, v2, sq2);
+    }
+    __shared__ float wv1[8], wv2[8];
+    sq1 = sum32(sq1);
+    sq2 = sum32(sq2);
+    if (!(tid & 31)) { wv1[tid >> 5] = sq1; wv2[tid >> 5] = sq2; }
+    __syncthreads();
+    if (tid < 32) {
+        const float t1 = sum32(tid < 8 ? wv1[tid] : 0.f);
+        const float t2 = sum32(tid < 8 ? wv2[tid] : 0.f);
+        if (!tid) {
+            wv1[0] = rsqrtf(t1 / float(n_embd) + rms_eps);
+            wv2[0] = rsqrtf(t2 / float(n_embd) + rms_eps);
+        }
+    }
+    __syncthreads();
+    const float inv1 = wv1[0], inv2 = wv2[0];
+    float *o1 = out1 + size_t(t) * n_embd;
+    float *o2 = out2 + size_t(t) * n_embd;
+    Activation *p1 = pack1 + size_t(t) * (n_embd / 32);
+    Activation *p2 = pack2 + size_t(t) * (n_embd / 32);
+    for (int d = tid; d < n_embd; d += 256) {
+        const float a = s0[d], b = s1[d], c = s2[d];
+        const float v1 = (w10 * a + w11 * b + w12 * c) * inv1 * g1[d];
+        const float v2 = (w20 * a + w21 * b + w22 * c) * inv2 * g2[d];
+        o1[d] = v1;
+        o2[d] = v2;
+        pack_lane(v1, p1, d);
+        pack_lane(v2, p2, d);
+    }
+}
+
+// Fused hc_write_mix + hc_read_norm: writes mixed streams and computes norm_x/act_embd from registers (0 re-reads).
+static __global__ void tp_hc_write_mix_read_norm(float *__restrict__ streams,
+                                                 const uint16_t *__restrict__ mix_bf16,
+                                                 const float *__restrict__ w_write,
+                                                 const float *__restrict__ update,
+                                                 const float *__restrict__ w_read,
+                                                 const float *__restrict__ gamma,
+                                                 float *__restrict__ out,
+                                                 Activation *__restrict__ packed) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    float m[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) m[i] = bf16_to_f32(mix_bf16[i]);
+    const float ww0 = w_write[0], ww1 = w_write[1], ww2 = w_write[2];
+    const float wr0 = w_read[0], wr1 = w_read[1], wr2 = w_read[2];
+    float *s0 = streams + size_t(t) * n_streams * n_embd;
+    float *s1 = s0 + n_embd;
+    float *s2 = s1 + n_embd;
+    const float *u = update + size_t(t) * n_embd;
+    float rv[n_embd / 256];
+    float sq = 0.f;
+#pragma unroll
+    for (int i = 0; i < n_embd / 256; ++i) {
+        const int d = i * 256 + tid;
+        const float v0 = s0[d], v1 = s1[d], v2 = s2[d], ud = u[d];
+        const float n0 = m[0] * v0 + m[1] * v1 + m[2] * v2 + ww0 * ud;
+        const float n1 = m[3] * v0 + m[4] * v1 + m[5] * v2 + ww1 * ud;
+        const float n2 = m[6] * v0 + m[7] * v1 + m[8] * v2 + ww2 * ud;
+        s0[d] = n0;
+        s1[d] = n1;
+        s2[d] = n2;
+        const float v = wr0 * n0 + wr1 * n1 + wr2 * n2;
+        rv[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float waves[8];
+    sq = sum32(sq);
+    if (!(tid & 31)) waves[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 32) {
+        const float tot = sum32(tid < 8 ? waves[tid] : 0.f);
+        if (!tid) waves[0] = rsqrtf(tot / float(n_embd) + rms_eps);
+    }
+    __syncthreads();
+    const float inv = waves[0];
+    float *o = out + size_t(t) * n_embd;
+    Activation *p = packed + size_t(t) * (n_embd / 32);
+#pragma unroll
+    for (int i = 0; i < n_embd / 256; ++i) {
+        const int d = i * 256 + tid;
+        const float v = rv[i] * inv * gamma[d];
+        o[d] = v;
+        pack_lane(v, p, d);
+    }
+}
+
+// Fused add_vec + hc_write_mix for MoE finish (eliminates separate add_vec launch and ffn_out round-trip).
+static __global__ void tp_hc_write_mix_add2(float *__restrict__ streams, const uint16_t *__restrict__ mix_bf16,
+                                            const float *__restrict__ w, const float *__restrict__ u0,
+                                            const float *__restrict__ u1) {
+    const int t = blockIdx.y;
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    if (d >= n_embd) return;
+    float *s0 = streams + size_t(t) * n_streams * n_embd + d;
+    const float v0 = s0[0 * n_embd], v1 = s0[1 * n_embd], v2 = s0[2 * n_embd];
+    const float u = u0[size_t(t) * n_embd + d] + u1[size_t(t) * n_embd + d];
+    float m[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) m[i] = bf16_to_f32(mix_bf16[i]);
+    s0[0 * n_embd] = m[0] * v0 + m[1] * v1 + m[2] * v2 + w[0] * u;
+    s0[1 * n_embd] = m[3] * v0 + m[4] * v1 + m[5] * v2 + w[1] * u;
+    s0[2 * n_embd] = m[6] * v0 + m[7] * v1 + m[8] * v2 + w[2] * u;
+}
+
+// Fused direct-BAR-read 3-GPU all-reduce + hc_write_mix (eliminates branch_out/ffn_out round-trip in decode).
+static __global__ void p2p_sum3_hc_write_mix(float *__restrict__ streams, const uint16_t *__restrict__ mix_bf16,
+                                             const float *__restrict__ w,
+                                             const float *__restrict__ a, const float *__restrict__ b,
+                                             const float *__restrict__ c) {
+    const int t = blockIdx.y;
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    if (d >= n_embd) return;
+    float *s0 = streams + size_t(t) * n_streams * n_embd + d;
+    const float v0 = s0[0 * n_embd], v1 = s0[1 * n_embd], v2 = s0[2 * n_embd];
+    const size_t idx = size_t(t) * n_embd + d;
+    const float u = a[idx] + b[idx] + c[idx];
+    float m[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) m[i] = bf16_to_f32(mix_bf16[i]);
+    s0[0 * n_embd] = m[0] * v0 + m[1] * v1 + m[2] * v2 + w[0] * u;
+    s0[1 * n_embd] = m[3] * v0 + m[4] * v1 + m[5] * v2 + w[1] * u;
+    s0[2 * n_embd] = m[6] * v0 + m[7] * v1 + m[8] * v2 + w[2] * u;
+}
+
+// Fused direct-BAR-read 3-GPU MoE latent all-reduce + RMSNorm (768) + pack Q8_0 (eliminates moe_sum round-trip).
+static __global__ void p2p_moe_sum_norm_pack(const float *__restrict__ a, const float *__restrict__ b,
+                                             const float *__restrict__ c, const float *__restrict__ gamma,
+                                             Activation *__restrict__ out_q) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    float vals[3], sq = 0.f;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const size_t idx = size_t(t) * moe_latent + k * 256 + tid;
+        const float v = a[idx] + b[idx] + c[idx];
+        vals[k] = v;
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float waves[8];
+    sq = sum32(sq);
+    if (!(tid & 31)) waves[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 32) {
+        const float tot = sum32(tid < 8 ? waves[tid] : 0.f);
+        if (!tid) waves[0] = rsqrtf(tot / float(moe_latent) + rms_eps);
+    }
+    __syncthreads();
+    const float inv = waves[0];
+    Activation *dst = out_q + size_t(t) * (moe_latent / 32);
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int d = k * 256 + tid;
+        pack_lane(vals[k] * inv * gamma[d], dst, d);
+    }
+}
+
+static __global__ void tp_cast_f32_to_f16(const float *__restrict__ src, _Float16 *__restrict__ dst, int total) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < total) dst[i] = _Float16(src[i]);
+}
+
+static __global__ void tp_sum3_f16_to_f32(float *__restrict__ dst, const float *__restrict__ self,
+                                          const _Float16 *__restrict__ a, const _Float16 *__restrict__ b, int total) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < total) dst[i] = self[i] + float(a[i]) + float(b[i]);
+}
+
+static __global__ void tp_cast_f16_to_f32(const _Float16 *__restrict__ src, float *__restrict__ dst, int total) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < total) dst[i] = float(src[i]);
+}
+
+// Gather Q8_0 embeddings into streams[t][0..2][d] AND a compact 1-stream FP16 buffer for peer broadcast (6x smaller).
+static __global__ void tp_embed_gather_f16(const Weight *__restrict__ table, const int *__restrict__ ids,
+                                           float *__restrict__ streams, _Float16 *__restrict__ bcast_h) {
+    const int t = blockIdx.y;
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    const int tok = ids[t];
+    const Weight &blk = table[size_t(tok) * (n_embd / 32) + d / 32];
+    const _Float16 vh = _Float16(float(blk.d) * float(blk.qs[d & 31]));
+    const float v = float(vh);
+    bcast_h[size_t(t) * n_embd + d] = vh;
+    float *base = streams + size_t(t) * n_streams * n_embd + d;
+    base[0 * n_embd] = v;
+    base[1 * n_embd] = v;
+    base[2 * n_embd] = v;
+}
+
+// Replicate a single FP16 embedding vector across all 3 hyper-connection streams: streams[t][0..2][d].
+static __global__ void tp_embed_f16_to_streams(const _Float16 *__restrict__ src, float *__restrict__ streams, int n) {
+    const int t = blockIdx.y;
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    if (t >= n || d >= n_embd) return;
+    const float v = float(src[size_t(t) * n_embd + d]);
+    float *base = streams + size_t(t) * n_streams * n_embd + d;
+    base[0 * n_embd] = v;
+    base[1 * n_embd] = v;
+    base[2 * n_embd] = v;
+}
+
+// Q8_0 (Activation) compressed reduce-scatter: 36 B / 32 elems (-44% PCIe vs FP16).
+// Writes bit-identical dequantized FP32 to dst_chunk and packed Q8_0 to red_q.
+static __global__ void tp_rs_q8(float *__restrict__ dst_chunk, Activation *__restrict__ red_q,
+                                const float *__restrict__ self_chunk,
+                                const Activation *__restrict__ a, const Activation *__restrict__ b, int n_blocks) {
+    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (blk >= n_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const int i = blk * 32 + lane;
+    const float va = float(a[blk].data.d) * float(a[blk].qs[lane]);
+    const float vb = float(b[blk].data.d) * float(b[blk].qs[lane]);
+    const float sum = self_chunk[i] + va + vb;
+    pack_lane(sum, red_q + blk, lane);
+    dst_chunk[i] = float(red_q[blk].data.d) * float(red_q[blk].qs[lane]);
+}
+
+// Q8_0 all-gather unpack: dequantize both peer Q8_0 chunks into destination FP32 slices in one launch.
+static __global__ void tp_ag_q8_to_f32(float *__restrict__ dst_a, const Activation *__restrict__ src_a, int blk_a,
+                                       float *__restrict__ dst_b, const Activation *__restrict__ src_b, int blk_b) {
+    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (blk < blk_a) dst_a[blk * 32 + lane] = float(src_a[blk].data.d) * float(src_a[blk].qs[lane]);
+    if (blk < blk_b) dst_b[blk * 32 + lane] = float(src_b[blk].data.d) * float(src_b[blk].qs[lane]);
+}
+
+// Monotonic coherent 3-GPU spin-barrier for single-graph TP=3 decode (wrap-safe, zero hipEvent overhead).
+static __global__ void p2p_barrier(volatile uint32_t *flags, int rank, const uint32_t *d_base, uint32_t k) {
+    const uint32_t target = *d_base + k;
+    __threadfence_system();
+    flags[rank] = target;
+    __threadfence_system();
+    while (int32_t(flags[0] - target) < 0 || int32_t(flags[1] - target) < 0 || int32_t(flags[2] - target) < 0) {}
+}
+
+// ---------------- Local TP=3 SSM Kernels (8 heads, 5632 channels, 512 inner) ----------------
+
+static __global__ void tp_gdp_conv_silu(const float *__restrict__ proj, const float *__restrict__ conv_w,
+                                        float *__restrict__ conv_buf, float *__restrict__ snap_buf,
+                                        float *__restrict__ mixed, int count) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= tp_ssm_channels) return;
+    const float w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1],
+                w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
+    float b0 = conv_buf[0 * tp_ssm_channels + c];
+    float b1 = conv_buf[1 * tp_ssm_channels + c];
+    float b2 = conv_buf[2 * tp_ssm_channels + c];
+    for (int t = 0; t < count; ++t) {
+        const float x = proj[size_t(t) * tp_ssm_proj_dim + c];
+        const float acc = b0 * w0 + b1 * w1 + b2 * w2 + x * w3;
+        mixed[size_t(t) * tp_ssm_channels + c] = acc / (1.f + expf(-acc));
+        b0 = b1;
+        b1 = b2;
+        b2 = x;
+        if (snap_buf && t < 2) {
+            float *dst = snap_buf + size_t(t) * 3 * tp_ssm_channels;
+            dst[0 * tp_ssm_channels + c] = b0;
+            dst[1 * tp_ssm_channels + c] = b1;
+            dst[2 * tp_ssm_channels + c] = b2;
+        }
+    }
+    conv_buf[0 * tp_ssm_channels + c] = b0;
+    conv_buf[1 * tp_ssm_channels + c] = b1;
+    conv_buf[2 * tp_ssm_channels + c] = b2;
+}
+
+// Parallel-over-t prefill conv1d + SiLU (count >= 4).
+static __global__ void tp_gdp_conv_silu_prefill(const float *__restrict__ proj, const float *__restrict__ conv_w,
+                                                const float *__restrict__ conv_buf, float *__restrict__ mixed, int count) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= tp_ssm_channels) return;
+    const int t0 = blockIdx.y * 8;
+    const float w0 = conv_w[c * 4 + 0], w1 = conv_w[c * 4 + 1],
+                w2 = conv_w[c * 4 + 2], w3 = conv_w[c * 4 + 3];
+    auto get_x = [&](int t) -> float {
+        return t < 0 ? conv_buf[size_t(t + 3) * tp_ssm_channels + c]
+                     : proj[size_t(t) * tp_ssm_proj_dim + c];
+    };
+    float b0 = get_x(t0 - 3), b1 = get_x(t0 - 2), b2 = get_x(t0 - 1);
+    const int tend = t0 + 8 < count ? t0 + 8 : count;
+    for (int t = t0; t < tend; ++t) {
+        const float x = proj[size_t(t) * tp_ssm_proj_dim + c];
+        const float acc = b0 * w0 + b1 * w1 + b2 * w2 + x * w3;
+        mixed[size_t(t) * tp_ssm_channels + c] = acc / (1.f + expf(-acc));
+        b0 = b1;
+        b1 = b2;
+        b2 = x;
+    }
+}
+
+static __global__ void tp_gdp_conv_save(const float *__restrict__ proj, float *__restrict__ conv_buf, int count) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= tp_ssm_channels) return;
+    conv_buf[0 * tp_ssm_channels + c] = proj[size_t(count - 3) * tp_ssm_proj_dim + c];
+    conv_buf[1 * tp_ssm_channels + c] = proj[size_t(count - 2) * tp_ssm_proj_dim + c];
+    conv_buf[2 * tp_ssm_channels + c] = proj[size_t(count - 1) * tp_ssm_proj_dim + c];
+}
+
+static __global__ void tp_gdp_l2_norm(float *__restrict__ mixed) {
+    const int blk = blockIdx.x; // 0 .. (1 + ssm_r) * tp_ssm_heads - 1 = 31
+    const int t = blockIdx.y;
+    const int lane = threadIdx.x;
+    float *vec = mixed + size_t(t) * tp_ssm_channels + size_t(blk) * ssm_d_state;
+    float a[4], sq = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        a[i] = vec[lane * 4 + i];
+        sq = fmaf(a[i], a[i], sq);
+    }
+    const float inv = rsqrtf(sum32(sq) + 1e-6f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) vec[lane * 4 + i] = a[i] * inv;
+}
+
+// Barrier-free 1-wave-per-col float4 SSM recurrence (512 waves = 8 waves/CU, 1 float4/lane, 0 __syncthreads).
+static __global__ void tp_gdp_recur(const float *__restrict__ mixed, const float *__restrict__ proj,
+                                    const float *__restrict__ dt_bias, const float *__restrict__ ssm_a,
+                                    float *__restrict__ state, float *__restrict__ snap_state,
+                                    float *__restrict__ out, int count) {
+    const int h = blockIdx.y;                       // 0..7
+    const int col = blockIdx.x * 4 + threadIdx.y;   // 0..63
+    const int lane = threadIdx.x;                   // 0..31 (1 float4 = 4 state elems per lane)
+    const int base = (h * ssm_v_dim + col) * ssm_d_state + lane * 4;
+    float4 st = *reinterpret_cast<const float4 *>(state + base);
+
+    const float dtb = dt_bias[h];
+    const float a_val = ssm_a[h];
+    constexpr float q_scale = 0x1.6a09e6p-4f;
+
+    for (int t = 0; t < count; ++t) {
+        const float *mt = mixed + size_t(t) * tp_ssm_channels;
+        const float *pt = proj + size_t(t) * tp_ssm_proj_dim;
+        const float a_in = pt[tp_ssm_alpha_off + h] + dtb;
+        const float sp = a_in > 20.f ? a_in : __logf(1.f + __expf(a_in));
+        const float decay0 = __expf(sp * a_val);
+
+#pragma unroll
+        for (int m = 0; m < ssm_r; ++m) {
+            const float4 kv = *reinterpret_cast<const float4 *>(
+                mt + (tp_ssm_heads + m * tp_ssm_heads + h) * ssm_d_state + lane * 4);
+            const float dot = fmaf(st.x, kv.x, fmaf(st.y, kv.y, fmaf(st.z, kv.z, st.w * kv.w)));
+            const float v = mt[tp_ssm_heads * ssm_d_state * (1 + ssm_r) + (m * tp_ssm_heads + h) * ssm_v_dim + col];
+            const float beta = 1.f / (1.f + __expf(-pt[tp_ssm_beta_off + m * tp_ssm_heads + h]));
+            const float decay = (m == 0) ? decay0 : 1.f;
+            const float delta = fmaf(-decay, sum32(dot), v) * beta;
+            st.x = fmaf(decay, st.x, kv.x * delta);
+            st.y = fmaf(decay, st.y, kv.y * delta);
+            st.z = fmaf(decay, st.z, kv.z * delta);
+            st.w = fmaf(decay, st.w, kv.w * delta);
+            if (m == ssm_r - 1) {
+                const float4 qv = *reinterpret_cast<const float4 *>(mt + h * ssm_d_state + lane * 4);
+                const float y = fmaf(st.x, qv.x, fmaf(st.y, qv.y, fmaf(st.z, qv.z, st.w * qv.w)));
+                const float sum = sum32(y);
+                if (!lane) out[size_t(t) * tp_ssm_inner + h * ssm_v_dim + col] = sum * q_scale;
+            }
+        }
+        if (snap_state && t < 2) {
+            constexpr size_t st_stride = size_t(tp_ssm_heads) * ssm_v_dim * ssm_d_state;
+            *reinterpret_cast<float4 *>(snap_state + size_t(t) * st_stride + base) = st;
+        }
+    }
+    *reinterpret_cast<float4 *>(state + base) = st;
+}
+
+static __global__ void tp_gdp_gate_norm_pack(const float *__restrict__ core, const float *__restrict__ proj,
+                                             const float *__restrict__ norm_w, Activation *__restrict__ out_q) {
+    const int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x; // 64 threads = 1 head
+    const int idx = h * ssm_v_dim + tid;
+    const float g = proj[size_t(t) * tp_ssm_proj_dim + tp_ssm_gate_off + idx];
+    const float v = core[size_t(t) * tp_ssm_inner + idx] * (g / (1.f + expf(-g)));
+    __shared__ float ssum[2];
+    const float sq = sum32(v * v);
+    if (!(tid & 31)) ssum[tid >> 5] = sq;
+    __syncthreads();
+    const float inv = rsqrtf((ssum[0] + ssum[1]) / float(ssm_v_dim) + rms_eps);
+    Activation *dst = out_q + size_t(t) * (tp_ssm_inner / 32);
+    pack_lane(v * inv * norm_w[idx], dst, idx);
+}
+
+// Multi-token router GEMV (N=1..3): reads FP32 gate_inp ONCE for all N tokens via float4 loads.
+template<int N>
+static __global__ void router_gemv_n(const float *__restrict__ x, const float *__restrict__ gate,
+                                     float *__restrict__ logits) {
+    const int e = blockIdx.x * 4 + threadIdx.y;
+    const int lane = threadIdx.x;
+    const float4 *w = reinterpret_cast<const float4 *>(gate + size_t(e) * n_embd);
+    const float4 *x0 = reinterpret_cast<const float4 *>(x);
+    const float4 *x1 = reinterpret_cast<const float4 *>(x + n_embd);
+    const float4 *x2 = reinterpret_cast<const float4 *>(x + 2 * n_embd);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+    for (int i = lane; i < n_embd / 4; i += 32) {
+        const float4 wv = w[i];
+        const float4 v0 = x0[i];
+        a0 = fmaf(wv.x, v0.x, fmaf(wv.y, v0.y, fmaf(wv.z, v0.z, fmaf(wv.w, v0.w, a0))));
+        if constexpr (N >= 2) {
+            const float4 v1 = x1[i];
+            a1 = fmaf(wv.x, v1.x, fmaf(wv.y, v1.y, fmaf(wv.z, v1.z, fmaf(wv.w, v1.w, a1))));
+        }
+        if constexpr (N >= 3) {
+            const float4 v2 = x2[i];
+            a2 = fmaf(wv.x, v2.x, fmaf(wv.y, v2.y, fmaf(wv.z, v2.z, fmaf(wv.w, v2.w, a2))));
+        }
+    }
+    a0 = sum32(a0);
+    if constexpr (N >= 2) a1 = sum32(a1);
+    if constexpr (N >= 3) a2 = sum32(a2);
+    if (!lane) {
+        logits[e] = a0;
+        if constexpr (N >= 2) logits[n_experts + e] = a1;
+        if constexpr (N >= 3) logits[2 * n_experts + e] = a2;
+    }
+}
+
+// ---------------- EP=3 MoE Kernels (171 / 171 / 170 experts per GPU) ----------------
+
+static __global__ void prepare_moe_dedup_ep(const int *__restrict__ ids, int total_slots,
+                                            int e_start, int e_end,
+                                            int *__restrict__ dedup_cnt, int *__restrict__ dedup_buf) {
+    if (threadIdx.x != 0) return;
+    int *exps = dedup_buf;
+    int *slots = dedup_buf + 32;
+    int uniq = 0;
+    for (int s = 0; s < total_slots; ++s) {
+        const int e = ids[s];
+        if (e < e_start || e >= e_end) continue;
+        const int le = e - e_start;
+        int found = -1;
+        for (int u = 0; u < uniq; ++u) {
+            if (exps[u] == le) { found = u; break; }
+        }
+        if (found < 0) {
+            exps[uniq] = le;
+            dedup_cnt[uniq] = 1;
+            slots[uniq * 3] = s;
+            ++uniq;
+        } else {
+            const int c = dedup_cnt[found];
+            slots[found * 3 + c] = s;
+            dedup_cnt[found] = c + 1;
+        }
+    }
+    for (int u = uniq; u < total_slots; ++u) dedup_cnt[u] = 0;
+}
+
+static __global__ void prepare_moe_wide_ep(const int *__restrict__ ids, int count, int e_start,
+                                           int *__restrict__ counts, int *__restrict__ members) {
+    const int le = blockIdx.x;
+    const int e = e_start + le;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31;
+    __shared__ int wtot[32];
+    int running = 0;
+    for (int chunk = 0; chunk < count; chunk += 1024) {
+        const int t = chunk + tid;
+        int member = -1;
+        if (t < count) {
+            for (int r = 0; r < n_active; ++r)
+                if (ids[t * n_active + r] == e) member = t * n_active + r;
+        }
+        const unsigned mask = __ballot(member >= 0);
+        const int wcount = __popc(mask);
+        const int loff = __popc(mask & ((1u << lane) - 1u));
+        if (!lane) wtot[wave] = wcount;
+        __syncthreads();
+        int base = 0;
+        for (int w = 0; w < wave; ++w) base += wtot[w];
+        if (member >= 0) members[size_t(le) * tp_max_batch + running + base + loff] = member;
+        int chunk_tot = 0;
+        for (int w = 0; w < 32; ++w) chunk_tot += wtot[w];
+        running += chunk_tot;
+        __syncthreads();
+    }
+    if (!tid) counts[le] = running;
+}
+
+// Fused MXFP4 up-projection WMMA (4-tile 64-token weight reuse, 64-bit loads) + capped ReLU^2 + Q8_0 pack.
+static __global__ void mxfp4_expert_wmma_up_q8(const int *__restrict__ counts, const int *__restrict__ members,
+                                               const MXFP4 *__restrict__ w, const Activation *__restrict__ x,
+                                               Activation *__restrict__ out_q) {
+    using Int8x8 = signed char __attribute__((ext_vector_type(8)));
+    using Int32x8 = int __attribute__((ext_vector_type(8)));
+    constexpr int blocks = moe_latent / 32;
+    constexpr size_t exp_blocks = size_t(moe_inner) * blocks;
+
+    const int wy = threadIdx.y;
+    const int row0 = (blockIdx.x * 4 + wy) * 16;
+    const int e = blockIdx.y;
+    const int total = counts[e];
+    if (!total) return;
+
+    const int lane = threadIdx.x, r = lane & 15, half = (lane >> 4) * 8;
+    const MXFP4 *w_row = w + size_t(e) * exp_blocks + size_t(row0 + r) * blocks;
+    const int *m = members + size_t(e) * tp_max_batch;
+    __shared__ float smem[16][64];
+
+    for (int off = 0; off < total; off += 64) {
+        const int rem = total - off;
+        const int nt = (rem + 15) / 16 < 4 ? (rem + 15) / 16 : 4;
+        int ns[4]{};
+        const Activation *xt[4]{};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int rk = rem - k * 16;
+            ns[k] = rk > 0 ? (rk < 16 ? rk : 16) : 0;
+            const int mr = ns[k] ? m[off + k * 16 + min(r, ns[k] - 1)] : m[off];
+            xt[k] = x + size_t(mr / n_active) * blocks;
+        }
+
+        float acc[4][8]{};
+        for (int b = 0; b < blocks; ++b) {
+            const MXFP4 &wb = w_row[b];
+            uint64_t p64;
+            __builtin_memcpy(&p64, wb.pairs + half, 8);
+            Int8x8 a0, a1;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t p = uint8_t(p64 >> (j * 8));
+                a0[j] = e2m1_twice(p & 15u);
+                a1[j] = e2m1_twice(p >> 4);
+            }
+            const float wd = mxfp4_half_scale(wb.exponent);
+            float wds[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) wds[i] = __shfl(wd, half + i, 32);
+
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (k >= nt) break;
+                const Activation &xb = xt[k][b];
+                Int8x8 b0, b1;
+                __builtin_memcpy(&b0, xb.qs + half, 8);
+                __builtin_memcpy(&b1, xb.qs + 16 + half, 8);
+                Int32x8 dot{};
+                dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, dot, false);
+                dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, dot, false);
+                const float xd = float(xb.data.d);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[k][i] = fmaf(wds[i] * xd, float(dot[i]), acc[k][i]);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (k >= nt) break;
+            if (r < ns[k]) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) smem[r][wy * 16 + half + i] = activate_capped_relu2(acc[k][i]);
+            }
+            __syncthreads();
+            for (int row = wy; row < ns[k]; row += 4) {
+                const int mr = m[off + k * 16 + row];
+                Activation *dst = out_q + size_t(mr) * (moe_inner / 32) + blockIdx.x * 2;
+                pack_lane(smem[row][lane], dst, lane);
+                pack_lane(smem[row][32 + lane], dst + 1, lane);
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// MXFP4 down-projection WMMA with 4-tile (64-token) weight reuse and 64-bit loads.
+static __global__ void mxfp4_expert_wmma_down_4t(const int *__restrict__ counts, const int *__restrict__ members,
+                                                 const MXFP4 *__restrict__ w, const Activation *__restrict__ x,
+                                                 float *__restrict__ out) {
+    using Int8x8 = signed char __attribute__((ext_vector_type(8)));
+    using Int32x8 = int __attribute__((ext_vector_type(8)));
+    constexpr int blocks = moe_inner / 32;
+    constexpr size_t exp_blocks = size_t(moe_latent) * blocks;
+
+    const int row0 = (blockIdx.x * 4 + threadIdx.y) * 16;
+    const int e = blockIdx.y;
+    const int total = counts[e];
+    if (int(blockIdx.z) * 64 >= total) return;
+
+    const int lane = threadIdx.x, r = lane & 15, half = (lane >> 4) * 8;
+    const MXFP4 *w_row = w + size_t(e) * exp_blocks + size_t(row0 + r) * blocks;
+    const int *m = members + size_t(e) * tp_max_batch;
+
+    for (int off = int(blockIdx.z) * 64; off < total; off += int(gridDim.z) * 64) {
+        const int rem = total - off;
+        const int nt = (rem + 15) / 16 < 4 ? (rem + 15) / 16 : 4;
+        int ns[4]{}, mr[4]{};
+        const Activation *xt[4]{};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int rk = rem - k * 16;
+            ns[k] = rk > 0 ? (rk < 16 ? rk : 16) : 0;
+            mr[k] = ns[k] ? m[off + k * 16 + min(r, ns[k] - 1)] : m[off];
+            xt[k] = x + size_t(mr[k]) * blocks;
+        }
+
+        float acc[4][8]{};
+        for (int b = 0; b < blocks; ++b) {
+            const MXFP4 &wb = w_row[b];
+            uint64_t p64;
+            __builtin_memcpy(&p64, wb.pairs + half, 8);
+            Int8x8 a0, a1;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t p = uint8_t(p64 >> (j * 8));
+                a0[j] = e2m1_twice(p & 15u);
+                a1[j] = e2m1_twice(p >> 4);
+            }
+            const float wd = mxfp4_half_scale(wb.exponent);
+            float wds[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) wds[i] = __shfl(wd, half + i, 32);
+
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (k >= nt) break;
+                const Activation &xb = xt[k][b];
+                Int8x8 b0, b1;
+                __builtin_memcpy(&b0, xb.qs + half, 8);
+                __builtin_memcpy(&b1, xb.qs + 16 + half, 8);
+                Int32x8 dot{};
+                dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, dot, false);
+                dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, dot, false);
+                const float xd = float(xb.data.d);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[k][i] = fmaf(wds[i] * xd, float(dot[i]), acc[k][i]);
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (k < nt && r < ns[k]) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) out[size_t(mr[k]) * moe_latent + (row0 + half + i)] = acc[k][i];
+            }
+        }
+    }
+}
+
+// Weighted sum of ONLY the local rank's experts into partial_sum[n * 768].
+static __global__ void moe_ep_partial_sum(const int *__restrict__ ids, const float *__restrict__ down,
+                                          const float *__restrict__ weights, int e_start, int e_end,
+                                          float *__restrict__ partial_sum) {
+    const int t = blockIdx.x, tid = threadIdx.x; // 256 threads -> 3 elements each (768)
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int d = k * 256 + tid;
+        float s = 0.f;
+        for (int r = 0; r < n_active; ++r) {
+            const int e = ids[t * n_active + r];
+            if (e >= e_start && e < e_end) {
+                s = fmaf(down[size_t(t * n_active + r) * moe_latent + d], weights[t * n_active + r], s);
+            }
+        }
+        partial_sum[size_t(t) * moe_latent + d] = s;
+    }
+}
+
+// RMSNorm (768) + pack Q8_0 on the all-reduced routed sum[n * 768].
+static __global__ void moe_sum_norm_pack(const float *__restrict__ sum_in, const float *__restrict__ gamma,
+                                         Activation *__restrict__ out_q) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    float vals[3], sq = 0.f;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const float v = sum_in[size_t(t) * moe_latent + k * 256 + tid];
+        vals[k] = v;
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float waves[8];
+    sq = sum32(sq);
+    if (!(tid & 31)) waves[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 32) {
+        const float tot = sum32(tid < 8 ? waves[tid] : 0.f);
+        if (!tid) waves[0] = rsqrtf(tot / float(moe_latent) + rms_eps);
+    }
+    __syncthreads();
+    const float inv = waves[0];
+    Activation *dst = out_q + size_t(t) * (moe_latent / 32);
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int d = k * 256 + tid;
+        pack_lane(vals[k] * inv * gamma[d], dst, d);
+    }
+}
+
+// ---------------- Vocab-Parallel Head Reductions (vocab_cnt = 87,392 or 87,360) ----------------
+
+static __global__ void tp_argmax_pass1(const float *__restrict__ logits, int vocab_cnt, int vocab_off,
+                                       Pick *__restrict__ partials) {
+    const int tid = threadIdx.x;
+    float best = -INFINITY;
+    int best_id = 0;
+    for (int idx = blockIdx.x * 256 + tid; idx < vocab_cnt; idx += 256 * 256) {
+        const float v = logits[idx];
+        const int gid = vocab_off + idx;
+        if (v > best || (v == best && gid < best_id)) { best = v; best_id = gid; }
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+#pragma unroll
+    for (int step = 16; step; step /= 2) {
+        const float ov = __shfl_xor(best, step, 32);
+        const int oi = __shfl_xor(best_id, step, 32);
+        if (ov > best || (ov == best && oi < best_id)) { best = ov; best_id = oi; }
+    }
+    if (!(tid & 31)) { sv[tid >> 5] = best; si[tid >> 5] = best_id; }
+    __syncthreads();
+    if (tid < 32) {
+        best = tid < 8 ? sv[tid] : -INFINITY;
+        best_id = tid < 8 ? si[tid] : 0;
+#pragma unroll
+        for (int step = 4; step; step /= 2) {
+            const float ov = __shfl_xor(best, step, 32);
+            const int oi = __shfl_xor(best_id, step, 32);
+            if (ov > best || (ov == best && oi < best_id)) { best = ov; best_id = oi; }
+        }
+        if (!tid) partials[blockIdx.x] = {best, best_id};
+    }
+}
+
+static __global__ __launch_bounds__(256) void tp_topk_pass1(const float *__restrict__ logits,
+                                                            int vocab_cnt, int vocab_off, int k,
+                                                            Pick *__restrict__ partials) {
+    const int slice = (vocab_cnt + 15) / 16;
+    const int row = blockIdx.y;
+    const int part = blockIdx.x;
+    const int base_id = part * slice;
+    const int end_id = min(base_id + slice, vocab_cnt);
+    const float *row_logits = logits + size_t(row) * vocab_cnt;
+    Pick *out = partials + (size_t(row) * 16 + part) * k;
+
+    const int i = threadIdx.x, wave = i >> 5, lane = i & 31;
+    __shared__ unsigned bins[8][256], totals[8], cutoff, needed;
+    unsigned prefix = 0, matched = 0, rank = unsigned(k);
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int j = lane; j < 256; j += 32) bins[wave][j] = 0;
+        __syncthreads();
+        for (int id = base_id + i; id < end_id; id += 256) {
+            const unsigned key = score_key(row_logits[id]);
+            if ((key & matched) == prefix) atomicAdd(&bins[wave][(key >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        unsigned n = 0, end = 0;
+        for (int w = 0; w < 8; ++w) n += bins[w][255 - i];
+        end = scan32(n, lane);
+        if (lane == 31) totals[wave] = end;
+        __syncthreads();
+        const unsigned tot = lane < 8 ? totals[lane] : 0;
+        end += __shfl(scan32(tot, lane) - tot, wave, 32);
+        if (end - n < rank && rank <= end) {
+            cutoff = prefix | (unsigned(255 - i) << shift);
+            needed = rank - (end - n);
+        }
+        __syncthreads();
+        prefix = cutoff;
+        rank = needed;
+        matched |= 255u << shift;
+    }
+
+    __shared__ unsigned gt_cnt, eq_cnt;
+    if (!i) { gt_cnt = 0; eq_cnt = 0; }
+    __syncthreads();
+    for (int base = base_id; base < end_id; base += 256) {
+        const int id = base + i;
+        if (id >= end_id) continue;
+        const float v = row_logits[id];
+        const unsigned key = score_key(v);
+        if (key > prefix) {
+            const unsigned slot = atomicAdd(&gt_cnt, 1u);
+            if (slot < unsigned(k)) out[slot] = {v, vocab_off + id};
+        } else if (key == prefix) {
+            const unsigned eq_slot = atomicAdd(&eq_cnt, 1u);
+            if (eq_slot < rank) {
+                const unsigned slot = (unsigned(k) - rank) + eq_slot;
+                out[slot] = {v, vocab_off + id};
+            }
+        }
+    }
+}
+
+} // namespace engine::nemochonk::hip

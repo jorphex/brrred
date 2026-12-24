@@ -1,0 +1,17 @@
+[Unit]
+Description=Mistral NemoChonk 95B MXFP4 256K on 3x R9700 (local Chat Completions)
+
+[Service]
+Type=exec
+WorkingDirectory=/path/to/brrred
+Environment=PATH=/path/to/venv/bin:/usr/bin:/bin
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+UMask=0077
+ExecStart=/usr/bin/python3 -B -m src.serve nemochonk \
+    /path/to/models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+    --draft /path/to/models/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+    --checkpoint-step 4096 --cache-ram-gb 16 --cache-generated --no-auth --any-model \
+    --max-output-tokens 65536 --queue-size 2 --warm --port 8091
+# Let Uvicorn drain the active request and the supervisor shut down the worker cleanly.
+KillMode=mixed
+TimeoutStopSec=60s

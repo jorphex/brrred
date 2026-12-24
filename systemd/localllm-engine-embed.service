@@ -1,0 +1,13 @@
+[Unit]
+Description=Native HIP Qwen3-Embedding-8B Q8_0 (local /v1/embeddings)
+
+[Service]
+Type=exec
+WorkingDirectory=/path/to/brrred
+Environment=PATH=/path/to/venv/bin:/usr/bin:/bin
+UMask=0077
+ExecStart=/usr/bin/python3 -B -m src.embed_serve \
+    /path/to/models/Qwen3-Embedding-8B-Q8_0.gguf \
+    --gpu 0000:01:00.0 --no-auth --port 8092
+KillMode=mixed
+TimeoutStopSec=30s

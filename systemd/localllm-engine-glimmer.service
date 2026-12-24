@@ -1,0 +1,16 @@
+[Unit]
+Description=Muse Glimmer 256K (local OpenAI Chat Completions)
+
+[Service]
+Type=exec
+WorkingDirectory=/path/to/brrred
+Environment=PATH=/path/to/venv/bin:/usr/bin:/bin
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+UMask=0077
+ExecStart=/usr/bin/python3 -B -m src.serve glimmer \
+    /path/to/models/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+    --draft /path/to/models/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+    --checkpoint-step 4096 --cache-slots 2 --cache-generated \
+    --queue-size 2 --max-output-tokens 16384 --warm --port 8019
+KillMode=mixed
+TimeoutStopSec=60s

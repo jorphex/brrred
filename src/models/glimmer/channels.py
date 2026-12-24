@@ -1,0 +1,83 @@
+"""Stream one production chat delta per native Glimmer draw."""
+
+import codecs
+from contextlib import closing, nullcontext
+from dataclasses import dataclass
+
+from src.core.gguf import check
+from src.models.glimmer.calls import parse_frame, recipient
+from src.models.glimmer.chat import BOS, END, WIDE_CONTEXT
+
+
+START, MESSAGE = 200022, 200023
+EOS, EOM, EOT = END
+TEXT = ("user", "self", "commentary")
+
+
+@dataclass(frozen=True)
+class Delta:
+    content: str = ""
+    reasoning_content: str = ""
+    reasoning: bool = False
+    call: tuple[str, str] | None = None
+    stop: bool = False
+
+
+def _draws(stream, limit):
+    check(type(limit) is int and 0 < limit < WIDE_CONTEXT, "invalid generation limit")
+    for count, token in enumerate(stream, 1):
+        if type(token) is not int or not 0 <= token < 202048:
+            raise RuntimeError("invalid generated token")
+        last = count == limit or token in (EOS, EOT)
+        # The native iterator checks the terminal reply after its last draw.
+        if last and any(True for _ in stream):
+            raise RuntimeError("trailing generated tokens")
+        yield token, last
+        if last:
+            return
+    raise RuntimeError("incomplete generated token stream")
+
+
+def deltas(tokenizer, ids, schemas, limit):
+    first = True
+    frame = []
+    target = None
+    stream = iter(ids)
+    with closing(stream) if hasattr(stream, "close") else nullcontext():
+        for token, last in _draws(stream, limit):
+            end = token in END
+            stop = token in (EOS, EOT)
+            if target is None:
+                if end:
+                    check(stop and not frame, "incomplete assistant header")
+                elif not first and not frame:
+                    check(token == START, "missing assistant start")
+                    frame.append(token)
+                elif token == MESSAGE:
+                    target = recipient(tokenizer, frame if first else frame[1:], first=first)
+                    if target in TEXT:
+                        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                        frame.clear()
+                    else:
+                        check(schemas and target in schemas, "unknown tool recipient")
+                        frame.append(token)
+                else:
+                    # One start ID and at most one ID per ASCII header byte.
+                    check(token < BOS and len(frame) < 1 + len(b"assistant to=") + 64, "invalid assistant header")
+                    frame.append(token)
+                delta = Delta(stop=stop)
+            elif target in TEXT:
+                check(end or token < BOS, "unexpected text control marker")
+                text = decoder.decode(b"" if end else tokenizer.decode([token]), final=end or last)
+                delta = (Delta(content=text, stop=stop) if target == "user" else
+                         Delta(reasoning_content=text, reasoning=not end, stop=stop))
+            else:
+                check(end or token < BOS, "unexpected tool control marker")
+                frame.append(token)
+                call = parse_frame(tokenizer, frame, schemas, first=first) if end else None
+                delta = Delta(call=call, stop=stop)
+            if end:
+                first = False
+                frame.clear()
+                target = None
+            yield delta

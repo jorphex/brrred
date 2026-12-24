@@ -1,0 +1,38 @@
+<div align="center">
+  <img src="assets/brrred-final-horizontal.svg" alt="brrred" width="320">
+  <p><strong>Making AMD GPUs go brrr.</strong> High-performance native HIP LLM inference for AMD RDNA4 (<code>gfx1201</code>) GPUs.</p>
+</div>
+
+`brrred` runs large language models and embedding models on AMD RDNA4 (`gfx1201`) GPUs with native HIP kernels and an OpenAI-compatible HTTP server.
+It has zero runtime dependencies on GGML or `llama.cpp`.
+
+*Independent project; not affiliated with or endorsed by AMD.*
+
+## Supported models
+
+All GPU models support a 262,144-token context window on AMD Radeon AI PRO R9700 cards.
+
+| Model | GPUs | Quantization | Prefill | Decode | Production features |
+| --- | --- | --- | --- | --- | --- |
+| Mistral NemoChonk 95B A7B | 3 | MXFP4 with MTP `blk.40` | 3,558 to 3,792 tok/s (TP=3, 4,829 at 16K) / 3,062 tok/s (PP=3) | 124 to 154 tok/s (TP=3 MTP-2) | Tool calls, `reasoning_content`, `json_schema`, RAM LRU cache pool with per-slot checkpoints, automatic PP=3 fallback when P2P is unavailable |
+| Muse Glimmer 1.5 30B | 1 (or 2 with `--mirror`) | INT4 Q4_K with DFlash2 | 977 to 1,448 tok/s (1,709 to 2,364 tok/s on 2 GPUs) | 61 to 118 tok/s | Tool calls, `reasoning_content`, prompt checkpoints, multi-slot cache |
+| Swift Qwen4 35B A3B | 2 | Q8_0 with DFlash2 | 2,864 to 3,472 tok/s | 121 to 534 tok/s | 262K sparse indexed attention, host-RAM PLE tables |
+| Qwen3-Embedding-8B | 1 | Q8_0 | 17 ms per query | Not applicable | OpenAI `/v1/embeddings`, 4,096-dim L2-normalized vectors |
+| DeepSeek V4.1 | CPU only | F32, Q8_0, and IQ1_S | Not measured | Not measured | Offline C++ and NumPy reference only |
+
+## Documentation
+
+Each guide covers one topic.
+
+- [Build and serve a model](docs/quickstart.md): Build the binaries, start the HTTP server, send a first request, and install a `systemd` user service.
+- [HTTP API and CLI reference](docs/api-reference.md): Look up HTTP endpoints, request fields, streaming events, and `src.serve` flags.
+- [Architecture and design decisions](docs/architecture.md): Read how the HIP engines, speculative drafters, cache pools, and supervisor work.
+- [Testing and verification](docs/testing-and-benchmarks.md): Run the offline C++ and Python test suite, live GPU service checks, and hardware probes.
+
+## Prerequisites
+
+Install these packages before you build or serve models.
+
+- Linux with ROCm and `/opt/rocm/llvm/bin/clang++` for `gfx1201` builds.
+- CMake, Ninja or Make, a C++20 compiler, and ICU development libraries (`libicu-dev`).
+- Python 3.11 or newer (`pip install -e ".[dev]"`).

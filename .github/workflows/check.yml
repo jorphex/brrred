@@ -1,0 +1,26 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  offline-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build g++ libicu-dev python3-dev
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: pip install -e ".[dev]"
+      - name: Run Ruff and CTest suite
+        run: python3 -B benchmarks/check.py
+      - name: Run Python unit tests
+        run: python3 -B -m unittest discover -s tests -p "test_*.py"
