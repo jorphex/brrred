@@ -16,6 +16,7 @@ from src.models.glimmer.functions import _check_json, normalize_content, prepare
 from src.models.glimmer.chat import BOS, CHAT_CONTEXT, END as GLIMMER_END, WIDE_CONTEXT
 from src.models.nemochonk.calls import parse_call as parse_nemo_call
 from src.models.nemochonk.chat import (
+    ARGS as NEMO_ARGS,
     END_THINK as NEMO_END_THINK,
     EOS as NEMO_EOS,
     FIRST_TEXT as NEMO_FIRST_TEXT,
@@ -435,18 +436,29 @@ class ChatModel:
         thinking = stopped = invalid = in_call = False
         call_ids = []
         count = 0
-        def _flush_call(stop=False):
+        def _flush_call(stop=False, truncated=False):
             nonlocal in_call
             ids_copy = list(call_ids)
             call_ids.clear()
             in_call = False
             try:
-                call = parse_nemo_call(self.tokenizer, ids_copy, request.schemas)
+                call = parse_nemo_call(self.tokenizer, ids_copy, request.schemas,
+                                       allow_raw=True, truncated=truncated)
                 return Delta(call=call, stop=stop)
             except ValueError:
-                text_ids = [t for t in ids_copy if t >= NEMO_FIRST_TEXT]
-                fallback = self.tokenizer.decode(text_ids).decode("utf-8", errors="replace") if text_ids else ""
-                return Delta(content=fallback, stop=stop)
+                parts = ["[TOOL_CALLS]"]
+                buf = []
+                for t in ids_copy:
+                    if t == NEMO_ARGS:
+                        if buf:
+                            parts.append(self.tokenizer.decode(buf).decode("utf-8", errors="replace"))
+                            buf.clear()
+                        parts.append("[ARGS]")
+                    elif t >= NEMO_FIRST_TEXT:
+                        buf.append(t)
+                if buf:
+                    parts.append(self.tokenizer.decode(buf).decode("utf-8", errors="replace"))
+                return Delta(content="".join(parts), stop=stop)
 
         for count, token in enumerate(ids, start=1):
             if invalid or stopped or count > request.limit or type(token) is not int or not 0 <= token < 262144:
@@ -474,7 +486,7 @@ class ChatModel:
                     yield Delta(content=flushed) if flushed else Delta()
             elif in_call:
                 call_ids.append(token)
-                yield Delta()
+                yield _flush_call(stop=False, truncated=True) if last else Delta()
             elif token == NEMO_THINK:
                 thinking = True
                 yield Delta()

@@ -142,7 +142,7 @@ class NemoChonkProductionTest(unittest.TestCase):
         ])
         self.assertTrue(deltas[-1].stop)
 
-        # Length cutoff mid-tool-call must NOT emit a partial call
+        # Length cutoff mid-tool-call flushes raw partial arguments with stop=False (never fabricates "{}")
         short = model.prepare({
             "messages": [{"role": "user", "content": "Read a.py"}],
             "tools": tools,
@@ -150,7 +150,18 @@ class NemoChonkProductionTest(unittest.TestCase):
             "max_completion_tokens": 3,
         })
         partial = list(model.pieces(short, [TOOL_CALLS, 1003, ARGS]))
-        self.assertTrue(all(d.call is None and not d.stop for d in partial))
+        self.assertEqual(partial[-1], Delta(call=("read_file", ""), stop=False))
+        self.assertTrue(all(not d.stop for d in partial))
+
+        short_raw = model.prepare({
+            "messages": [{"role": "user", "content": "Read a.py"}],
+            "tools": tools,
+            "temperature": 0,
+            "max_completion_tokens": 4,
+        })
+        partial_raw = list(model.pieces(short_raw, [TOOL_CALLS, 1003, ARGS, 1000]))
+        self.assertEqual(partial_raw[-1], Delta(call=("read_file", "plan"), stop=False))
+        self.assertTrue(all(not d.stop for d in partial_raw))
 
     def test_progress_cache_anchor_generated_checkpoints_and_slots(self):
         p1 = decode_nemochonk(encode(ChatRequest([1000] * 5000, 16, {"ids": [1000] * 5000, "limit": 16, "depth": 1}, True), "nemochonk"), 16384)
@@ -337,16 +348,21 @@ class NemoChonkProductionTest(unittest.TestCase):
             [1], 32, {}, True,
             schemas={"read_file": {"type": "object", "properties": {"path": {"type": "string"}}}},
         )
-        # Missing [ARGS] and unknown tool name should fall back to content instead of crashing with 500
+        # Missing [ARGS] falls back to content preserving [TOOL_CALLS] marker instead of crashing with 500
         deltas = list(model.pieces(req, [1000, TOOL_CALLS, 1002, EOS]))
         self.assertTrue(deltas[-1].stop)
         self.assertIsNone(deltas[-1].call)
-        self.assertEqual("".join(d.content for d in deltas), "plan42")
-        # Malformed JSON after [ARGS] also falls back cleanly
-        deltas2 = list(model.pieces(req, [TOOL_CALLS, 1003, ARGS, 1000, EOS]))
-        self.assertTrue(deltas2[-1].stop)
-        self.assertIsNone(deltas2[-1].call)
-        self.assertIn("read_file", "".join(d.content for d in deltas2))
+        self.assertEqual("".join(d.content for d in deltas), "plan[TOOL_CALLS]42")
+        # Unknown tool name preserves [TOOL_CALLS] and [ARGS] markers in fallback content
+        deltas_unk = list(model.pieces(req, [TOOL_CALLS, 1002, ARGS, 1004, EOS]))
+        self.assertTrue(deltas_unk[-1].stop)
+        self.assertIsNone(deltas_unk[-1].call)
+        self.assertEqual("".join(d.content for d in deltas_unk), '[TOOL_CALLS]42[ARGS]{"path":"a.py"}')
+        # Valid tool name with malformed JSON arguments emits raw tool_calls delta for client repair
+        deltas_raw = list(model.pieces(req, [TOOL_CALLS, 1003, ARGS, 1000, EOS]))
+        self.assertTrue(deltas_raw[-1].stop)
+        self.assertEqual(deltas_raw[-1].call, ("read_file", "plan"))
+        self.assertEqual("".join(d.content for d in deltas_raw), "")
 
 
 if __name__ == "__main__":
