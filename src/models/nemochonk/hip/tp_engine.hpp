@@ -471,7 +471,8 @@ struct TpBlock {
     }
 
     // Stage B: mix branch_out -> streams (unless branch_src == nullptr, already mixed), then run local FFN/MoE into sc.partial[slot].
-    void forward_ffn_local(hipStream_t s, TpScratch &sc, const float *branch_src, int n, int slot) const {
+    void forward_ffn_local(hipStream_t s, TpScratch &sc, const float *branch_src, int n, int slot,
+                           bool norm_done = false) const {
         if (!ffn_norm) {
             if (branch_src) {
                 hc_write_mix<<<dim3((n_embd + 255) / 256, n), 256, 0, s>>>(
@@ -480,15 +481,17 @@ struct TpBlock {
             }
             return;
         }
-        if (branch_src) {
-            tp_hc_write_mix_read_norm<<<n, 256, 0, s>>>(
-                sc.streams.data(), hc_attn_mix.data(), hc_attn_write.data(), branch_src,
-                hc_ffn_read->data(), ffn_norm->data(), sc.norm_x.data(), sc.act_embd.data());
-        } else {
-            hc_read_norm<<<n, 256, 0, s>>>(sc.streams.data(), hc_ffn_read->data(), ffn_norm->data(),
-                                           sc.norm_x.data(), sc.act_embd.data());
+        if (!norm_done) {
+            if (branch_src) {
+                tp_hc_write_mix_read_norm<<<n, 256, 0, s>>>(
+                    sc.streams.data(), hc_attn_mix.data(), hc_attn_write.data(), branch_src,
+                    hc_ffn_read->data(), ffn_norm->data(), sc.norm_x.data(), sc.act_embd.data());
+            } else {
+                hc_read_norm<<<n, 256, 0, s>>>(sc.streams.data(), hc_ffn_read->data(), ffn_norm->data(),
+                                               sc.norm_x.data(), sc.act_embd.data());
+            }
+            engine::hip::check(hipGetLastError());
         }
-        engine::hip::check(hipGetLastError());
         if (dense) {
             if (n % 128 == 0 && !lora_up) {
                 tp_q8_wmma_i8_8t_pack<n_embd, tp_dense_inner, true><<<dim3(tp_dense_inner / 64, n / 128), dim3(32, 4), 0, s>>>(
@@ -609,8 +612,16 @@ struct TpHead {
     void launch_draft_argmax(const Stream &s, const Activation *act_src) {
         run_graph(g_draft, s, reinterpret_cast<const float *>(act_src), 0, [&] {
             auto st = s.get();
-            if (v_cnt == 87392) q4_0_gemv_single<n_embd, 87392><<<(87392 + 15) / 16, 256, 0, st>>>(draft_output->data(), act_src, logits.data());
-            else q4_0_gemv_single<n_embd, 87360><<<(87360 + 15) / 16, 256, 0, st>>>(draft_output->data(), act_src, logits.data());
+            const Activation *local_act = act_src;
+            if (rank != 2) {
+                constexpr int n_u32 = int(size_t(n_embd / 32) * sizeof(Activation) / sizeof(uint32_t));
+                p2p_copy_u32<<<1, 256, 0, st>>>(
+                    reinterpret_cast<uint32_t *>(act.data()),
+                    reinterpret_cast<const uint32_t *>(act_src), n_u32);
+                local_act = act.data();
+            }
+            if (v_cnt == 87392) q4_0_gemv_single<n_embd, 87392><<<(87392 + 15) / 16, 256, 0, st>>>(draft_output->data(), local_act, logits.data());
+            else q4_0_gemv_single<n_embd, 87360><<<(87360 + 15) / 16, 256, 0, st>>>(draft_output->data(), local_act, logits.data());
             tp_argmax_pass1<<<256, 256, 0, st>>>(logits.data(), v_cnt, v_off, partials.data());
             argmax_pass2<<<1, 256, 0, st>>>(partials.data(), best.data());
         });
@@ -674,7 +685,30 @@ struct TpRank {
     struct Graph {
         hipGraphExec_t exec{};
         ~Graph() { if (exec) engine::hip::cleanup(hipGraphExecDestroy(exec)); }
-    } decode_graphs[3][2]; // [n-1: 0..2][sparse: 0..1]
+    } decode_graphs[3][2], rollback_graphs[2], anchor_save_graph, anchor_restore_graph; // [n-1: 0..2][sparse: 0..1]
+
+    template<typename Fn>
+    void launch_graph(Graph &g, Fn &&fn) {
+        if (!g.exec) {
+            stream.sync();
+            hipGraph_t raw{};
+            auto st = stream.get();
+            engine::hip::check(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal));
+            try {
+                fn();
+            } catch (...) {
+                hipGraph_t dummy{};
+                engine::hip::cleanup(hipStreamEndCapture(st, &dummy));
+                if (dummy) engine::hip::cleanup(hipGraphDestroy(dummy));
+                throw;
+            }
+            engine::hip::check(hipStreamEndCapture(st, &raw));
+            auto status = hipGraphInstantiate(&g.exec, raw, nullptr, nullptr, 0);
+            engine::hip::cleanup(hipGraphDestroy(raw));
+            engine::hip::check(status);
+        }
+        engine::hip::check(hipGraphLaunch(g.exec, stream.get()));
+    }
 
     TpRank(int r, Weights &w, LoraAdapter *lora = nullptr) : rank(r), stream(r), copy_stream(r) {
         ScopedDevice guard(r);
@@ -755,6 +789,7 @@ class NemoChonkTpEngine {
     std::unique_ptr<MtpHead> mtp;
     std::unique_ptr<MtpScratch> mtp_sc; // ~1.5 MB (n=1 only; replaces ~800 MB PartitionScratch)
     volatile uint32_t *bar_flags = nullptr; // coherent mapped 3-GPU spin-barrier flags
+    float *h_stage = nullptr;               // pinned 32 MiB host staging buffer for async 3-GPU SSM cache DMA
     uint32_t bar_epoch = 0;
     int pos = 0, mtp_pos = 0;
 
@@ -866,22 +901,38 @@ class NemoChonkTpEngine {
         for (int il = 0; il < n_layers; ++il) {
             const bool attn_layer = is_attn_layer(il);
             const int owner = attn_layer ? tp_attn_owner(il) : -1;
+            const bool no_ffn = is_no_ffn_layer(il);
             const int b_slot = slot++ & 3;
             ranks[r]->blocks[il]->forward_branch_local(st, sc, d_pos, n, sparse, b_slot);
             p2p_barrier<<<1, 1, 0, st>>>(bar_flags, r, d_base, ++k);
+            bool ffn_norm_done = false;
             if (!attn_layer) {
-                p2p_sum3_hc_write_mix<<<dim3((n_embd + 255) / 256, n), 256, 0, st>>>(
-                    sc.streams.data(),
-                    ranks[r]->blocks[il]->hc_attn_mix.data(),
-                    ranks[r]->blocks[il]->hc_attn_write.data(),
-                    ranks[0]->scratch.partial[b_slot].data(),
-                    ranks[1]->scratch.partial[b_slot].data(),
-                    ranks[2]->scratch.partial[b_slot].data());
+                if (!no_ffn) {
+                    p2p_sum3_hc_write_mix_read_norm<<<n, 256, 0, st>>>(
+                        sc.streams.data(),
+                        ranks[r]->blocks[il]->hc_attn_mix.data(),
+                        ranks[r]->blocks[il]->hc_attn_write.data(),
+                        ranks[0]->scratch.partial[b_slot].data(),
+                        ranks[1]->scratch.partial[b_slot].data(),
+                        ranks[2]->scratch.partial[b_slot].data(),
+                        ranks[r]->blocks[il]->hc_ffn_read->data(),
+                        ranks[r]->blocks[il]->ffn_norm->data(),
+                        sc.norm_x.data(), sc.act_embd.data());
+                    ffn_norm_done = true;
+                } else {
+                    p2p_sum3_hc_write_mix<<<dim3((n_embd + 255) / 256, n), 256, 0, st>>>(
+                        sc.streams.data(),
+                        ranks[r]->blocks[il]->hc_attn_mix.data(),
+                        ranks[r]->blocks[il]->hc_attn_write.data(),
+                        ranks[0]->scratch.partial[b_slot].data(),
+                        ranks[1]->scratch.partial[b_slot].data(),
+                        ranks[2]->scratch.partial[b_slot].data());
+                }
             }
             const int f_slot = slot++ & 3;
             const float *b_src = attn_layer ? ranks[owner]->scratch.partial[b_slot].data() : nullptr;
-            ranks[r]->blocks[il]->forward_ffn_local(st, sc, b_src, n, f_slot);
-            if (!is_no_ffn_layer(il)) {
+            ranks[r]->blocks[il]->forward_ffn_local(st, sc, b_src, n, f_slot, ffn_norm_done);
+            if (!no_ffn) {
                 p2p_barrier<<<1, 1, 0, st>>>(bar_flags, r, d_base, ++k);
                 ranks[r]->blocks[il]->forward_ffn_finish_p2p(
                     st, sc, n,
@@ -1093,7 +1144,7 @@ class NemoChonkTpEngine {
                 }
             }
         }
-        sync_output(); // keeps h_pos / d_pos race-free across multi-tile prefill_slice calls
+        sync_output(); // keeps h_pos / d_pos / events race-free across multi-tile prefill_slice calls
         pos += n;
     }
 
@@ -1209,9 +1260,14 @@ public:
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(const_cast<uint32_t **>(&bar_flags)),
                                          3 * sizeof(uint32_t), hipHostMallocCoherent | hipHostMallocMapped));
         for (int r = 0; r < 3; ++r) bar_flags[r] = 0;
+        constexpr size_t ssm_stage_floats = size_t(3) * 32 *
+            (size_t(ssm_d_conv - 1) * tp_ssm_channels + size_t(tp_ssm_heads) * ssm_v_dim * ssm_d_state);
+        engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_stage),
+                                         ssm_stage_floats * sizeof(float), hipHostMallocPortable));
     }
 
     ~NemoChonkTpEngine() {
+        if (h_stage) engine::hip::cleanup(hipHostFree(h_stage));
         if (bar_flags) engine::hip::cleanup(hipHostFree(const_cast<uint32_t *>(bar_flags)));
         { ScopedDevice d2(2); mtp.reset(); mtp_sc.reset(); mtp_head_scratch.reset(); ranks[2].reset(); }
         { ScopedDevice d1(1); ranks[1].reset(); }
@@ -1237,16 +1293,18 @@ public:
     void save_anchor() {
         for (int r = 0; r < 3; ++r) {
             ScopedDevice d(r);
-            for (auto &b : ranks[r]->blocks) b->save_anchor(ranks[r]->stream);
-            ranks[r]->stream.sync();
+            ranks[r]->launch_graph(ranks[r]->anchor_save_graph, [&] {
+                for (auto &b : ranks[r]->blocks) b->save_anchor(ranks[r]->stream);
+            });
         }
     }
 
     void restore_anchor(int new_pos) {
         for (int r = 0; r < 3; ++r) {
             ScopedDevice d(r);
-            for (auto &b : ranks[r]->blocks) b->restore_anchor(ranks[r]->stream);
-            ranks[r]->stream.sync();
+            ranks[r]->launch_graph(ranks[r]->anchor_restore_graph, [&] {
+                for (auto &b : ranks[r]->blocks) b->restore_anchor(ranks[r]->stream);
+            });
         }
         pos = new_pos;
         mtp_pos = 0;
@@ -1261,10 +1319,10 @@ public:
         constexpr int n_ssm = 32;
         constexpr size_t c_sz = size_t(ssm_d_conv - 1) * tp_ssm_channels;
         constexpr size_t s_sz = size_t(tp_ssm_heads) * ssm_v_dim * ssm_d_state;
-        out.conv.resize(size_t(3) * n_ssm * c_sz);
-        out.state.resize(size_t(3) * n_ssm * s_sz);
-        float *cp = out.conv.data();
-        float *sp = out.state.data();
+        constexpr size_t total_c = size_t(3) * n_ssm * c_sz;
+        constexpr size_t total_s = size_t(3) * n_ssm * s_sz;
+        float *cp = h_stage;
+        float *sp = h_stage + total_c;
         for (int r = 0; r < 3; ++r) {
             ScopedDevice d(r);
             for (const auto &b : ranks[r]->blocks) {
@@ -1274,15 +1332,24 @@ public:
                     sp += s_sz;
                 }
             }
-            ranks[r]->stream.sync();
         }
+        for (int r = 0; r < 3; ++r) { ScopedDevice d(r); ranks[r]->stream.sync(); }
+        out.conv.resize(total_c);
+        out.state.resize(total_s);
+        std::memcpy(out.conv.data(), h_stage, total_c * sizeof(float));
+        std::memcpy(out.state.data(), h_stage + total_c, total_s * sizeof(float));
     }
 
     void restore_ssm(const SsmSnapshot &in, int new_pos, bool to_anchor = false) {
+        constexpr int n_ssm = 32;
         constexpr size_t c_sz = size_t(ssm_d_conv - 1) * tp_ssm_channels;
         constexpr size_t s_sz = size_t(tp_ssm_heads) * ssm_v_dim * ssm_d_state;
-        const float *cp = in.conv.data();
-        const float *sp = in.state.data();
+        constexpr size_t total_c = size_t(3) * n_ssm * c_sz;
+        constexpr size_t total_s = size_t(3) * n_ssm * s_sz;
+        std::memcpy(h_stage, in.conv.data(), total_c * sizeof(float));
+        std::memcpy(h_stage + total_c, in.state.data(), total_s * sizeof(float));
+        const float *cp = h_stage;
+        const float *sp = h_stage + total_c;
         for (int r = 0; r < 3; ++r) {
             ScopedDevice d(r);
             for (auto &b : ranks[r]->blocks) {
@@ -1292,8 +1359,8 @@ public:
                     sp += s_sz;
                 }
             }
-            ranks[r]->stream.sync();
         }
+        for (int r = 0; r < 3; ++r) { ScopedDevice d(r); ranks[r]->stream.sync(); }
         pos = new_pos;
         mtp_pos = 0;
     }
@@ -1313,8 +1380,8 @@ public:
                     dst += per_layer;
                 }
             }
-            ranks[r]->stream.sync();
         }
+        for (int r = 0; r < 3; ++r) { ScopedDevice d(r); ranks[r]->stream.sync(); }
     }
 
     void restore_slot(const SlotSnapshot &in) {
@@ -1329,8 +1396,8 @@ public:
                     src += per_layer;
                 }
             }
-            ranks[r]->stream.sync();
         }
+        for (int r = 0; r < 3; ++r) { ScopedDevice d(r); ranks[r]->stream.sync(); }
         restore_ssm(in.ssm, n_toks, true);
     }
 
@@ -1346,8 +1413,8 @@ public:
                     src += stride;
                 }
             }
-            ranks[r]->stream.sync();
         }
+        for (int r = 0; r < 3; ++r) { ScopedDevice d(r); ranks[r]->stream.sync(); }
         restore_ssm(in.checkpoints.at(cp), cp, false);
     }
 
@@ -1443,7 +1510,9 @@ public:
     void rollback_all(int slot) {
         for (int r = 0; r < 3; ++r) {
             ScopedDevice d(r);
-            for (auto &b : ranks[r]->blocks) b->rollback_to(ranks[r]->stream, slot);
+            ranks[r]->launch_graph(ranks[r]->rollback_graphs[slot & 1], [&] {
+                for (auto &b : ranks[r]->blocks) b->rollback_to(ranks[r]->stream, slot);
+            });
         }
     }
 

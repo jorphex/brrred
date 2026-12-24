@@ -26,6 +26,11 @@ static __global__ void p2p_copy(float *__restrict__ dst, const float *__restrict
     if (i < total) dst[i] = src[i];
 }
 
+// Fast 1-block copy of 3,456-byte Activation vector (96 * 36B = 864 u32s) from peer BAR to local VRAM.
+static __global__ void p2p_copy_u32(uint32_t *__restrict__ dst, const uint32_t *__restrict__ src, int n_u32) {
+    for (int i = threadIdx.x; i < n_u32; i += 256) dst[i] = src[i];
+}
+
 // Dual pre-attention hc_read_norm: reads streams once and produces both attn norm_x/act_embd and MoE shortcut_x/act_shortcut.
 static __global__ void tp_hc_read_norm_dual(const float *__restrict__ streams,
                                             const float *__restrict__ w1, const float *__restrict__ g1,
@@ -148,6 +153,65 @@ static __global__ void tp_hc_write_mix_add2(float *__restrict__ streams, const u
     s0[0 * n_embd] = m[0] * v0 + m[1] * v1 + m[2] * v2 + w[0] * u;
     s0[1 * n_embd] = m[3] * v0 + m[4] * v1 + m[5] * v2 + w[1] * u;
     s0[2 * n_embd] = m[6] * v0 + m[7] * v1 + m[8] * v2 + w[2] * u;
+}
+
+// Fused direct-BAR-read 3-GPU all-reduce + hc_write_mix + hc_read_norm (eliminates 28 launches + streams round-trip in decode).
+static __global__ void p2p_sum3_hc_write_mix_read_norm(float *__restrict__ streams,
+                                                       const uint16_t *__restrict__ mix_bf16,
+                                                       const float *__restrict__ w_write,
+                                                       const float *__restrict__ a,
+                                                       const float *__restrict__ b,
+                                                       const float *__restrict__ c,
+                                                       const float *__restrict__ w_read,
+                                                       const float *__restrict__ gamma,
+                                                       float *__restrict__ out,
+                                                       Activation *__restrict__ packed) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    float m[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) m[i] = bf16_to_f32(mix_bf16[i]);
+    const float ww0 = w_write[0], ww1 = w_write[1], ww2 = w_write[2];
+    const float wr0 = w_read[0], wr1 = w_read[1], wr2 = w_read[2];
+    float *s0 = streams + size_t(t) * n_streams * n_embd;
+    float *s1 = s0 + n_embd;
+    float *s2 = s1 + n_embd;
+    const size_t base = size_t(t) * n_embd;
+    float rv[n_embd / 256];
+    float sq = 0.f;
+#pragma unroll
+    for (int i = 0; i < n_embd / 256; ++i) {
+        const int d = i * 256 + tid;
+        const float v0 = s0[d], v1 = s1[d], v2 = s2[d];
+        const float ud = a[base + d] + b[base + d] + c[base + d];
+        const float n0 = m[0] * v0 + m[1] * v1 + m[2] * v2 + ww0 * ud;
+        const float n1 = m[3] * v0 + m[4] * v1 + m[5] * v2 + ww1 * ud;
+        const float n2 = m[6] * v0 + m[7] * v1 + m[8] * v2 + ww2 * ud;
+        s0[d] = n0;
+        s1[d] = n1;
+        s2[d] = n2;
+        const float v = wr0 * n0 + wr1 * n1 + wr2 * n2;
+        rv[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float waves[8];
+    sq = sum32(sq);
+    if (!(tid & 31)) waves[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 32) {
+        const float tot = sum32(tid < 8 ? waves[tid] : 0.f);
+        if (!tid) waves[0] = rsqrtf(tot / float(n_embd) + rms_eps);
+    }
+    __syncthreads();
+    const float inv = waves[0];
+    float *o = out + size_t(t) * n_embd;
+    Activation *p = packed + size_t(t) * (n_embd / 32);
+#pragma unroll
+    for (int i = 0; i < n_embd / 256; ++i) {
+        const int d = i * 256 + tid;
+        const float v = rv[i] * inv * gamma[d];
+        o[d] = v;
+        pack_lane(v, p, d);
+    }
 }
 
 // Fused direct-BAR-read 3-GPU all-reduce + hc_write_mix (eliminates branch_out/ffn_out round-trip in decode).
