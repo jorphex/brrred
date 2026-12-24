@@ -431,7 +431,7 @@ struct TpBlock {
         if (n >= 4) {
             const int z_split = n >= 256 ? 4 : 1;
             prepare_moe_wide_ep<<<ec, 1024, 0, s>>>(sc.moe_ids.data(), n, es, sc.moe_counts.data(), sc.moe_members.data());
-            mxfp4_expert_wmma_up_q8<<<dim3(moe_inner / 64, ec), dim3(32, 4), 0, s>>>(
+            mxfp4_expert_wmma_up_q8<<<dim3(moe_inner / 64, ec, z_split), dim3(32, 4), 0, s>>>(
                 sc.moe_counts.data(), sc.moe_members.data(), moe->up_exps.data(), sc.moe_latent_q.data(), sc.moe_mid_q.data());
             mxfp4_expert_wmma_down_4t<<<dim3(moe_latent / 64, ec, z_split), dim3(32, 4), 0, s>>>(
                 sc.moe_counts.data(), sc.moe_members.data(), moe->down_exps.data(), sc.moe_mid_q.data(), sc.moe_down.data());
@@ -521,7 +521,7 @@ struct TpBlock {
             p2p_moe_sum_norm_pack<<<n, 256, 0, s>>>(p0, p1, p2, moe->routed_norm.data(), sc.moe_latent_q.data());
             run_q8<moe_latent, n_embd>(s, moe->latent_up.data(), sc.moe_latent_q.data(), sc.moe_routed_out.data(), n);
             apply_lora(s, lora_latent_up.get(), sc.moe_latent_q.data(), sc.lora_mid.data(), sc.moe_routed_out.data(), n);
-            tp_hc_write_mix_add2<<<dim3((n_embd + 255) / 256, n), 256, 0, s>>>(
+            tp_hc_write_mix_add2<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
                 sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), sc.ffn_out.data(), sc.moe_routed_out.data());
         } else {
             p2p_sum3_hc_write_mix<<<dim3((n_embd + 255) / 256, n), 256, 0, s>>>(
@@ -537,7 +537,7 @@ struct TpBlock {
             moe_sum_norm_pack<<<n, 256, 0, s>>>(sc.moe_sum.data(), moe->routed_norm.data(), sc.moe_latent_q.data());
             run_q8<moe_latent, n_embd>(s, moe->latent_up.data(), sc.moe_latent_q.data(), sc.moe_routed_out.data(), n);
             apply_lora(s, lora_latent_up.get(), sc.moe_latent_q.data(), sc.lora_mid.data(), sc.moe_routed_out.data(), n);
-            tp_hc_write_mix_add2<<<dim3((n_embd + 255) / 256, n), 256, 0, s>>>(
+            tp_hc_write_mix_add2<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
                 sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), sc.ffn_out.data(), sc.moe_routed_out.data());
         } else {
             hc_write_mix<<<dim3((n_embd + 255) / 256, n), 256, 0, s>>>(

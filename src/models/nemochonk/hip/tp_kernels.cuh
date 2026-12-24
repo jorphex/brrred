@@ -137,22 +137,43 @@ static __global__ void tp_hc_write_mix_read_norm(float *__restrict__ streams,
     }
 }
 
-// Fused add_vec + hc_write_mix for MoE finish (eliminates separate add_vec launch and ffn_out round-trip).
+// Fused add_vec + hc_write_mix for MoE finish (float4 vectorized, eliminates separate add_vec launch and ffn_out round-trip).
 static __global__ void tp_hc_write_mix_add2(float *__restrict__ streams, const uint16_t *__restrict__ mix_bf16,
                                             const float *__restrict__ w, const float *__restrict__ u0,
                                             const float *__restrict__ u1) {
     const int t = blockIdx.y;
-    const int d = blockIdx.x * 256 + threadIdx.x;
-    if (d >= n_embd) return;
-    float *s0 = streams + size_t(t) * n_streams * n_embd + d;
-    const float v0 = s0[0 * n_embd], v1 = s0[1 * n_embd], v2 = s0[2 * n_embd];
-    const float u = u0[size_t(t) * n_embd + d] + u1[size_t(t) * n_embd + d];
+    const int d4 = blockIdx.x * 256 + threadIdx.x;
+    if (d4 >= n_embd / 4) return;
+    const int d = d4 * 4;
+    float4 *s0 = reinterpret_cast<float4 *>(streams + size_t(t) * n_streams * n_embd + d);
+    const float4 v0 = s0[0];
+    const float4 v1 = s0[n_embd / 4];
+    const float4 v2 = s0[2 * (n_embd / 4)];
+    const float4 a = *reinterpret_cast<const float4 *>(u0 + size_t(t) * n_embd + d);
+    const float4 b = *reinterpret_cast<const float4 *>(u1 + size_t(t) * n_embd + d);
+    const float ux = a.x + b.x, uy = a.y + b.y, uz = a.z + b.z, uw = a.w + b.w;
     float m[9];
 #pragma unroll
     for (int i = 0; i < 9; ++i) m[i] = bf16_to_f32(mix_bf16[i]);
-    s0[0 * n_embd] = m[0] * v0 + m[1] * v1 + m[2] * v2 + w[0] * u;
-    s0[1 * n_embd] = m[3] * v0 + m[4] * v1 + m[5] * v2 + w[1] * u;
-    s0[2 * n_embd] = m[6] * v0 + m[7] * v1 + m[8] * v2 + w[2] * u;
+    const float w0 = w[0], w1 = w[1], w2 = w[2];
+    s0[0] = {
+        m[0] * v0.x + m[1] * v1.x + m[2] * v2.x + w0 * ux,
+        m[0] * v0.y + m[1] * v1.y + m[2] * v2.y + w0 * uy,
+        m[0] * v0.z + m[1] * v1.z + m[2] * v2.z + w0 * uz,
+        m[0] * v0.w + m[1] * v1.w + m[2] * v2.w + w0 * uw,
+    };
+    s0[n_embd / 4] = {
+        m[3] * v0.x + m[4] * v1.x + m[5] * v2.x + w1 * ux,
+        m[3] * v0.y + m[4] * v1.y + m[5] * v2.y + w1 * uy,
+        m[3] * v0.z + m[4] * v1.z + m[5] * v2.z + w1 * uz,
+        m[3] * v0.w + m[4] * v1.w + m[5] * v2.w + w1 * uw,
+    };
+    s0[2 * (n_embd / 4)] = {
+        m[6] * v0.x + m[7] * v1.x + m[8] * v2.x + w2 * ux,
+        m[6] * v0.y + m[7] * v1.y + m[8] * v2.y + w2 * uy,
+        m[6] * v0.z + m[7] * v1.z + m[8] * v2.z + w2 * uz,
+        m[6] * v0.w + m[7] * v1.w + m[8] * v2.w + w2 * uw,
+    };
 }
 
 // Fused direct-BAR-read 3-GPU all-reduce + hc_write_mix + hc_read_norm (eliminates 28 launches + streams round-trip in decode).
@@ -618,14 +639,14 @@ static __global__ void mxfp4_expert_wmma_up_q8(const int *__restrict__ counts, c
     const int row0 = (blockIdx.x * 4 + wy) * 16;
     const int e = blockIdx.y;
     const int total = counts[e];
-    if (!total) return;
+    if (int(blockIdx.z) * 64 >= total) return;
 
     const int lane = threadIdx.x, r = lane & 15, half = (lane >> 4) * 8;
     const MXFP4 *w_row = w + size_t(e) * exp_blocks + size_t(row0 + r) * blocks;
     const int *m = members + size_t(e) * tp_max_batch;
     __shared__ float smem[16][64];
 
-    for (int off = 0; off < total; off += 64) {
+    for (int off = int(blockIdx.z) * 64; off < total; off += int(gridDim.z) * 64) {
         const int rem = total - off;
         const int nt = (rem + 15) / 16 < 4 ? (rem + 15) / 16 : 4;
         int ns[4]{};
