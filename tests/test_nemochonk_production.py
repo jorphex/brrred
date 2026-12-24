@@ -330,6 +330,24 @@ class NemoChonkProductionTest(unittest.TestCase):
                     gpus="0000:01:00.0", production=True, lora=lora,
                 )
 
+    def test_malformed_tool_call_falls_back_to_content(self):
+        model = ChatModel("nemochonk", _FakeNemoTokenizer(), depth=1)
+        model.production = True
+        req = ChatRequest(
+            [1], 32, {}, True,
+            schemas={"read_file": {"type": "object", "properties": {"path": {"type": "string"}}}},
+        )
+        # Missing [ARGS] and unknown tool name should fall back to content instead of crashing with 500
+        deltas = list(model.pieces(req, [1000, TOOL_CALLS, 1002, EOS]))
+        self.assertTrue(deltas[-1].stop)
+        self.assertIsNone(deltas[-1].call)
+        self.assertEqual("".join(d.content for d in deltas), "plan42")
+        # Malformed JSON after [ARGS] also falls back cleanly
+        deltas2 = list(model.pieces(req, [TOOL_CALLS, 1003, ARGS, 1000, EOS]))
+        self.assertTrue(deltas2[-1].stop)
+        self.assertIsNone(deltas2[-1].call)
+        self.assertIn("read_file", "".join(d.content for d in deltas2))
+
 
 if __name__ == "__main__":
     unittest.main()

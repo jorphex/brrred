@@ -5,8 +5,10 @@ from collections import deque
 from concurrent.futures import CancelledError
 import hmac
 import json
+import sys
 import threading
 import time
+import traceback
 from typing import NamedTuple
 import uuid
 
@@ -306,6 +308,7 @@ def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0
         except CancelledError:
             return _error(499, "Client disconnected.")
         except Exception:
+            traceback.print_exc(file=sys.stderr)
             return _error(500, "Model execution failed.")
 
     def drain(job):

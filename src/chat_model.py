@@ -435,6 +435,19 @@ class ChatModel:
         thinking = stopped = invalid = in_call = False
         call_ids = []
         count = 0
+        def _flush_call(stop=False):
+            nonlocal in_call
+            ids_copy = list(call_ids)
+            call_ids.clear()
+            in_call = False
+            try:
+                call = parse_nemo_call(self.tokenizer, ids_copy, request.schemas)
+                return Delta(call=call, stop=stop)
+            except ValueError:
+                text_ids = [t for t in ids_copy if t >= NEMO_FIRST_TEXT]
+                fallback = self.tokenizer.decode(text_ids).decode("utf-8", errors="replace") if text_ids else ""
+                return Delta(content=fallback, stop=stop)
+
         for count, token in enumerate(ids, start=1):
             if invalid or stopped or count > request.limit or type(token) is not int or not 0 <= token < 262144:
                 invalid = True
@@ -443,20 +456,17 @@ class ChatModel:
             if token == NEMO_EOS:
                 stopped = True
                 if in_call:
-                    call = parse_nemo_call(self.tokenizer, call_ids, request.schemas)
-                    call_ids.clear()
-                    in_call = False
-                    yield Delta(call=call, stop=True)
+                    yield _flush_call(stop=True)
                 elif thinking:
                     yield Delta(reasoning_content=r_dec.decode(b"", final=True), stop=True)
                 else:
                     yield Delta(content=c_dec.decode(b"", final=True), stop=True)
             elif token == NEMO_TOOL_CALLS:
-                check(request.schemas, "unexpected NemoChonk tool call")
-                if in_call:
-                    call = parse_nemo_call(self.tokenizer, call_ids, request.schemas)
-                    call_ids.clear()
-                    yield Delta(call=call)
+                if not request.schemas:
+                    yield Delta()
+                elif in_call:
+                    yield _flush_call(stop=False)
+                    in_call = True
                 else:
                     flushed = r_dec.decode(b"", final=True) if thinking else c_dec.decode(b"", final=True)
                     thinking = False
