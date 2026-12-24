@@ -73,6 +73,18 @@ Wait until `/ready` returns HTTP 200.
 With `--warm`, cold weight loading across three GPUs finishes in about 13 seconds automatically on startup.
 NemoChonk uses 3-GPU Tensor/Expert Parallelism when full P2P is available and automatically falls back to 3-GPU Pipeline Parallelism on non-P2P hosts (or when `ENGINE_NEMOCHONK_PP=1` is set).
 
+To apply a GGUF v3 LoRA adapter (`F16` or `F32`) at runtime without modifying base weights, add `--lora` (and optional `--lora-scale`, default `1.0`):
+
+```bash
+python3 -B -m src.serve nemochonk \
+	/path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+	--draft /path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+	--lora /path/to/adapter.gguf \
+	--lora-scale 1.0 \
+	--warm \
+	--port 8091
+```
+
 ### Serve Muse Glimmer 1.5 30B on one GPU
 
 Set `ENGINE_API_KEY` if you want bearer authentication on loopback.
