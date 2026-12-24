@@ -14,7 +14,7 @@ All GPU models support a 262,144-token context window on AMD Radeon AI PRO R9700
 
 | Model | GPUs | Quantization | Prefill | Decode | Production features |
 | --- | --- | --- | --- | --- | --- |
-| Mistral NemoChonk 95B A7B | 3 | MXFP4 with MTP `blk.40` | 3,558 to 3,792 tok/s (TP=3, 4,829 at 16K) / 3,062 tok/s (PP=3) | 124 to 154 tok/s (TP=3 MTP-2) | Tool calls, `reasoning_content`, `json_schema`, RAM LRU cache pool with per-slot checkpoints, automatic PP=3 fallback when P2P is unavailable |
+| Mistral NemoChonk 95B A7B | 3 | MXFP4 with MTP `blk.40` | 3,670 to 3,867 tok/s (TP=3, 3,255 at 245K) / 3,062 tok/s (PP=3) | 130 to 162 tok/s (TP=3 MTP-2) | Tool calls, `reasoning_content`, `json_schema`, RAM LRU cache pool with per-slot checkpoints, automatic PP=3 fallback when P2P is unavailable |
 | Muse Glimmer 1.5 30B | 1 (or 2 with `--mirror`) | INT4 Q4_K with DFlash2 | 977 to 1,448 tok/s (1,709 to 2,364 tok/s on 2 GPUs) | 61 to 118 tok/s | Tool calls, `reasoning_content`, prompt checkpoints, multi-slot cache |
 | Swift Qwen4 35B A3B | 2 | Q8_0 with DFlash2 | 2,864 to 3,472 tok/s | 121 to 534 tok/s | 262K sparse indexed attention, host-RAM PLE tables |
 | Qwen3-Embedding-8B | 1 | Q8_0 | 17 ms per query | Not applicable | OpenAI `/v1/embeddings`, 4,096-dim L2-normalized vectors |

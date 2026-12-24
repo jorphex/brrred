@@ -423,37 +423,59 @@ static __global__ void tp_gdp_gate_norm_pack(const float *__restrict__ core, con
     pack_lane(v * inv * norm_w[idx], dst, idx);
 }
 
-// Multi-token router GEMV (N=1..3): reads FP32 gate_inp ONCE for all N tokens via float4 loads.
-template<int N>
-static __global__ void router_gemv_n(const float *__restrict__ x, const float *__restrict__ gate,
-                                     float *__restrict__ logits) {
-    const int e = blockIdx.x * 4 + threadIdx.y;
-    const int lane = threadIdx.x;
-    const float4 *w = reinterpret_cast<const float4 *>(gate + size_t(e) * n_embd);
-    const float4 *x0 = reinterpret_cast<const float4 *>(x);
-    const float4 *x1 = reinterpret_cast<const float4 *>(x + n_embd);
-    const float4 *x2 = reinterpret_cast<const float4 *>(x + 2 * n_embd);
-    float a0 = 0.f, a1 = 0.f, a2 = 0.f;
-    for (int i = lane; i < n_embd / 4; i += 32) {
-        const float4 wv = w[i];
-        const float4 v0 = x0[i];
-        a0 = fmaf(wv.x, v0.x, fmaf(wv.y, v0.y, fmaf(wv.z, v0.z, fmaf(wv.w, v0.w, a0))));
-        if constexpr (N >= 2) {
-            const float4 v1 = x1[i];
-            a1 = fmaf(wv.x, v1.x, fmaf(wv.y, v1.y, fmaf(wv.z, v1.z, fmaf(wv.w, v1.w, a1))));
-        }
-        if constexpr (N >= 3) {
-            const float4 v2 = x2[i];
-            a2 = fmaf(wv.x, v2.x, fmaf(wv.y, v2.y, fmaf(wv.z, v2.z, fmaf(wv.w, v2.w, a2))));
+// Fused 8-tile INT8 WMMA + optional capped ReLU^2 + Q8_0 pack (Height must be a multiple of 64, n % 128 == 0).
+template<int Width, int Height, bool Act>
+static __global__ void tp_q8_wmma_i8_8t_pack(const Weight *__restrict__ w, const Activation *__restrict__ x,
+                                             Activation *__restrict__ out_q) {
+    using Int8x8 = signed char __attribute__((ext_vector_type(8)));
+    using Int32x8 = int __attribute__((ext_vector_type(8)));
+    constexpr int blocks = Width / 32;
+    const int wy = threadIdx.y;
+    const int row0 = (blockIdx.x * 4 + wy) * 16;
+    const int t0 = blockIdx.y * 128;
+    const int lane = threadIdx.x, r = lane & 15, half = (lane >> 4) * 8;
+    const Weight *w_row = w + size_t(row0 + r) * blocks;
+
+    float acc[8][8]{};
+    for (int b = 0; b < blocks; ++b) {
+        const Weight &wb = w_row[b];
+        Int8x8 a0, a1;
+        __builtin_memcpy(&a0, wb.qs + half, 8);
+        __builtin_memcpy(&a1, wb.qs + 16 + half, 8);
+        const float wd = float(wb.d);
+        float wds[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wds[i] = __shfl(wd, half + i, 32);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const Activation &xb = x[size_t(t0 + k * 16 + r) * blocks + b];
+            Int8x8 b0, b1;
+            __builtin_memcpy(&b0, xb.qs + half, 8);
+            __builtin_memcpy(&b1, xb.qs + 16 + half, 8);
+            Int32x8 dot{};
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, dot, false);
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, dot, false);
+            const float xd = float(xb.data.d);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[k][i] = fmaf(wds[i] * xd, float(dot[i]), acc[k][i]);
         }
     }
-    a0 = sum32(a0);
-    if constexpr (N >= 2) a1 = sum32(a1);
-    if constexpr (N >= 3) a2 = sum32(a2);
-    if (!lane) {
-        logits[e] = a0;
-        if constexpr (N >= 2) logits[n_experts + e] = a1;
-        if constexpr (N >= 3) logits[2 * n_experts + e] = a2;
+    __shared__ float smem[16][64];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float v = acc[k][i];
+            if constexpr (Act) v = activate_capped_relu2(v);
+            smem[r][wy * 16 + half + i] = v;
+        }
+        __syncthreads();
+        for (int row = wy; row < 16; row += 4) {
+            Activation *dst = out_q + size_t(t0 + k * 16 + row) * (Height / 32) + blockIdx.x * 2;
+            pack_lane(smem[row][lane], dst, lane);
+            pack_lane(smem[row][32 + lane], dst + 1, lane);
+        }
+        __syncthreads();
     }
 }
 

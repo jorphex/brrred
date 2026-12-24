@@ -542,6 +542,40 @@ static __global__ void router_gemv(const float *__restrict__ x, const float *__r
     }
 }
 
+// Multi-token router GEMV (N=1..3): reads FP32 gate_inp ONCE for all N tokens via float4 loads.
+template<int N>
+static __global__ void router_gemv_n(const float *__restrict__ x, const float *__restrict__ gate,
+                                     float *__restrict__ logits) {
+    const int e = blockIdx.x * 4 + threadIdx.y;
+    const int lane = threadIdx.x;
+    const float4 *w = reinterpret_cast<const float4 *>(gate + size_t(e) * n_embd);
+    const float4 *x0 = reinterpret_cast<const float4 *>(x);
+    const float4 *x1 = reinterpret_cast<const float4 *>(x + n_embd);
+    const float4 *x2 = reinterpret_cast<const float4 *>(x + 2 * n_embd);
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+    for (int i = lane; i < n_embd / 4; i += 32) {
+        const float4 wv = w[i];
+        const float4 v0 = x0[i];
+        a0 = fmaf(wv.x, v0.x, fmaf(wv.y, v0.y, fmaf(wv.z, v0.z, fmaf(wv.w, v0.w, a0))));
+        if constexpr (N >= 2) {
+            const float4 v1 = x1[i];
+            a1 = fmaf(wv.x, v1.x, fmaf(wv.y, v1.y, fmaf(wv.z, v1.z, fmaf(wv.w, v1.w, a1))));
+        }
+        if constexpr (N >= 3) {
+            const float4 v2 = x2[i];
+            a2 = fmaf(wv.x, v2.x, fmaf(wv.y, v2.y, fmaf(wv.z, v2.z, fmaf(wv.w, v2.w, a2))));
+        }
+    }
+    a0 = sum32(a0);
+    if constexpr (N >= 2) a1 = sum32(a1);
+    if constexpr (N >= 3) a2 = sum32(a2);
+    if (!lane) {
+        logits[e] = a0;
+        if constexpr (N >= 2) logits[n_experts + e] = a1;
+        if constexpr (N >= 3) logits[2 * n_experts + e] = a2;
+    }
+}
+
 static __global__ void router_wmma(const float *__restrict__ x, const float *__restrict__ gate,
                                    float *__restrict__ logits) {
     using Half8 = _Float16 __attribute__((ext_vector_type(8)));
@@ -614,12 +648,18 @@ static __global__ void route_top10(const float *__restrict__ logits, const float
 // ---------------- MXFP4 Expert Kernels (768 -> 4096 -> 768) ----------------
 
 static __device__ __forceinline__ int mxfp4_block_dot(const MXFP4 &w, const Activation &x) {
+    uint64_t p0, p1;
+    __builtin_memcpy(&p0, w.pairs, 8);
+    __builtin_memcpy(&p1, w.pairs + 8, 8);
     int8_t wlo[16], whi[16];
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const uint8_t p = w.pairs[j];
-        wlo[j] = e2m1_twice(p & 15u);
-        whi[j] = e2m1_twice(p >> 4);
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t q0 = uint8_t(p0 >> (j * 8));
+        const uint8_t q1 = uint8_t(p1 >> (j * 8));
+        wlo[j] = e2m1_twice(q0 & 15u);
+        whi[j] = e2m1_twice(q0 >> 4);
+        wlo[8 + j] = e2m1_twice(q1 & 15u);
+        whi[8 + j] = e2m1_twice(q1 >> 4);
     }
     return dot8_i8(wlo, x.qs) + dot8_i8(wlo + 8, x.qs + 8) +
            dot8_i8(whi, x.qs + 16) + dot8_i8(whi + 8, x.qs + 24);
@@ -1129,6 +1169,52 @@ static __global__ void idx_scores_batch(const float *__restrict__ q, const float
             sc = fmaf(fmaxf(dot, 0.f), wv[h], sc);
         }
         if (!lane) scores[size_t(t) * max_context + ik] = sc;
+    }
+}
+
+// Lightning Indexer scores: 4-tile (64 queries) x 16 keys FP16 WMMA (4x lower idx_k_cache traffic).
+static __global__ void idx_scores_wmma_4t(const float *__restrict__ q, const float *__restrict__ w_idx,
+                                          const _Float16 *__restrict__ k_cache, const Position *pos,
+                                          float *__restrict__ scores) {
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    using Float8 = float __attribute__((ext_vector_type(8)));
+    const int t0 = blockIdx.x * 64;
+    const int k0 = (blockIdx.y * 4 + threadIdx.y) * 16;
+    const int max_vis = pos->start + t0 + 64;
+    if (max_vis <= idx_top_k || k0 >= max_vis) return;
+    const int lane = threadIdx.x, r = lane & 15, half = (lane >> 4) * 8;
+    const int k_idx = min(k0 + r, max_vis - 1);
+    Half8 key[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) __builtin_memcpy(&key[k], k_cache + size_t(k_idx) * idx_dim + k * 16 + half, sizeof(Half8));
+    float acc[4][8]{};
+    for (int h = 0; h < 4; ++h) {
+#pragma unroll
+        for (int qt = 0; qt < 4; ++qt) {
+            const int tr = t0 + qt * 16 + r;
+            const float wv = w_idx[size_t(tr) * 4 + h];
+            Float8 dot{};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                Float8 qf;
+                __builtin_memcpy(&qf, q + size_t(tr * 4 + h) * idx_dim + k * 16 + half, sizeof(Float8));
+                dot = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(key[k], __builtin_convertvector(qf, Half8), dot);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[qt][i] = fmaf(fmaxf(dot[i], 0.f), wv, acc[qt][i]);
+        }
+    }
+#pragma unroll
+    for (int qt = 0; qt < 4; ++qt) {
+        const int tr = t0 + qt * 16 + r;
+        const int vis = pos->start + tr + 1;
+        if (vis > idx_top_k) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int ik = k0 + half + i;
+                if (ik < vis) scores[size_t(tr) * max_context + ik] = acc[qt][i];
+            }
+        }
     }
 }
 

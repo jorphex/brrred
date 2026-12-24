@@ -353,7 +353,11 @@ struct TpBlock {
                 idx_q_ln_pack<<<n, 256, 0, s>>>(sc.norm_x.data(), attn->idx_q_norm.data(), attn->idx_q_norm_b.data(), sc.act_embd.data());
                 run_q8<n_embd, idx_heads * idx_dim>(s, attn->idx_q_b.data(), sc.act_embd.data(), sc.idx_q.data(), n);
                 idx_proj_weights<<<dim3(idx_heads, n), 256, 0, s>>>(sc.norm_x.data(), attn->idx_proj.data(), sc.idx_w.data());
-                if (n % 16 == 0) {
+                if (n % 64 == 0) {
+                    const int k_blks = max_vis > 0 ? (max_vis + 63) / 64 : (max_context / 64);
+                    idx_scores_wmma_4t<<<dim3(n / 64, k_blks), dim3(32, 4), 0, s>>>(
+                        sc.idx_q.data(), sc.idx_w.data(), attn->idx_k_cache.data(), d_pos, sc.idx_scores.data());
+                } else if (n % 16 == 0) {
                     const int k_blks = max_vis > 0 ? (max_vis + 63) / 64 : (max_context / 64);
                     idx_scores_wmma<<<dim3(n / 16, k_blks), dim3(32, 4), 0, s>>>(
                         sc.idx_q.data(), sc.idx_w.data(), attn->idx_k_cache.data(), d_pos, sc.idx_scores.data());
@@ -384,8 +388,13 @@ struct TpBlock {
             router_gemv<<<dim3(n_experts, n), 256, 0, s>>>(sc.shortcut_x.data(), moe->gate_inp.data(), sc.moe_logits.data());
         }
         route_top10<<<n, 32, 0, s>>>(sc.moe_logits.data(), moe->exp_probs_b.data(), sc.moe_ids.data(), sc.moe_weights.data());
-        run_q8<n_embd, moe_latent>(s, moe->latent_down.data(), sc.act_shortcut.data(), sc.moe_latent_in.data(), n);
-        pack_q8_kernel<<<n * moe_latent / 256, 256, 0, s>>>(sc.moe_latent_in.data(), sc.moe_latent_q.data());
+        if (n % 128 == 0) {
+            tp_q8_wmma_i8_8t_pack<n_embd, moe_latent, false><<<dim3(moe_latent / 64, n / 128), dim3(32, 4), 0, s>>>(
+                moe->latent_down.data(), sc.act_shortcut.data(), sc.moe_latent_q.data());
+        } else {
+            run_q8<n_embd, moe_latent>(s, moe->latent_down.data(), sc.act_shortcut.data(), sc.moe_latent_in.data(), n);
+            pack_q8_kernel<<<n * moe_latent / 256, 256, 0, s>>>(sc.moe_latent_in.data(), sc.moe_latent_q.data());
+        }
 
         const int es = ep_start[rank], ec = ep_count[rank], ee = es + ec;
         if (n >= 4) {
@@ -418,8 +427,13 @@ struct TpBlock {
                                            sc.norm_x.data(), sc.act_embd.data());
         }
         engine::hip::check(hipGetLastError());
-        run_q8<n_embd, moe_inner>(s, moe->up_shexp.data(), sc.act_embd.data(), sc.dense_mid.data(), n);
-        activate_and_pack_q8<<<n * moe_inner / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
+        if (n % 128 == 0) {
+            tp_q8_wmma_i8_8t_pack<n_embd, moe_inner, true><<<dim3(moe_inner / 64, n / 128), dim3(32, 4), 0, s>>>(
+                moe->up_shexp.data(), sc.act_embd.data(), sc.act_inner.data());
+        } else {
+            run_q8<n_embd, moe_inner>(s, moe->up_shexp.data(), sc.act_embd.data(), sc.dense_mid.data(), n);
+            activate_and_pack_q8<<<n * moe_inner / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
+        }
         run_q8<moe_inner, n_embd>(s, moe->down_shexp.data(), sc.act_inner.data(), sc.ffn_out.data(), n);
     }
 
@@ -443,8 +457,13 @@ struct TpBlock {
         }
         engine::hip::check(hipGetLastError());
         if (dense) {
-            run_q8<n_embd, tp_dense_inner>(s, dense->up.data(), sc.act_embd.data(), sc.dense_mid.data(), n);
-            activate_and_pack_q8<<<n * tp_dense_inner / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
+            if (n % 128 == 0) {
+                tp_q8_wmma_i8_8t_pack<n_embd, tp_dense_inner, true><<<dim3(tp_dense_inner / 64, n / 128), dim3(32, 4), 0, s>>>(
+                    dense->up.data(), sc.act_embd.data(), sc.act_inner.data());
+            } else {
+                run_q8<n_embd, tp_dense_inner>(s, dense->up.data(), sc.act_embd.data(), sc.dense_mid.data(), n);
+                activate_and_pack_q8<<<n * tp_dense_inner / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
+            }
             run_q8<tp_dense_inner, n_embd>(s, dense->down.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
         } else {
             run_q8<n_embd, moe_inner>(s, moe->up_shexp.data(), sc.act_embd.data(), sc.dense_mid.data(), n);

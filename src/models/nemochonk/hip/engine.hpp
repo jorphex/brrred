@@ -897,7 +897,7 @@ struct MtpHead {
                     activate_and_pack_q8<<<moe_inner / 256, 256, 0, st>>>(sc.dense_mid.data(), sc.act_inner.data());
                     run_q8<moe_inner, n_embd>(st, moe.down_shexp.data(), sc.act_inner.data(), sc.ffn_out.data(), 1);
 
-                    router_gemv<<<dim3(n_experts, 1), 256, 0, st>>>(sc.shortcut_x.data(), moe.gate_inp.data(), sc.moe_logits.data());
+                    router_gemv_n<1><<<n_experts / 4, dim3(32, 4), 0, st>>>(sc.shortcut_x.data(), moe.gate_inp.data(), sc.moe_logits.data());
                     route_top10<<<1, 32, 0, st>>>(sc.moe_logits.data(), moe.exp_probs_b.data(), sc.moe_ids.data(), sc.moe_weights.data());
                     run_q8<n_embd, moe_latent>(st, moe.latent_down.data(), sc.act_shortcut.data(), sc.moe_latent_in.data(), 1);
                     pack_q8_kernel<<<moe_latent / 256, 256, 0, st>>>(sc.moe_latent_in.data(), sc.moe_latent_q.data());
