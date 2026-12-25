@@ -28,11 +28,16 @@ public:
                 (count==4 && bytes==2615290976ULL) ||
                 (count==52 && bytes==15686273440ULL)) && file.tellg()==std::streamoff(bytes),"Glimmer model");
     }
-    template<class T> std::vector<T> read(const std::string &key, size_t n) {
+    std::pair<size_t, size_t> locate(const std::string &key, size_t expected_bytes) {
         std::string name;
-        size_t offset,size;
-        require((index>>name>>offset>>size) && name==key && size==n*sizeof(T) &&
+        size_t offset, size;
+        require((index>>name>>offset>>size) && name==key && size==expected_bytes &&
                 offset%32==0 && size<=bytes && offset<=bytes-size,"Glimmer directory");
+        return {offset, size};
+    }
+    size_t file_bytes() const { return bytes; }
+    template<class T> std::vector<T> read(const std::string &key, size_t n) {
+        auto [offset, size] = locate(key, n*sizeof(T));
         std::vector<T> data(n);
         require(file.seekg(offset) && file.read(reinterpret_cast<char *>(data.data()),size),"Glimmer tensor");
         return data;

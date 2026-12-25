@@ -2,8 +2,147 @@
 #ifdef ENGINE_GLIMMER_LONG
 #include "draft.cuh"
 #include <atomic>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace engine::glimmer {
+
+// Read-only mmap wrapper for zero-copy parallel GGUF weight loading.
+struct MappedGGUF {
+    const char *base = nullptr;
+    size_t size = 0;
+    explicit MappedGGUF(const char *path, size_t expected) : size(expected) {
+        int fd = ::open(path, O_RDONLY);
+        require(fd >= 0, "Glimmer mmap open");
+        void *p = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        require(p != MAP_FAILED, "Glimmer mmap");
+        ::madvise(p, size, MADV_SEQUENTIAL);
+        base = static_cast<const char *>(p);
+    }
+    ~MappedGGUF() { if (base) ::munmap(const_cast<char *>(base), size); }
+    MappedGGUF(const MappedGGUF &) = delete;
+    MappedGGUF &operator=(const MappedGGUF &) = delete;
+    template<class T> const T *at(size_t offset) const {
+        return reinterpret_cast<const T *>(base + offset);
+    }
+};
+
+// Reusable pinned double-buffer + parallel CPU transpose uploader for one GPU.
+struct TileUploader {
+    int ordinal;
+    hipStream_t stream;
+    static constexpr size_t max_tiles = 128 * (features / 256); // 128 * 130 = 16640 tiles (~38 MiB/buf)
+    Tile *buf[2]{};
+    hipEvent_t ev[2]{};
+    int cur = 0;
+    int nthreads;
+
+    TileUploader(int ord, hipStream_t s, int threads = 6) : ordinal(ord), stream(s), nthreads(threads) {
+        check(hipSetDevice(ordinal));
+        for (int b = 0; b < 2; ++b) {
+            check(hipHostMalloc(&buf[b], max_tiles * sizeof(Tile), hipHostMallocPortable));
+            check(hipEventCreateWithFlags(&ev[b], hipEventDisableTiming));
+        }
+    }
+    ~TileUploader() {
+        check(hipSetDevice(ordinal));
+        hip::cleanup(hipStreamSynchronize(stream));
+        for (int b = 0; b < 2; ++b) {
+            if (ev[b]) hip::cleanup(hipEventDestroy(ev[b]));
+            if (buf[b]) hip::cleanup(hipHostFree(buf[b]));
+        }
+    }
+
+    template<class T> std::unique_ptr<Buffer<T>> upload_raw(const T *src, size_t count) {
+        check(hipSetDevice(ordinal));
+        auto m = std::make_unique<Buffer<T>>(count);
+        check(hipMemcpyAsync(m->data(), src, count * sizeof(T), hipMemcpyHostToDevice, stream));
+        return m;
+    }
+
+    Device::Matrix upload_rows(const Q4 *w, int cols, size_t row_off, size_t row_cnt) {
+        check(hipSetDevice(ordinal));
+        const size_t blocks = cols / 256;
+        const size_t groups = row_cnt / 16;
+        const size_t chunk = std::max<size_t>(1, std::min<size_t>(128, max_tiles / blocks));
+        auto m = std::make_unique<Buffer<Tile>>(blocks * groups);
+        for (size_t i = 0; i < groups; i += chunk) {
+            const size_t n = std::min(chunk, groups - i);
+            const int slot = cur;
+            cur ^= 1;
+            check(hipEventSynchronize(ev[slot]));
+            Tile *stage = buf[slot];
+            auto work = [&](size_t g0, size_t g1) {
+                for (size_t j = g0; j < g1; ++j)
+                    for (int row = 0; row < 16; ++row)
+                        for (size_t b = 0; b < blocks; ++b) {
+                            const Weight weight = transpose(w[(row_off + (i + j) * 16 + row) * blocks + b]);
+                            auto &tile = stage[j * blocks + b];
+                            tile.header[row] = weight.header;
+                            std::memcpy(tile.data[row], weight.lane, sizeof(weight.lane));
+                        }
+            };
+            if (nthreads > 1 && n >= size_t(nthreads)) {
+                std::vector<std::thread> workers;
+                workers.reserve(nthreads - 1);
+                for (int t = 0; t < nthreads - 1; ++t)
+                    workers.emplace_back(work, n * t / nthreads, n * (t + 1) / nthreads);
+                work(n * (nthreads - 1) / nthreads, n);
+                for (auto &th : workers) th.join();
+            } else {
+                work(0, n);
+            }
+            check(hipMemcpyAsync(m->data() + i * blocks, stage, n * blocks * sizeof(Tile), hipMemcpyHostToDevice, stream));
+            check(hipEventRecord(ev[slot], stream));
+        }
+        return m;
+    }
+
+    Device::Matrix upload_cols(const Q4 *w, int full_cols, size_t rows, size_t col_blk_off, size_t col_blks) {
+        check(hipSetDevice(ordinal));
+        const size_t full_blks = full_cols / 256;
+        const size_t groups = rows / 16;
+        const size_t chunk = std::max<size_t>(1, std::min<size_t>(128, max_tiles / col_blks));
+        auto m = std::make_unique<Buffer<Tile>>(col_blks * groups);
+        for (size_t i = 0; i < groups; i += chunk) {
+            const size_t n = std::min(chunk, groups - i);
+            const int slot = cur;
+            cur ^= 1;
+            check(hipEventSynchronize(ev[slot]));
+            Tile *stage = buf[slot];
+            auto work = [&](size_t g0, size_t g1) {
+                for (size_t j = g0; j < g1; ++j)
+                    for (int row = 0; row < 16; ++row)
+                        for (size_t b = 0; b < col_blks; ++b) {
+                            const Weight weight = transpose(w[((i + j) * 16 + row) * full_blks + col_blk_off + b]);
+                            auto &tile = stage[j * col_blks + b];
+                            tile.header[row] = weight.header;
+                            std::memcpy(tile.data[row], weight.lane, sizeof(weight.lane));
+                        }
+            };
+            if (nthreads > 1 && n >= size_t(nthreads)) {
+                std::vector<std::thread> workers;
+                workers.reserve(nthreads - 1);
+                for (int t = 0; t < nthreads - 1; ++t)
+                    workers.emplace_back(work, n * t / nthreads, n * (t + 1) / nthreads);
+                work(n * (nthreads - 1) / nthreads, n);
+                for (auto &th : workers) th.join();
+            } else {
+                work(0, n);
+            }
+            check(hipMemcpyAsync(m->data() + i * col_blks, stage, n * col_blks * sizeof(Tile), hipMemcpyHostToDevice, stream));
+            check(hipEventRecord(ev[slot], stream));
+        }
+        return m;
+    }
+
+    void finish() {
+        check(hipSetDevice(ordinal));
+        check(hipStreamSynchronize(stream));
+    }
+};
 
 constexpr int tp_heads = heads / 2;           // 16
 constexpr int tp_kv = kv / 2;                 // 128 (1 KV head per rank)
@@ -798,7 +937,7 @@ struct TpRank {
     };
     DecodeGraph graph[3]; // 0: width=1, 1: width=5, 2: width=8
 
-    TpRank(int ord)
+    TpRank(int ord, const float *shared_rot)
         : ordinal(ord),
           v_cnt(ord == 0 ? tp_vocab0 : tp_vocab1),
           v_off(ord == 0 ? 0 : tp_vocab0),
@@ -825,17 +964,8 @@ struct TpRank {
             check(hipMemsetAsync(buf->data(), 0, buf->size() * sizeof(_Float16), stream.get()));
         double table[32];
         for (int i = 0; i < 32; ++i) table[i] = std::exp2(double(i) / 32);
-        check(hipMemcpy(powers.data(), table, sizeof(table), hipMemcpyHostToDevice));
-        Row rot(rotation.size());
-        for (int t = 0; t < target_capacity; ++t) {
-            float theta = float(t);
-            for (int j = 0; j < dim; j += 2) {
-                rot[t * dim + j] = std::cos(theta);
-                rot[t * dim + j + 1] = std::sin(theta);
-                theta *= std::pow(500000.f, -2.f / dim);
-            }
-        }
-        check(hipMemcpy(rotation.data(), rot.data(), rot.size() * sizeof(float), hipMemcpyHostToDevice));
+        check(hipMemcpyAsync(powers.data(), table, sizeof(table), hipMemcpyHostToDevice, stream.get()));
+        check(hipMemcpyAsync(rotation.data(), shared_rot, rotation.size() * sizeof(float), hipMemcpyHostToDevice, stream.get()));
         stream.sync();
     }
 
@@ -944,7 +1074,7 @@ public:
     // Instead of a separate Device, TpDraft talks directly to TpTarget!
     Device::Matrix full_output_r0; // full 202048-row output on rank 0 for DFlash2 draft
 
-    explicit TpTarget(Source &src) {
+    TpTarget(const char *path, Source &src) {
         int can01 = 0, can10 = 0;
         check(hipDeviceCanAccessPeer(&can01, 0, 1));
         check(hipDeviceCanAccessPeer(&can10, 1, 0));
@@ -965,54 +1095,97 @@ public:
         staging.reset(stg);
         check(hipHostMalloc(&h_ctrl, sizeof(PinnedCtrl), hipHostMallocPortable));
 
-        r[0] = std::make_unique<TpRank>(0);
-        r[1] = std::make_unique<TpRank>(1);
-
-        auto emb = src.read<Q4>("token_embd", vocab * (hidden / 256));
-        r[0]->lookup = r[0]->upload_vec(emb);
-        r[1]->lookup = r[1]->upload_vec(emb);
-
+        // Parse entire directory upfront (< 1 ms) and mmap file once for zero-copy parallel load.
+        MappedGGUF mm(path, src.file_bytes());
+        struct LayerOffs {
+            size_t pre, qn, kn, post, pre_ff, post_ff;
+            size_t q, k, v, gate, o, ff_gate, up, down;
+        };
+        const size_t emb_off = src.locate("token_embd", size_t(vocab) * (hidden / 256) * sizeof(Q4)).first;
+        std::vector<LayerOffs> lo(52);
         for (int i = 0; i < 52; ++i) {
             const std::string p = "blk." + std::to_string(i) + ".";
-            auto pre = src.read<float>(p + "attn_norm", hidden);
-            auto qn = src.read<float>(p + "attn_q_norm", dim);
-            auto kn = src.read<float>(p + "attn_k_norm", dim);
-            auto post = src.read<float>(p + "post_attention_norm", hidden);
-            auto pre_ff = src.read<float>(p + "ffn_norm", hidden);
-            auto post_ff = src.read<float>(p + "post_ffw_norm", hidden);
-            auto wq = src.read<Q4>(p + "attn_q", heads * dim * (hidden / 256));
-            auto wk = src.read<Q4>(p + "attn_k", kv * (hidden / 256));
-            auto wv = src.read<Q4>(p + "attn_v", kv * (hidden / 256));
-            auto wg = src.read<Q4>(p + "attn_gate", heads * dim * (hidden / 256));
-            auto wo = src.read<Q4>(p + "attn_output", hidden * (heads * dim / 256));
-            auto wfg = src.read<Q4>(p + "ffn_gate", ff * (hidden / 256));
-            auto wup = src.read<Q4>(p + "ffn_up", ff * (hidden / 256));
-            auto wdn = src.read<Q4>(p + "ffn_down", hidden * (ff / 256));
-
-            for (int k = 0; k < 2; ++k) {
-                r[k]->layers.push_back({
-                    r[k]->upload_vec(pre), r[k]->upload_vec(qn), r[k]->upload_vec(kn),
-                    r[k]->upload_vec(post), r[k]->upload_vec(pre_ff), r[k]->upload_vec(post_ff),
-                    r[k]->upload_tile_rows(wq, hidden, k * tp_heads * dim, tp_heads * dim),
-                    r[k]->upload_tile_rows(wk, hidden, k * tp_kv, tp_kv),
-                    r[k]->upload_tile_rows(wv, hidden, k * tp_kv, tp_kv),
-                    r[k]->upload_tile_rows(wg, hidden, k * tp_heads * dim, tp_heads * dim),
-                    r[k]->upload_tile_cols(wo, heads * dim, hidden, k * (tp_heads * dim / 256), tp_heads * dim / 256),
-                    r[k]->upload_tile_rows(wfg, hidden, k * tp_ff, tp_ff),
-                    r[k]->upload_tile_rows(wup, hidden, k * tp_ff, tp_ff),
-                    r[k]->upload_tile_cols(wdn, ff, hidden, k * (tp_ff / 256), tp_ff / 256),
-                });
-            }
+            lo[i] = {
+                src.locate(p + "attn_norm", hidden * sizeof(float)).first,
+                src.locate(p + "attn_q_norm", dim * sizeof(float)).first,
+                src.locate(p + "attn_k_norm", dim * sizeof(float)).first,
+                src.locate(p + "post_attention_norm", hidden * sizeof(float)).first,
+                src.locate(p + "ffn_norm", hidden * sizeof(float)).first,
+                src.locate(p + "post_ffw_norm", hidden * sizeof(float)).first,
+                src.locate(p + "attn_q", size_t(heads) * dim * (hidden / 256) * sizeof(Q4)).first,
+                src.locate(p + "attn_k", size_t(kv) * (hidden / 256) * sizeof(Q4)).first,
+                src.locate(p + "attn_v", size_t(kv) * (hidden / 256) * sizeof(Q4)).first,
+                src.locate(p + "attn_gate", size_t(heads) * dim * (hidden / 256) * sizeof(Q4)).first,
+                src.locate(p + "attn_output", size_t(hidden) * (heads * dim / 256) * sizeof(Q4)).first,
+                src.locate(p + "ffn_gate", size_t(ff) * (hidden / 256) * sizeof(Q4)).first,
+                src.locate(p + "ffn_up", size_t(ff) * (hidden / 256) * sizeof(Q4)).first,
+                src.locate(p + "ffn_down", size_t(hidden) * (ff / 256) * sizeof(Q4)).first,
+            };
         }
-        auto fn = src.read<float>("output_norm", hidden);
-        auto out_w = src.read<Q4>("output", vocab * (hidden / 256));
+        const size_t fn_off = src.locate("output_norm", hidden * sizeof(float)).first;
+        const size_t out_off = src.locate("output", size_t(vocab) * (hidden / 256) * sizeof(Q4)).first;
         src.finish();
 
-        r[0]->final_norm = r[0]->upload_vec(fn);
-        r[1]->final_norm = r[1]->upload_vec(fn);
-        // Rank 0 keeps full output (for DFlash2 draft); its first tp_vocab0 rows are rank 0's TP shard!
-        full_output_r0 = r[0]->upload_tile_rows(out_w, hidden, 0, vocab);
-        r[1]->output_shard = r[1]->upload_tile_rows(out_w, hidden, tp_vocab0, tp_vocab1);
+        // Compute RoPE table once in parallel (~30 ms).
+        Row shared_rot(size_t(target_capacity) * dim);
+        {
+            const int nt = 8;
+            std::vector<std::thread> rw;
+            auto fill = [&](int t0, int t1) {
+                for (int t = t0; t < t1; ++t) {
+                    float theta = float(t);
+                    for (int j = 0; j < dim; j += 2) {
+                        shared_rot[size_t(t) * dim + j] = std::cos(theta);
+                        shared_rot[size_t(t) * dim + j + 1] = std::sin(theta);
+                        theta *= std::pow(500000.f, -2.f / dim);
+                    }
+                }
+            };
+            for (int t = 0; t < nt - 1; ++t) rw.emplace_back(fill, target_capacity * t / nt, target_capacity * (t + 1) / nt);
+            fill(target_capacity * (nt - 1) / nt, target_capacity);
+            for (auto &th : rw) th.join();
+        }
+
+        // Load Rank 0 and Rank 1 in parallel on two GPU-owner threads!
+        std::exception_ptr err[2]{};
+        auto load_rank = [&](int k) {
+            try {
+                r[k] = std::make_unique<TpRank>(k, shared_rot.data());
+                TileUploader up(k, r[k]->stream.get(), 6);
+                r[k]->lookup = up.upload_raw(mm.at<Q4>(emb_off), size_t(vocab) * (hidden / 256));
+                r[k]->layers.reserve(52);
+                for (int i = 0; i < 52; ++i) {
+                    const auto &o = lo[i];
+                    r[k]->layers.push_back({
+                        up.upload_raw(mm.at<float>(o.pre), hidden),
+                        up.upload_raw(mm.at<float>(o.qn), dim),
+                        up.upload_raw(mm.at<float>(o.kn), dim),
+                        up.upload_raw(mm.at<float>(o.post), hidden),
+                        up.upload_raw(mm.at<float>(o.pre_ff), hidden),
+                        up.upload_raw(mm.at<float>(o.post_ff), hidden),
+                        up.upload_rows(mm.at<Q4>(o.q), hidden, k * tp_heads * dim, tp_heads * dim),
+                        up.upload_rows(mm.at<Q4>(o.k), hidden, k * tp_kv, tp_kv),
+                        up.upload_rows(mm.at<Q4>(o.v), hidden, k * tp_kv, tp_kv),
+                        up.upload_rows(mm.at<Q4>(o.gate), hidden, k * tp_heads * dim, tp_heads * dim),
+                        up.upload_cols(mm.at<Q4>(o.o), heads * dim, hidden, k * (tp_heads * dim / 256), tp_heads * dim / 256),
+                        up.upload_rows(mm.at<Q4>(o.ff_gate), hidden, k * tp_ff, tp_ff),
+                        up.upload_rows(mm.at<Q4>(o.up), hidden, k * tp_ff, tp_ff),
+                        up.upload_cols(mm.at<Q4>(o.down), ff, hidden, k * (tp_ff / 256), tp_ff / 256),
+                    });
+                }
+                r[k]->final_norm = up.upload_raw(mm.at<float>(fn_off), hidden);
+                if (k == 0) full_output_r0 = up.upload_rows(mm.at<Q4>(out_off), hidden, 0, vocab);
+                else r[1]->output_shard = up.upload_rows(mm.at<Q4>(out_off), hidden, tp_vocab0, tp_vocab1);
+                up.finish();
+            } catch (...) {
+                err[k] = std::current_exception();
+            }
+        };
+        std::thread t1(load_rank, 1);
+        load_rank(0);
+        t1.join();
+        if (err[0]) std::rethrow_exception(err[0]);
+        if (err[1]) std::rethrow_exception(err[1]);
         check(hipSetDevice(0));
     }
 
@@ -1642,7 +1815,7 @@ class TpDraft {
     }
 
 public:
-    TpDraft(TpTarget &t, Source &src)
+    TpDraft(TpTarget &t, const char *path, Source &src)
         : target(t), d(*t.r[0]), selector(src),
           keys(5 * layer_stride), vals(5 * layer_stride),
           q_buf(block_size * heads * dim), k_buf(B * draft_kv), v_buf(B * draft_kv),
@@ -1656,28 +1829,34 @@ public:
         require(src.count == 5, "Glimmer TP draft geometry");
         for (auto *buf : {&keys, &vals})
             check(hipMemsetAsync(buf->data(), 0, buf->size() * sizeof(_Float16), d.stream.get()));
-        d.stream.sync();
+        MappedGGUF mm(path, src.file_bytes());
+        TileUploader up(0, d.stream.get(), 8);
         auto proj = [&](const std::string &name, int rows = coefficients) {
-            return d.upload_vec(src.read<uint16_t>(name, rows * hidden));
+            auto [off, _] = src.locate(name, size_t(rows) * hidden * sizeof(uint16_t));
+            return up.upload_raw(mm.at<uint16_t>(off), size_t(rows) * hidden);
         };
         auto mat = [&](const std::string &name, int rows, int cols = hidden) {
-            return d.upload_tile_rows(src.read<Q4>(name, rows * (cols / 256)), cols, 0, rows);
+            auto [off, _] = src.locate(name, size_t(rows) * (cols / 256) * sizeof(Q4));
+            return up.upload_rows(mm.at<Q4>(off), cols, 0, rows);
+        };
+        auto gam = [&](const std::string &name, int sz = hidden) {
+            auto [off, _] = src.locate(name, size_t(sz) * sizeof(float));
+            return up.upload_raw(mm.at<float>(off), sz);
         };
         selector_gate = proj("selector_hidden", rank);
         fc = mat("fc", hidden, features);
-        enc = d.upload_vec(src.read<float>("enc.output_norm", hidden));
+        enc = gam("enc.output_norm", hidden);
         for (int i = 0; i < 5; ++i) {
             auto k = "blk." + std::to_string(i) + ".";
-            auto gam = [&](const char *n, int sz = hidden) { return d.upload_vec(src.read<float>(k + n, sz)); };
-            auto wt = [&](const char *n, int rows, int cols = hidden) { return mat(k + n, rows, cols); };
-            layers.push_back({gam("attn_norm"), gam("attn_q_norm", dim), gam("attn_k_norm", dim),
-                gam("ffn_norm"), wt("attn_q", heads * dim), wt("attn_k", draft_kv), wt("attn_v", draft_kv),
-                wt("attn_output", hidden, heads * dim), wt("ffn_gate", ff), wt("ffn_up", ff),
-                wt("ffn_down", hidden, ff), gam("attn_conv_base", 4 * hidden), proj(k + "attn_conv_proj"),
-                gam("ffn_conv_base", 4 * hidden), proj(k + "ffn_conv_proj")});
+            layers.push_back({gam(k + "attn_norm"), gam(k + "attn_q_norm", dim), gam(k + "attn_k_norm", dim),
+                gam(k + "ffn_norm"), mat(k + "attn_q", heads * dim), mat(k + "attn_k", draft_kv), mat(k + "attn_v", draft_kv),
+                mat(k + "attn_output", hidden, heads * dim), mat(k + "ffn_gate", ff), mat(k + "ffn_up", ff),
+                mat(k + "ffn_down", hidden, ff), gam(k + "attn_conv_base", 4 * hidden), proj(k + "attn_conv_proj"),
+                gam(k + "ffn_conv_base", 4 * hidden), proj(k + "ffn_conv_proj")});
         }
-        final_norm = d.upload_vec(src.read<float>("output_norm", hidden));
+        final_norm = gam("output_norm", hidden);
         src.finish();
+        up.finish();
     }
 
     void allocate_rings() {

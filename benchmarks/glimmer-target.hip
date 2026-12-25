@@ -305,8 +305,8 @@ void run_production(const char *path,const char *draft_path) {
     require(src.count==52,"Glimmer production model");
     verify_devices(visibility);
     if(tp2) {
-        TpTarget target(src);
-        TpDraft draft(target,weights);
+        TpTarget target(path,src);
+        TpDraft draft(target,draft_path,weights);
         draft.allocate_rings();
         resident::synchronize();
         resident::quiet();

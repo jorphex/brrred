@@ -2,6 +2,7 @@
 #include "hip/runtime.hpp"
 #include "draft.hpp"
 #include <memory>
+#include <thread>
 #include "packed.hpp"
 
 namespace engine::glimmer {
@@ -1115,17 +1116,33 @@ public:
         require(blocks && blocks<=features/256 && cols%256==0 && w.size()%(16*blocks)==0,"Glimmer tile");
         const size_t groups=w.size()/(16*blocks);
         auto m=std::make_unique<Buffer<Tile>>(blocks*groups);
-        constexpr size_t chunk=32;
-        std::vector<Tile> stage(chunk*blocks);
+        constexpr size_t chunk=128;
+        Tile *pinned=nullptr;
+        check(hipHostMalloc(&pinned,chunk*blocks*sizeof(Tile),hipHostMallocPortable));
+        struct Unpin { Tile *p; ~Unpin() { if(p) hip::cleanup(hipHostFree(p)); } } unpin{pinned};
+        const size_t nthreads=groups>=32 ? 8 : 1;
         for(size_t i=0;i<groups;i+=chunk) {
             const size_t n=std::min(chunk,groups-i);
-            for(size_t j=0;j<n;++j) for(int row=0;row<16;++row) for(size_t b=0;b<blocks;++b) {
-                const Weight weight=transpose(w[((i+j)*16+row)*blocks+b]);
-                auto &tile=stage[j*blocks+b];
-                tile.header[row]=weight.header;
-                std::memcpy(tile.data[row],weight.lane,sizeof(weight.lane));
+            auto work=[&](size_t g0,size_t g1) {
+                for(size_t j=g0;j<g1;++j) for(int row=0;row<16;++row) for(size_t b=0;b<blocks;++b) {
+                    const Weight weight=transpose(w[((i+j)*16+row)*blocks+b]);
+                    auto &tile=pinned[j*blocks+b];
+                    tile.header[row]=weight.header;
+                    std::memcpy(tile.data[row],weight.lane,sizeof(weight.lane));
+                }
+            };
+            if(nthreads>1 && n>=nthreads) {
+                std::vector<std::thread> workers;
+                workers.reserve(nthreads-1);
+                for(size_t t=0;t<nthreads-1;++t)
+                    workers.emplace_back(work,n*t/nthreads,n*(t+1)/nthreads);
+                work(n*(nthreads-1)/nthreads,n);
+                for(auto &th:workers) th.join();
+            } else {
+                work(0,n);
             }
-            send(*m,stage.data(),n*blocks,i*blocks);
+            check(hipMemcpyAsync(m->data()+i*blocks,pinned,n*blocks*sizeof(Tile),hipMemcpyHostToDevice,stream.get()));
+            stream.sync();
         }
         return m;
     }
