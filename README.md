@@ -10,15 +10,16 @@ It has zero runtime dependencies on GGML or `llama.cpp`.
 
 ## Supported models
 
-All GPU chat models keep weights and a 262,144-token context window resident in VRAM (no CPU/RAM weight offload, except Swift's host-RAM PLE tables). Throughput numbers below were measured on Linux with ROCm and 3× AMD Radeon AI PRO R9700 (32 GiB each, PCIe 4.0 x4).
+All GPU chat models keep weights and a 262,144-token context window resident in VRAM (no CPU/RAM weight offload, except Swift's host-RAM PLE tables). Throughput numbers below were measured on Linux with ROCm on the same 3× AMD Radeon AI PRO R9700 host (32 GiB each, PCIe 4.0 x4) against upstream `llama.cpp` ROCm builds.
 
-| Model | GPUs / VRAM | Quantization | Prefill | Decode | Production features |
-| --- | --- | --- | --- | --- | --- |
-| Mistral NemoChonk 95B A7B | 3 (~63 GiB across 3×32 GiB) | MXFP4 with MTP `blk.40` | 3,838 to 4,005 tok/s live HTTP (4,757 to 4,912 raw CLI, 3,255 at 245K) / 3,062 tok/s (PP=3) | 130 to 162 tok/s (TP=3 MTP-2) | Tool calls, `reasoning_content`, `json_schema`, runtime GGUF v3 LoRA (`--lora`), RAM LRU cache pool with per-slot checkpoints, automatic PP=3 fallback when P2P is unavailable |
-| Muse Glimmer 1.5 30B | 1 (1×32 GiB; or 2 with `--mirror`) | INT4 Q4_K with DFlash2 | 977 to 1,448 tok/s (1,709 to 2,364 tok/s on 2 GPUs) | 61 to 118 tok/s | Tool calls, `reasoning_content`, prompt checkpoints, multi-slot cache |
-| Swift Qwen4 35B A3B | 2 (2×32 GiB + host RAM for PLE) | Q8_0 with DFlash2 | 2,864 to 3,472 tok/s | 121 to 534 tok/s | 262K sparse indexed attention, host-RAM PLE tables |
-| Qwen3-Embedding-8B | 1 (~9 GiB, 16+ GiB card) | Q8_0 | 17 ms per query | Not applicable | OpenAI `/v1/embeddings`, 4,096-dim L2-normalized vectors |
-| DeepSeek V4.1 | CPU only | F32, Q8_0, and IQ1_S | Not measured | Not measured | Offline C++ and NumPy reference only |
+| Model | GPUs / VRAM | Quantization | `brrred` Prefill | `llama.cpp` Prefill | `brrred` Decode | `llama.cpp` Decode |
+| --- | --- | --- | --- | --- | --- | --- |
+| Mistral NemoChonk 95B A7B | 3 (~63 GiB across 3×32 GiB) | MXFP4 + MTP `blk.40` | 3,838 to 4,005 tok/s live HTTP (3,255 at 245K; 4,757 to 4,912 raw CLI) | 904 to 981 tok/s (625 at 245K) | 130 to 162 tok/s (TP=3 MTP-2; 114 at 245K) | 33 to 35 tok/s (26.6 at 245K, MTP off) |
+| Muse Glimmer 1.5 30B | 1 (1×32 GiB; or 2 with `--mirror`) | INT4 Q4_K + DFlash2 | 977 to 1,448 tok/s (1,709 to 2,364 on 2 GPUs) | 1,176 to 1,245 tok/s (792 at 245K) | 61 to 118 tok/s | 52 to 98 tok/s (42 at 245K) |
+| Swift Qwen4 35B A3B | 2 (2×32 GiB + host RAM PLE) | Q8_0 + DFlash2 | 2,864 to 3,472 tok/s | 4,347 tok/s (210K) | 121 to 534 tok/s | 81 to 128 tok/s |
+| Qwen3-Embedding-8B | 1 (~9 GiB, 16+ GiB card) | Q8_0 | 22 ms short / 2,904 tok/s batch (cosine >= 0.9998 vs `llama.cpp`) | — | Not applicable | Not applicable |
+
+Production features across chat models include OpenAI `/v1/chat/completions`, SSE streaming, `reasoning_content`, tool calls (NemoChonk and Glimmer), `json_schema`, runtime GGUF v3 LoRA (`--lora` on NemoChonk), RAM LRU prefix cache with per-slot checkpoints, and automatic PP=3 fallback when P2P is unavailable. Embeddings serve OpenAI `/v1/embeddings` (4,096-dim L2-normalized vectors).
 
 ## Documentation
 
