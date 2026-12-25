@@ -15,8 +15,22 @@ constexpr int tp_ssm_proj_dim = (tp_ssm_proj_raw + 63) & ~63;                   
 constexpr int tp_dense_inner = dense_inner / 3;   // 4096
 constexpr int tp_max_batch = 2048;                // 2x MoE tokens/expert (~40 vs ~20) & half P2P tile syncs vs 1024
 
-constexpr int ep_start[3] = {0, 171, 342};
-constexpr int ep_count[3] = {171, 171, 170};
+// Optional runtime EP=3 expert split via ENGINE_NEMOCHONK_EP_SPLIT=c0,c1,c2 (sum == 512; default 171,171,170).
+inline void resolve_ep_split(int out_start[3], int out_count[3]) {
+    int c[3] = {171, 171, 170};
+    if (const char *env = std::getenv("ENGINE_NEMOCHONK_EP_SPLIT"); env && *env) {
+        int a = 0, b = 0, d = 0;
+        if (std::sscanf(env, "%d,%d,%d", &a, &b, &d) == 3 && a > 0 && b > 0 && d > 0 && a + b + d == n_experts) {
+            c[0] = a; c[1] = b; c[2] = d;
+        }
+    }
+    out_start[0] = 0;
+    out_start[1] = c[0];
+    out_start[2] = c[0] + c[1];
+    out_count[0] = c[0];
+    out_count[1] = c[1];
+    out_count[2] = c[2];
+}
 
 constexpr int tp_shexp_off[3] = {0, 1408, 2752};
 constexpr int tp_shexp_cnt[3] = {1408, 1344, 1344}; // 1408 + 1344 + 1344 = 4096 (all multiples of 64)

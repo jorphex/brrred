@@ -922,10 +922,8 @@ struct MtpHead {
                     mqa_flash_merge_pack<<<attn_heads, attn_head_dim, 0, st>>>(sc.idx_scores.data(), pos_ptr, sc.act_inner.data());
                     run_q8<attn_heads * attn_head_dim, n_embd>(st, attn.wo.data(), sc.act_inner.data(), sc.branch_out.data(), 1);
 
-                    engine::hip::check(hipMemcpyAsync(res_buf.data(), x_buf.data(), n_embd * sizeof(float), hipMemcpyDeviceToDevice, st));
-                    add_vec<<<(n_embd + 255) / 256, 256, 0, st>>>(res_buf.data(), sc.branch_out.data(), n_embd);
-
-                    rms_norm_pack<<<1, 256, 0, st>>>(res_buf.data(), ffn_norm.data(), sc.norm_x.data(), sc.act_embd.data());
+                    add_copy_rms_norm_pack<<<1, 256, 0, st>>>(
+                        x_buf.data(), sc.branch_out.data(), res_buf.data(), ffn_norm.data(), sc.norm_x.data(), sc.act_embd.data());
                     rms_norm_pack<<<1, 256, 0, st>>>(x_buf.data(), moe.pre_exp_norm.data(), sc.shortcut_x.data(), sc.act_shortcut.data());
                     run_q8<n_embd, moe_inner>(st, moe.up_shexp.data(), sc.act_embd.data(), sc.dense_mid.data(), 1);
                     activate_and_pack_q8<<<moe_inner / 256, 256, 0, st>>>(sc.dense_mid.data(), sc.act_inner.data());
@@ -935,17 +933,14 @@ struct MtpHead {
                     route_top10<<<1, 32, 0, st>>>(sc.moe_logits.data(), moe.exp_probs_b.data(), sc.moe_ids.data(), sc.moe_weights.data());
                     run_q8<n_embd, moe_latent>(st, moe.latent_down.data(), sc.act_shortcut.data(), sc.moe_latent_in.data(), 1);
                     pack_q8_kernel<<<moe_latent / 256, 256, 0, st>>>(sc.moe_latent_in.data(), sc.moe_latent_q.data());
-                    mxfp4_expert_single<true><<<dim3(moe_inner / 4, n_active), dim3(32, 4), 0, st>>>(
-                        sc.moe_ids.data(), moe.up_exps.data(), sc.moe_latent_q.data(), sc.moe_mid.data());
-                    pack_q8_kernel<<<n_active * moe_inner / 256, 256, 0, st>>>(sc.moe_mid.data(), sc.moe_mid_q.data());
-                    mxfp4_expert_single<false><<<dim3(moe_latent / 4, n_active), dim3(32, 4), 0, st>>>(
+                    mxfp4_expert_single_up_q8<<<dim3(moe_inner / 32, n_active), dim3(32, 8), 0, st>>>(
+                        sc.moe_ids.data(), moe.up_exps.data(), sc.moe_latent_q.data(), sc.moe_mid_q.data());
+                    mxfp4_expert_single_down2<<<dim3(moe_latent / 8, n_active), dim3(32, 4), 0, st>>>(
                         sc.moe_ids.data(), moe.down_exps.data(), sc.moe_mid_q.data(), sc.moe_down.data());
                     moe_combine_norm_pack<<<1, 256, 0, st>>>(sc.moe_down.data(), sc.moe_weights.data(), moe.routed_norm.data(), sc.moe_latent_q.data());
                     run_q8<moe_latent, n_embd>(st, moe.latent_up.data(), sc.moe_latent_q.data(), sc.moe_routed_out.data(), 1);
-                    add_vec<<<(n_embd + 255) / 256, 256, 0, st>>>(sc.ffn_out.data(), sc.moe_routed_out.data(), n_embd);
-                    add_vec<<<(n_embd + 255) / 256, 256, 0, st>>>(res_buf.data(), sc.ffn_out.data(), n_embd);
-
-                    rms_norm_pack<<<1, 256, 0, st>>>(res_buf.data(), shared_head_norm.data(), nullptr, head.act.data());
+                    add3_rms_norm_pack<<<1, 256, 0, st>>>(
+                        res_buf.data(), sc.ffn_out.data(), sc.moe_routed_out.data(), shared_head_norm.data(), head.act.data());
                     if (run_lm_head) {
                         q4_0_gemv_single<n_embd, n_vocab><<<(n_vocab + 15) / 16, 256, 0, st>>>(draft_output->data(), head.act.data(), head.logits.data());
                         argmax_pass1<<<256, 256, 0, st>>>(head.logits.data(), head.partials.data());

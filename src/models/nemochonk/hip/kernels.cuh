@@ -724,6 +724,137 @@ static __device__ __forceinline__ int mxfp4_block_dot(const MXFP4 &w, const Acti
            dot8_i8(whi, x.qs + 16) + dot8_i8(whi + 8, x.qs + 24);
 }
 
+// Fused res = a + b -> RMSNorm + pack Q8_0 (eliminates D2D copy + add_vec + rms_norm_pack in MtpHead).
+static __global__ void add_copy_rms_norm_pack(const float *__restrict__ a, const float *__restrict__ b,
+                                              float *__restrict__ res, const float *__restrict__ gamma,
+                                              float *__restrict__ out, Activation *__restrict__ packed) {
+    const int tid = threadIdx.x;
+    float rv[n_embd / 256], sq = 0.f;
+#pragma unroll
+    for (int i = 0; i < n_embd / 256; ++i) {
+        const int d = i * 256 + tid;
+        const float v = a[d] + b[d];
+        res[d] = v;
+        rv[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float waves[8];
+    sq = sum32(sq);
+    if (!(tid & 31)) waves[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 32) {
+        const float tot = sum32(tid < 8 ? waves[tid] : 0.f);
+        if (!tid) waves[0] = rsqrtf(tot / float(n_embd) + rms_eps);
+    }
+    __syncthreads();
+    const float inv = waves[0];
+#pragma unroll
+    for (int i = 0; i < n_embd / 256; ++i) {
+        const int d = i * 256 + tid;
+        const float v = rv[i] * inv * gamma[d];
+        if (out) out[d] = v;
+        pack_lane(v, packed, d);
+    }
+}
+
+// Fused res += u0 + u1 -> RMSNorm + pack Q8_0 (eliminates 2x add_vec + rms_norm_pack in MtpHead).
+static __global__ void add3_rms_norm_pack(float *__restrict__ res, const float *__restrict__ u0,
+                                          const float *__restrict__ u1, const float *__restrict__ gamma,
+                                          Activation *__restrict__ packed) {
+    const int tid = threadIdx.x;
+    float rv[n_embd / 256], sq = 0.f;
+#pragma unroll
+    for (int i = 0; i < n_embd / 256; ++i) {
+        const int d = i * 256 + tid;
+        const float v = res[d] + u0[d] + u1[d];
+        res[d] = v;
+        rv[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float waves[8];
+    sq = sum32(sq);
+    if (!(tid & 31)) waves[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 32) {
+        const float tot = sum32(tid < 8 ? waves[tid] : 0.f);
+        if (!tid) waves[0] = rsqrtf(tot / float(n_embd) + rms_eps);
+    }
+    __syncthreads();
+    const float inv = waves[0];
+#pragma unroll
+    for (int i = 0; i < n_embd / 256; ++i) {
+        const int d = i * 256 + tid;
+        pack_lane(rv[i] * inv * gamma[d], packed, d);
+    }
+}
+
+// Fused N=1 MXFP4 Up GEMV + capped ReLU^2 + Q8_0 pack (eliminates FP32 moe_mid round-trip in MtpHead).
+// Grid: dim3(moe_inner / 32, n_active), Block: dim3(32, 8).
+static __global__ void mxfp4_expert_single_up_q8(const int *__restrict__ ids, const MXFP4 *__restrict__ w,
+                                                 const Activation *__restrict__ x, Activation *__restrict__ out_q) {
+    constexpr int blocks = moe_latent / 32; // 24
+    constexpr size_t exp_blocks = size_t(moe_inner) * blocks;
+    const int slot = blockIdx.y;
+    const int lane = threadIdx.x, wave = threadIdx.y;
+    const int expert = ids[slot];
+    const Activation *xt = x + size_t(slot / n_active) * blocks;
+    __shared__ float sm[32];
+    const int base_row = blockIdx.x * 32 + wave * 4;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const MXFP4 *wr = w + size_t(expert) * exp_blocks + size_t(base_row + r) * blocks;
+        float acc = 0.f;
+        if (lane < blocks) {
+            const MXFP4 &wb = wr[lane];
+            const Activation &xb = xt[lane];
+            acc = mxfp4_half_scale(wb.exponent) * float(xb.data.d) * float(mxfp4_block_dot(wb, xb));
+        }
+        acc = sum32(acc);
+        if (!lane) sm[wave * 4 + r] = activate_capped_relu2(acc);
+    }
+    __syncthreads();
+    if (wave == 0) {
+        const float v = sm[lane];
+        float amax = fabsf(v);
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+        const float d = amax / 127.f;
+        const float inv = amax > 0.f ? 127.f / amax : 0.f;
+        Activation &dst = out_q[size_t(slot) * (moe_inner / 32) + blockIdx.x];
+        if (!lane) dst.data.d = _Float16(d);
+        dst.qs[lane] = int8_t(__float2int_rn(v * inv));
+    }
+}
+
+// 2-row-per-wave N=1 MXFP4 Down GEMV (reuses x across 2 rows for 2x MLP in MtpHead).
+// Grid: dim3(moe_latent / 8, n_active), Block: dim3(32, 4).
+static __global__ void mxfp4_expert_single_down2(const int *__restrict__ ids, const MXFP4 *__restrict__ w,
+                                                 const Activation *__restrict__ x, float *__restrict__ out) {
+    constexpr int blocks = moe_inner / 32; // 128
+    constexpr size_t exp_blocks = size_t(moe_latent) * blocks;
+    const int row0 = (blockIdx.x * 4 + threadIdx.y) * 2;
+    const int slot = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int expert = ids[slot];
+    const MXFP4 *wr0 = w + size_t(expert) * exp_blocks + size_t(row0) * blocks;
+    const MXFP4 *wr1 = wr0 + blocks;
+    const Activation *xt = x + size_t(slot) * blocks;
+    float a0 = 0.f, a1 = 0.f;
+    for (int b = lane; b < blocks; b += 32) {
+        const Activation &xb = xt[b];
+        const float xd = float(xb.data.d);
+        const MXFP4 &wb0 = wr0[b];
+        const MXFP4 &wb1 = wr1[b];
+        a0 = fmaf(mxfp4_half_scale(wb0.exponent) * xd, float(mxfp4_block_dot(wb0, xb)), a0);
+        a1 = fmaf(mxfp4_half_scale(wb1.exponent) * xd, float(mxfp4_block_dot(wb1, xb)), a1);
+    }
+    a0 = sum32(a0);
+    a1 = sum32(a1);
+    if (!lane) {
+        out[size_t(slot) * moe_latent + row0] = a0;
+        out[size_t(slot) * moe_latent + row0 + 1] = a1;
+    }
+}
+
 // Decode (N=1..small): 1 wave per output row, 1 block-y per routed slot (t*10 + rank).
 template<bool Up>
 static __global__ void mxfp4_expert_single(const int *__restrict__ ids, const MXFP4 *__restrict__ w,

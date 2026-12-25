@@ -73,7 +73,7 @@ struct TpScratch {
     Buffer<int> moe_ids{size_t(tp_max_batch) * n_active};
     Buffer<float> moe_weights{size_t(tp_max_batch) * n_active};
     Buffer<int> moe_counts{n_experts};
-    Buffer<int> moe_members{size_t(171) * tp_max_batch};
+    Buffer<int> moe_members{size_t(256) * tp_max_batch};
     Buffer<float> moe_latent_in{size_t(tp_max_batch) * moe_latent};
     Buffer<Activation> moe_latent_q{size_t(tp_max_batch) * (moe_latent / 32)};
     Buffer<float> moe_mid{size_t(3) * n_active * moe_inner};
@@ -117,9 +117,9 @@ struct TpMoeWeights {
     Buffer<Weight> down_shexp{size_t(n_embd) * (moe_inner / 32)};   // full for zero-AR prefill
     Buffer<Weight> down_shexp_tp;                                   // TP=3 col shard (1408/1344/1344) for fast decode
 
-    explicit TpMoeWeights(int rank)
-        : up_exps(size_t(ep_count[rank]) * moe_inner * (moe_latent / 32)),
-          down_exps(size_t(ep_count[rank]) * moe_latent * (moe_inner / 32)),
+    explicit TpMoeWeights(int rank, int ec)
+        : up_exps(size_t(ec) * moe_inner * (moe_latent / 32)),
+          down_exps(size_t(ec) * moe_latent * (moe_inner / 32)),
           down_shexp_tp(size_t(n_embd) * (tp_shexp_cnt[rank] / 32)) {}
 };
 
@@ -127,6 +127,7 @@ struct TpBlock {
     int rank = 0;
     int layer = 0;
     int attn_owner = -1;
+    int ep_s = 0, ep_c = 0;
     Buffer<float> hc_attn_read{n_streams}, hc_attn_write{n_streams};
     Buffer<uint16_t> hc_attn_mix{n_streams * n_streams};
     Buffer<float> attn_norm{n_embd};
@@ -142,9 +143,11 @@ struct TpBlock {
     std::unique_ptr<LoraPair> lora_up, lora_down, lora_latent_down, lora_latent_up;
     std::unique_ptr<LoraPair> lora_up_shexp, lora_down_shexp, lora_up_shexp_tp, lora_down_shexp_tp;
 
-    void load(const Stream &s, Weights &w, int r, int il, LoraAdapter *lora = nullptr) {
+    void load(const Stream &s, Weights &w, int r, int il, int es, int ec, LoraAdapter *lora = nullptr) {
         rank = r;
         layer = il;
+        ep_s = es;
+        ep_c = ec;
         const std::string p = "blk." + std::to_string(il) + ".";
         w.upload(s, hc_attn_read, p + "hc_attn_read.weight", 0);
         w.upload(s, hc_attn_mix, p + "hc_attn_mix.weight", 30);
@@ -254,7 +257,7 @@ struct TpBlock {
                                             rank * tp_dense_inner, tp_dense_inner, 0, n_embd);
             }
         } else {
-            moe = std::make_unique<TpMoeWeights>(rank);
+            moe = std::make_unique<TpMoeWeights>(rank, ep_c);
             w.upload(s, moe->hc_moe_read, p + "hc_moe_read.weight", 0);
             w.upload(s, moe->pre_exp_norm, p + "ffn_pre_exp_norm.weight", 0);
             w.upload(s, moe->gate_inp, p + "ffn_gate_inp.weight", 0);
@@ -265,9 +268,9 @@ struct TpBlock {
             constexpr size_t up_exp_bytes = size_t(moe_inner) * (moe_latent / 32) * sizeof(MXFP4);
             constexpr size_t dn_exp_bytes = size_t(moe_latent) * (moe_inner / 32) * sizeof(MXFP4);
             w.upload_range(s, moe->up_exps, p + "ffn_up_exps.weight", 39,
-                           size_t(ep_start[rank]) * up_exp_bytes, size_t(ep_count[rank]) * up_exp_bytes);
+                           size_t(ep_s) * up_exp_bytes, size_t(ep_c) * up_exp_bytes);
             w.upload_range(s, moe->down_exps, p + "ffn_down_exps.weight", 39,
-                           size_t(ep_start[rank]) * dn_exp_bytes, size_t(ep_count[rank]) * dn_exp_bytes);
+                           size_t(ep_s) * dn_exp_bytes, size_t(ep_c) * dn_exp_bytes);
             const int sh_off = tp_shexp_off[rank], sh_cnt = tp_shexp_cnt[rank];
             w.upload(s, moe->up_shexp, p + "ffn_up_shexp.weight", 8);
             w.upload(s, moe->down_shexp, p + "ffn_down_shexp.weight", 8);
@@ -452,7 +455,7 @@ struct TpBlock {
             pack_q8_kernel<<<n * moe_latent / 256, 256, 0, s>>>(sc.moe_latent_in.data(), sc.moe_latent_q.data());
         }
 
-        const int es = ep_start[rank], ec = ep_count[rank], ee = es + ec;
+        const int es = ep_s, ec = ep_c, ee = es + ec;
         if (n >= 4) {
             const int z_split = n >= 256 ? 4 : 1;
             prepare_moe_wide_ep<<<ec, 1024, 0, s>>>(sc.moe_ids.data(), n, es, sc.moe_counts.data(), sc.moe_members.data());
@@ -776,7 +779,7 @@ struct TpRank {
         engine::hip::check(hipGraphLaunch(g.exec, stream.get()));
     }
 
-    TpRank(int r, Weights &w, LoraAdapter *lora = nullptr) : rank(r), stream(r), copy_stream(r) {
+    TpRank(int r, Weights &w, int ep_s, int ep_c, LoraAdapter *lora = nullptr) : rank(r), stream(r), copy_stream(r) {
         ScopedDevice guard(r);
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_pos), sizeof(Position), hipHostMallocPortable));
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_base), sizeof(uint32_t), hipHostMallocPortable));
@@ -792,7 +795,7 @@ struct TpRank {
         blocks.reserve(n_layers);
         for (int il = 0; il < n_layers; ++il) {
             auto b = std::make_unique<TpBlock>();
-            b->load(stream, w, r, il, lora);
+            b->load(stream, w, r, il, ep_s, ep_c, lora);
             blocks.push_back(std::move(b));
         }
         head = std::make_unique<TpHead>(r);
@@ -1350,6 +1353,8 @@ public:
             }
         }
 
+        int ep_s[3]{}, ep_c[3]{};
+        resolve_ep_split(ep_s, ep_c);
         std::exception_ptr errs[3]{};
         std::set<std::string> matched[3];
         std::thread threads[3];
@@ -1359,7 +1364,7 @@ public:
                     ScopedDevice dr(r);
                     Weights w(gguf_path);
                     std::unique_ptr<LoraAdapter> lora = lora_path.empty() ? nullptr : std::make_unique<LoraAdapter>(lora_path, lora_scale);
-                    ranks[r] = std::make_unique<TpRank>(r, w, lora.get());
+                    ranks[r] = std::make_unique<TpRank>(r, w, ep_s[r], ep_c[r], lora.get());
                     if (lora) matched[r] = lora->matched_names();
                     if (r == 0) {
                         token_embd = std::make_unique<Buffer<Weight>>(size_t(n_vocab) * (n_embd / 32));
