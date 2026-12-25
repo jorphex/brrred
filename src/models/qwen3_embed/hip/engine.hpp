@@ -107,13 +107,45 @@ static __global__ void rms_norm_pack(const float *__restrict__ x, const float *_
     }
 }
 
+static __global__ void add_rms_norm_pack(float *__restrict__ x, const float *__restrict__ branch,
+                                         const float *__restrict__ gamma, Activation *__restrict__ out_q) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    float *xt = x + size_t(t) * n_embd;
+    const float *bt = branch + size_t(t) * n_embd;
+    float vals[16], sq = 0.f;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const int d = k * 256 + tid;
+        const float v = xt[d] + bt[d];
+        xt[d] = v;
+        vals[k] = v;
+        sq = fmaf(v, v, sq);
+    }
+    __shared__ float waves[8];
+    sq = sum32(sq);
+    if (!(tid & 31)) waves[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 32) {
+        const float tot = sum32(tid < 8 ? waves[tid] : 0.f);
+        if (!tid) waves[0] = rsqrtf(tot / float(n_embd) + rms_eps);
+    }
+    __syncthreads();
+    const float inv = waves[0];
+    Activation *dst = out_q + size_t(t) * (n_embd / 32);
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const int d = k * 256 + tid;
+        pack_lane(vals[k] * inv * gamma[d], dst, d);
+    }
+}
+
 static __global__ void swiglu_pack(const float *__restrict__ gate, const float *__restrict__ up,
                                    Activation *__restrict__ out_q, int total_rows) {
     const int idx = blockIdx.x * 256 + threadIdx.x;
     const int total = total_rows * n_ff;
     if (idx >= total) return;
     const float g = gate[idx];
-    const float v = (g / (1.f + expf(-g))) * up[idx];
+    const float v = (g / (1.f + __expf(-g))) * up[idx];
     pack_lane(v, out_q, idx);
 }
 
@@ -196,6 +228,9 @@ static __global__ void q8_wmma_i8_nt(const Weight *__restrict__ w, const Activat
     const int lane = threadIdx.x, r = lane & 15, half = (lane >> 4) * 8;
     const int w_idx = min(row0 + r, Height - 1);
     const Weight *w_row = w + size_t(w_idx) * blocks;
+    const Activation *xt[Tiles];
+#pragma unroll
+    for (int k = 0; k < Tiles; ++k) xt[k] = x + size_t(min(t0 + k * 16 + r, n - 1)) * blocks;
 
     float acc[Tiles][8]{};
     for (int b = 0; b < blocks; ++b) {
@@ -209,8 +244,7 @@ static __global__ void q8_wmma_i8_nt(const Weight *__restrict__ w, const Activat
         for (int i = 0; i < 8; ++i) wds[i] = __shfl(wd, half + i, 32);
 #pragma unroll
         for (int k = 0; k < Tiles; ++k) {
-            const int t_idx = min(t0 + k * 16 + r, n - 1);
-            const Activation &xb = x[size_t(t_idx) * blocks + b];
+            const Activation &xb = xt[k][b];
             Int8x8 b0, b1;
             __builtin_memcpy(&b0, xb.qs + half, 8);
             __builtin_memcpy(&b1, xb.qs + 16 + half, 8);
@@ -233,6 +267,70 @@ static __global__ void q8_wmma_i8_nt(const Weight *__restrict__ w, const Activat
                     out[size_t(t) * Height + (row0 + half + i)] = acc[k][i];
             }
         }
+    }
+}
+
+// Fused wup (8-tile 128-token weight reuse) + SiLU(ffn_gate)*up + Q8_0 pack (eliminates ffn_up round-trip & swiglu_pack launch).
+template<int Width, int Height, int Tiles>
+static __global__ void q8_wmma_i8_nt_swiglu_from_gate(const Weight *__restrict__ wu, const Activation *__restrict__ x,
+                                                      const float *__restrict__ gate, Activation *__restrict__ out_q,
+                                                      int n) {
+    using Int8x8 = signed char __attribute__((ext_vector_type(8)));
+    using Int32x8 = int __attribute__((ext_vector_type(8)));
+    constexpr int blocks = Width / 32;
+    const int wy = threadIdx.y;
+    const int row0 = (blockIdx.x * 4 + wy) * 16;
+    const int t0 = blockIdx.y * (16 * Tiles);
+    const int lane = threadIdx.x, r = lane & 15, half = (lane >> 4) * 8;
+    const Weight *w_row = wu + size_t(row0 + r) * blocks;
+    const Activation *xt[Tiles];
+#pragma unroll
+    for (int k = 0; k < Tiles; ++k) xt[k] = x + size_t(min(t0 + k * 16 + r, n - 1)) * blocks;
+
+    float acc[Tiles][8]{};
+    for (int b = 0; b < blocks; ++b) {
+        const Weight &wb = w_row[b];
+        Int8x8 a0, a1;
+        __builtin_memcpy(&a0, wb.qs + half, 8);
+        __builtin_memcpy(&a1, wb.qs + 16 + half, 8);
+        const float wd = float(wb.d);
+        float wds[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wds[i] = __shfl(wd, half + i, 32);
+#pragma unroll
+        for (int k = 0; k < Tiles; ++k) {
+            const Activation &xb = xt[k][b];
+            Int8x8 b0, b1;
+            __builtin_memcpy(&b0, xb.qs + half, 8);
+            __builtin_memcpy(&b1, xb.qs + 16 + half, 8);
+            Int32x8 dot{};
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, dot, false);
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, dot, false);
+            const float xd = float(xb.data.d);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[k][i] = fmaf(wds[i] * xd, float(dot[i]), acc[k][i]);
+        }
+    }
+    __shared__ float smem[16][64];
+#pragma unroll
+    for (int k = 0; k < Tiles; ++k) {
+        const int t = t0 + k * 16 + r;
+        if (t < n) {
+            const float *gt = gate + size_t(t) * Height + (row0 + half);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float g = gt[i];
+                smem[r][wy * 16 + half + i] = (g / (1.f + __expf(-g))) * acc[k][i];
+            }
+        }
+        __syncthreads();
+        const int rem = min(16, n - (t0 + k * 16));
+        for (int row = wy; row < rem; row += 4) {
+            Activation *dst = out_q + size_t(t0 + k * 16 + row) * (Height / 32) + blockIdx.x * 2;
+            pack_lane(smem[row][lane], dst, lane);
+            pack_lane(smem[row][32 + lane], dst + 1, lane);
+        }
+        __syncthreads();
     }
 }
 
@@ -389,13 +487,13 @@ static __global__ __launch_bounds__(32) void gqa_flash_wmma_pack(
         }
         const float tile_max = fmaxf(local_max, __shfl_xor(local_max, 16, 32));
         const float m_new = fmaxf(m, tile_max);
-        const float rescale = (m == -INFINITY) ? 0.f : expf(m - m_new);
+        const float rescale = (m == -INFINITY) ? 0.f : __expf(m - m_new);
 
         Half8 pw;
         float local_sum = 0.f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float p = (scores[i] == -INFINITY) ? 0.f : expf(scores[i] - m_new);
+            const float p = (scores[i] == -INFINITY) ? 0.f : __expf(scores[i] - m_new);
             pw[i] = _Float16(p);
             local_sum += p;
         }
@@ -559,10 +657,10 @@ public:
         embed_gather<<<dim3(n_embd / 256, n), 256, 0, st>>>(token_embd.data(), d_ids.data(), x.data());
         engine::hip::check(hipGetLastError());
 
-        for (const auto &lp : layers) {
-            const auto &l = *lp;
-            rms_norm_pack<<<n, 256, 0, st>>>(x.data(), l.attn_norm.data(), act_embd.data());
-            engine::hip::check(hipGetLastError());
+        rms_norm_pack<<<n, 256, 0, st>>>(x.data(), layers[0]->attn_norm.data(), act_embd.data());
+        engine::hip::check(hipGetLastError());
+        for (int il = 0; il < n_layers; ++il) {
+            const auto &l = *layers[il];
             run_q8<n_embd, n_embd>(st, l.wq.data(), act_embd.data(), q.data(), n);
             run_q8<n_embd, n_kv_heads * head_dim>(st, l.wk.data(), act_embd.data(), k.data(), n);
             run_q8<n_embd, n_kv_heads * head_dim>(st, l.wv.data(), act_embd.data(), v.data(), n);
@@ -577,15 +675,27 @@ public:
             }
             engine::hip::check(hipGetLastError());
             run_q8<n_embd, n_embd>(st, l.wo.data(), act_embd.data(), branch.data(), n);
-            add_vec<<<(n * n_embd + 255) / 256, 256, 0, st>>>(x.data(), branch.data(), n * n_embd);
-
-            rms_norm_pack<<<n, 256, 0, st>>>(x.data(), l.ffn_norm.data(), act_embd.data());
+            add_rms_norm_pack<<<n, 256, 0, st>>>(x.data(), branch.data(), l.ffn_norm.data(), act_embd.data());
             engine::hip::check(hipGetLastError());
             run_q8<n_embd, n_ff>(st, l.wgate.data(), act_embd.data(), ffn_gate.data(), n);
-            run_q8<n_embd, n_ff>(st, l.wup.data(), act_embd.data(), ffn_up.data(), n);
-            swiglu_pack<<<(n * n_ff + 255) / 256, 256, 0, st>>>(ffn_gate.data(), ffn_up.data(), act_ff.data(), n);
+            if (n >= 256) {
+                q8_wmma_i8_nt_swiglu_from_gate<n_embd, n_ff, 8><<<dim3(n_ff / 64, (n + 127) / 128), dim3(32, 4), 0, st>>>(
+                    l.wup.data(), act_embd.data(), ffn_gate.data(), act_ff.data(), n);
+            } else if (n >= 32) {
+                q8_wmma_i8_nt_swiglu_from_gate<n_embd, n_ff, 4><<<dim3(n_ff / 64, (n + 63) / 64), dim3(32, 4), 0, st>>>(
+                    l.wup.data(), act_embd.data(), ffn_gate.data(), act_ff.data(), n);
+            } else {
+                run_q8<n_embd, n_ff>(st, l.wup.data(), act_embd.data(), ffn_up.data(), n);
+                swiglu_pack<<<(n * n_ff + 255) / 256, 256, 0, st>>>(ffn_gate.data(), ffn_up.data(), act_ff.data(), n);
+            }
+            engine::hip::check(hipGetLastError());
             run_q8<n_ff, n_embd>(st, l.wdown.data(), act_ff.data(), branch.data(), n);
-            add_vec<<<(n * n_embd + 255) / 256, 256, 0, st>>>(x.data(), branch.data(), n * n_embd);
+            if (il + 1 < n_layers) {
+                add_rms_norm_pack<<<n, 256, 0, st>>>(x.data(), branch.data(), layers[il + 1]->attn_norm.data(), act_embd.data());
+            } else {
+                add_vec<<<(n * n_embd + 255) / 256, 256, 0, st>>>(x.data(), branch.data(), n * n_embd);
+            }
+            engine::hip::check(hipGetLastError());
         }
 
         last_token_pool_norm<<<n_seqs, 256, 0, st>>>(x.data(), output_norm.data(), d_last.data(), pooled.data());

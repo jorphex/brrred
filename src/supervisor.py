@@ -1,4 +1,4 @@
-#!/usr/bin/env -S python3 -IB
+#!/usr/bin/env -S python3 -B
 """Portable production supervisor for Glimmer, Swift, and NemoChonk on Linux ROCm GPUs."""
 
 from contextlib import contextmanager

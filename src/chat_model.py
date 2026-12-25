@@ -262,9 +262,16 @@ class ChatModel:
         else:
             messages = body.get("messages") if use_tools else _messages(body.get("messages"), extended=self.production)
         schemas = None
-        effort = body.get("reasoning_effort", "high" if (swift or nemochonk) else "xhigh")
+        effort = body.get("reasoning_effort")
+        if effort is None and lenient:
+            if isinstance(body.get("reasoning"), dict) and body["reasoning"].get("effort") is not None:
+                effort = body["reasoning"]["effort"]
+            elif isinstance(body.get("chat_template_kwargs"), dict) and body["chat_template_kwargs"].get("reasoning_effort") is not None:
+                effort = body["chat_template_kwargs"]["reasoning_effort"]
+        if effort is None:
+            effort = "high" if (swift or nemochonk) else "xhigh"
         if lenient:
-            effort = _NEMO_EFFORT.get(str(effort).lower(), "high") if effort is not None else "high"
+            effort = _NEMO_EFFORT.get(str(effort).lower(), "high")
         if swift:
             json_schema = _response_schema(body) if self.production else None
             if json_schema is not None:

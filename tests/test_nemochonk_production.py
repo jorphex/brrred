@@ -364,6 +364,23 @@ class NemoChonkProductionTest(unittest.TestCase):
         self.assertEqual(deltas_raw[-1].call, ("read_file", "plan"))
         self.assertEqual("".join(d.content for d in deltas_raw), "")
 
+    def test_reasoning_effort_aliases(self):
+        seen = []
+
+        class _SpyTok(_FakeNemoTokenizer):
+            def render(self, messages, effort="high", *, tools=None, json_schema=None):
+                seen.append(effort)
+                return super().render(messages, effort, tools=tools, json_schema=json_schema)
+
+        model = ChatModel("nemochonk", _SpyTok(), depth=1)
+        model.production = True
+        msg = [{"role": "user", "content": "hi"}]
+        model.prepare({"messages": msg, "reasoning": {"effort": "low"}})
+        model.prepare({"messages": msg, "chat_template_kwargs": {"reasoning_effort": "max"}})
+        model.prepare({"messages": msg, "reasoning_effort": "low", "reasoning": {"effort": "max"}})
+        model.prepare({"messages": msg})
+        self.assertEqual(seen, ["low", "max", "low", "high"])
+
 
 if __name__ == "__main__":
     unittest.main()
