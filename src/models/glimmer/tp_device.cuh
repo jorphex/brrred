@@ -639,12 +639,23 @@ inline void flash_attention_tp(const float *query, const _Float16 *keys, const _
 }
 
 // Direct-BAR-read 2-GPU sum (float4 vectorized) + post RMS-norm + residual into x.
-static __global__ void p2p_sum2_post_norm_res(float *__restrict__ x, const float *__restrict__ b0,
-                                              const float *__restrict__ b1, const float *__restrict__ post) {
+using Half4 = _Float16 __attribute__((ext_vector_type(4)));
+
+static __device__ __forceinline__ float4 load_bar_f4(const float *p, int i) {
+    return reinterpret_cast<const float4 *>(p)[i];
+}
+static __device__ __forceinline__ float4 load_bar_f4(const _Float16 *p, int i) {
+    const Half4 h = reinterpret_cast<const Half4 *>(p)[i];
+    return {float(h[0]), float(h[1]), float(h[2]), float(h[3])};
+}
+
+template<typename PeerT = float>
+static __global__ void p2p_sum2_post_norm_res(float *__restrict__ x, const PeerT *__restrict__ b0,
+                                              const PeerT *__restrict__ b1, const float *__restrict__ post) {
     const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, tok = blockIdx.x;
     float4 *x4 = reinterpret_cast<float4 *>(x + tok * hidden);
-    const float4 *a4 = reinterpret_cast<const float4 *>(b0 + tok * hidden);
-    const float4 *b4 = reinterpret_cast<const float4 *>(b1 + tok * hidden);
+    const PeerT *a = b0 + tok * hidden;
+    const PeerT *b = b1 + tok * hidden;
     const float4 *p4 = reinterpret_cast<const float4 *>(post);
     constexpr int n4 = hidden / 4; // 1664
     __shared__ double parts[8];
@@ -653,7 +664,7 @@ static __global__ void p2p_sum2_post_norm_res(float *__restrict__ x, const float
     double sum = 0;
     int idx = 0;
     for (int i = tid; i < n4; i += 256, ++idx) {
-        const float4 va = a4[i], vb = b4[i];
+        const float4 va = load_bar_f4(a, i), vb = load_bar_f4(b, i);
         const float4 v{va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w};
         bv[idx] = v;
         sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
@@ -677,12 +688,12 @@ static __global__ void p2p_sum2_post_norm_res(float *__restrict__ x, const float
     }
 }
 
-// Compact 34-byte Q8_0 block (32 floats -> 34 bytes, ~1.88x smaller than FP16, full dynamic range).
-struct Q8Comm {
-    _Float16 d;
+// Compact 36-byte Q8_0 block (4-byte aligned for coalesced BAR loads, ~1.78x smaller than FP16).
+struct alignas(4) Q8Comm {
+    _Float16 d, pad;
     int8_t q[32];
 };
-static_assert(sizeof(Q8Comm) == 34 && hidden % 32 == 0);
+static_assert(sizeof(Q8Comm) == 36 && hidden % 32 == 0);
 
 static __global__ void f32_to_q8_comm(const float *__restrict__ src, Q8Comm *__restrict__ dst) {
     const int blk = blockIdx.x, lane = threadIdx.x;
@@ -695,7 +706,101 @@ static __global__ void f32_to_q8_comm(const float *__restrict__ src, Q8Comm *__r
     dst[blk].q[lane] = int8_t(__float2int_rn(v * inv));
 }
 
-// Local VRAM sum (FP32 self + Q8_0 peer from SDMA) + post RMS-norm + residual into x.
+static __device__ __forceinline__ int tp_half_index(int chunk, int blocks, int block, int wave, int p, int tile, int lane) {
+    return (((((chunk * blocks + block) * 4 + wave) * 4 + p) * 4 + tile) * 32 + lane) * 8;
+}
+
+// Fused direct-BAR-read Q8Comm all-reduce + post RMS-norm + residual + next pre RMS-norm + pack_half (prefill).
+static __global__ void p2p_sum2_q8_post_norm_res_pack_half(float *__restrict__ x, const float *__restrict__ b0,
+                                                           const Q8Comm *__restrict__ b1_q, const float *__restrict__ post,
+                                                           const float *__restrict__ pre, _Float16 *__restrict__ half_strips,
+                                                           int *error) {
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, tok = blockIdx.x;
+    x += tok * hidden;
+    b0 += tok * hidden;
+    b1_q += tok * (hidden / 32);
+    __shared__ double parts[8];
+    __shared__ float s1, s2;
+    __shared__ union {
+        uint4 q8_u4[hidden / 32 * sizeof(Q8Comm) / 16];
+        float x[hidden];
+    } sh;
+    constexpr int q8_u4_cnt = hidden / 32 * sizeof(Q8Comm) / 16; // 208 * 36 / 16 = 468
+    static_assert((hidden / 32 * sizeof(Q8Comm)) % 16 == 0);
+    const uint4 *b1_u4 = reinterpret_cast<const uint4 *>(b1_q);
+    // Issue both 16-byte BAR loads per thread before writing LDS.
+    uint4 r0 = b1_u4[tid];
+    uint4 r1 = (tid + 256 < q8_u4_cnt) ? b1_u4[tid + 256] : uint4{0, 0, 0, 0};
+    sh.q8_u4[tid] = r0;
+    if (tid + 256 < q8_u4_cnt) sh.q8_u4[tid + 256] = r1;
+    __syncthreads();
+    const Q8Comm *sq = reinterpret_cast<const Q8Comm *>(sh.q8_u4);
+    float bv[hidden / 256];
+    double sum = 0;
+#pragma unroll
+    for (int k = 0; k < hidden / 256; ++k) {
+        const int i = k * 256 + tid;
+        const Q8Comm &qb = sq[i >> 5];
+        const float v = b0[i] + float(qb.d) * float(qb.q[i & 31]);
+        bv[k] = v;
+        sum += v * v;
+    }
+    for (int i = 16; i; i /= 2) sum += __shfl_xor(sum, i);
+    if (!lane) parts[wave] = sum;
+    __syncthreads();
+    if (!tid) {
+        sum = 0;
+        for (int i = 0; i < 8; ++i) sum += parts[i];
+        double mean = sum / hidden;
+        s1 = __fdiv_rn(1.f, float(__dsqrt_rn(double(float(mean) + 1e-8f))));
+    }
+    __syncthreads();
+    const float sc1 = s1;
+    double sum2 = 0;
+#pragma unroll
+    for (int k = 0; k < hidden / 256; ++k) {
+        const int i = k * 256 + tid;
+        const float xi = x[i] + (bv[k] * sc1) * post[i];
+        x[i] = xi;
+        sh.x[i] = xi;
+        sum2 += xi * xi;
+    }
+    for (int i = 16; i; i /= 2) sum2 += __shfl_xor(sum2, i);
+    if (!lane) parts[wave] = sum2;
+    __syncthreads();
+    if (!tid) {
+        sum = 0;
+        for (int i = 0; i < 8; ++i) sum += parts[i];
+        double mean = sum / hidden;
+        s2 = __fdiv_rn(1.f, float(__dsqrt_rn(double(float(mean) + 1e-5f))));
+    }
+    __syncthreads();
+    const float sc2 = s2;
+    const int chunk = tok / 64, tile = (tok / 16) % 4, r = tok % 16;
+    constexpr int blocks = hidden / 256;
+    const int slice = lane & 7, p = lane >> 3, out_lane = 16 * (slice & 1) + r;
+    bool invalid = false;
+    for (int blk = wave; blk < blocks; blk += 8) {
+        Half8 a;
+        const int base = blk * 256 + slice;
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = base + (2 * p + g) * 32 + 8 * j;
+                const _Float16 v = _Float16((sh.x[idx] * sc2) * pre[idx]);
+                invalid |= !isfinite(float(v));
+                a[4 * g + 2 * (j % 2) + j / 2] = v;
+            }
+        }
+        const int at = tp_half_index(chunk, blocks, blk, slice >> 1, p, tile, out_lane);
+        __builtin_memcpy(__builtin_assume_aligned(half_strips + at, 16), &a, sizeof(a));
+    }
+    if (invalid) atomicExch(error, 1);
+}
+
+// Local VRAM sum (FP32 self + Q8_0 peer from SDMA or direct BAR) + post RMS-norm + residual into x.
 static __global__ void sum_f32_q8_post_norm_res(float *__restrict__ x, const float *__restrict__ b0,
                                                 const Q8Comm *__restrict__ b1_q, const float *__restrict__ post) {
     const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, tok = blockIdx.x;
@@ -732,14 +837,15 @@ static __global__ void sum_f32_q8_post_norm_res(float *__restrict__ x, const flo
     }
 }
 
-static __global__ void p2p_sum2_post_norm_res_pre_norm_pack(float *__restrict__ x, const float *__restrict__ b0,
-                                                            const float *__restrict__ b1, const float *__restrict__ post,
+template<typename PeerT = float>
+static __global__ void p2p_sum2_post_norm_res_pre_norm_pack(float *__restrict__ x, const PeerT *__restrict__ b0,
+                                                            const PeerT *__restrict__ b1, const float *__restrict__ post,
                                                             const float *__restrict__ pre, Activation *__restrict__ packed,
                                                             int *error) {
     const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, tok = blockIdx.x;
     float4 *x4 = reinterpret_cast<float4 *>(x + tok * hidden);
-    const float4 *a4 = reinterpret_cast<const float4 *>(b0 + tok * hidden);
-    const float4 *b4 = reinterpret_cast<const float4 *>(b1 + tok * hidden);
+    const PeerT *a = b0 + tok * hidden;
+    const PeerT *b = b1 + tok * hidden;
     const float4 *p4 = reinterpret_cast<const float4 *>(post);
     packed += tok * (hidden / 256);
     constexpr int n4 = hidden / 4; // 1664
@@ -751,7 +857,7 @@ static __global__ void p2p_sum2_post_norm_res_pre_norm_pack(float *__restrict__ 
     double sum = 0;
     int idx = 0;
     for (int i = tid; i < n4; i += 256, ++idx) {
-        const float4 va = a4[i], vb = b4[i];
+        const float4 va = load_bar_f4(a, i), vb = load_bar_f4(b, i);
         const float4 v{va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w};
         bv[idx] = v;
         sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
@@ -916,6 +1022,7 @@ struct TpRank {
 
     Buffer<_Float16> keys, vals;
     Buffer<float> x, work, branch_a, branch_b, q, k, v, gate, context, attention, g, up, output;
+    Buffer<_Float16> branch_a_h, branch_b_h;
     Buffer<float> rotation;
     Buffer<_Float16> half_strips;
     Buffer<Q8Comm> comm_send_a, comm_send_b, comm_recv;
@@ -950,8 +1057,9 @@ struct TpRank {
           context(B * tp_heads * dim),
           attention(B * tp_heads * flash_stride(target_capacity, B)),
           g(B * tp_ff), up(B * tp_ff), output(output_rows * v_cnt),
+          branch_a_h(block_size * hidden), branch_b_h(block_size * hidden),
           rotation(size_t(target_capacity) * dim),
-          half_strips(B * tp_ff),
+          half_strips(ord == 0 ? B * features : B * tp_ff),
           comm_send_a(B * (hidden / 32)), comm_send_b(B * (hidden / 32)), comm_recv(B * (hidden / 32)),
           packed(B * tp_ff / 256),
           error(1), d_pos(1), d_tokens(block_size), d_bar_base(1), powers(32),
@@ -1027,24 +1135,25 @@ struct TpRank {
         return m;
     }
 
-    template<int N> void dot_proj(const Device::Matrix &w, Buffer<float> &dest, int blocks, int width, int out_rows) {
+    template<int N, typename OutT = float> void dot_proj(const Device::Matrix &w, Buffer<OutT> &dest, int blocks, int width, int out_rows) {
         dim3 grid(out_rows / 16, (width + N - 1) / N);
         if constexpr (N == 8) {
             dim3 adjacent(grid.y, grid.x);
-            glimmer_dot<N><<<adjacent, 128, 0, stream.get()>>>(w->data(), packed.data(), dest.data(), blocks, width, grid.x * 16);
+            glimmer_dot<N, OutT><<<adjacent, 128, 0, stream.get()>>>(w->data(), packed.data(), dest.data(), blocks, width, grid.x * 16);
         } else {
-            glimmer_dot<N><<<grid, 128, 0, stream.get()>>>(w->data(), packed.data(), dest.data(), blocks, width);
+            glimmer_dot<N, OutT><<<grid, 128, 0, stream.get()>>>(w->data(), packed.data(), dest.data(), blocks, width);
         }
     }
 
-    void mul_decode(const Device::Matrix &w, Buffer<float> &dest, int cols, int width, int out_rows) {
+    template<typename OutT = float>
+    void mul_decode(const Device::Matrix &w, Buffer<OutT> &dest, int cols, int width, int out_rows) {
         const int blocks = cols / 256;
-        if (width == 1) dot_proj<1>(w, dest, blocks, width, out_rows);
-        else if (width == 2) dot_proj<2>(w, dest, blocks, width, out_rows);
-        else if (width <= 4) dot_proj<4>(w, dest, blocks, width, out_rows);
-        else if (width == 5) dot_proj<5>(w, dest, blocks, width, out_rows);
-        else if (width == 9) dot_proj<9>(w, dest, blocks, width, out_rows);
-        else dot_proj<8>(w, dest, blocks, width, out_rows);
+        if (width == 1) dot_proj<1, OutT>(w, dest, blocks, width, out_rows);
+        else if (width == 2) dot_proj<2, OutT>(w, dest, blocks, width, out_rows);
+        else if (width <= 4) dot_proj<4, OutT>(w, dest, blocks, width, out_rows);
+        else if (width == 5) dot_proj<5, OutT>(w, dest, blocks, width, out_rows);
+        else if (width == 9) dot_proj<9, OutT>(w, dest, blocks, width, out_rows);
+        else dot_proj<8, OutT>(w, dest, blocks, width, out_rows);
     }
 
     void mul_prefill_half(const Device::Matrix &w, Buffer<float> &dest, int cols, int width, int out_rows) {
@@ -1072,8 +1181,6 @@ public:
 
     // Draft-compatible Device on rank 0 (minimal KV, shares rank 0 taps and full output matrix).
     // Instead of a separate Device, TpDraft talks directly to TpTarget!
-    Device::Matrix full_output_r0; // full 202048-row output on rank 0 for DFlash2 draft
-
     TpTarget(const char *path, Source &src) {
         int can01 = 0, can10 = 0;
         check(hipDeviceCanAccessPeer(&can01, 0, 1));
@@ -1174,8 +1281,7 @@ public:
                     });
                 }
                 r[k]->final_norm = up.upload_raw(mm.at<float>(fn_off), hidden);
-                if (k == 0) full_output_r0 = up.upload_rows(mm.at<Q4>(out_off), hidden, 0, vocab);
-                else r[1]->output_shard = up.upload_rows(mm.at<Q4>(out_off), hidden, tp_vocab0, tp_vocab1);
+                r[k]->output_shard = up.upload_rows(mm.at<Q4>(out_off), hidden, r[k]->v_off, r[k]->v_cnt);
                 up.finish();
             } catch (...) {
                 err[k] = std::current_exception();
@@ -1234,6 +1340,8 @@ public:
                     check(hipMemsetAsync(r[k]->error.data(), 0, sizeof(int), s));
                     lookup_rows_dev<<<dim3(hidden / 256, width), 256, 0, s>>>(r[k]->lookup->data(), r[k]->x.data(), r[k]->d_tokens.data());
                     norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, r[k]->x.data(), hidden, 1e-5f, false);
+                    norm_pack_hidden<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, nullptr, r[k]->layers[0].pre->data(),
+                                                           r[k]->packed.data(), r[k]->error.data());
                     uint32_t bk = 0;
                     for (int i = 0; i < 52; ++i) {
                         const bool sliding = i % 4 != 3;
@@ -1246,8 +1354,6 @@ public:
                                                            r[0]->x.data(), hidden * 4, hidden * 4, width,
                                                            hipMemcpyDeviceToDevice, s));
                         }
-                        norm_pack_hidden<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, nullptr, l.pre->data(),
-                                                               r[k]->packed.data(), r[k]->error.data());
                         if (width == 1)
                             qkvg_tp<1><<<2 * (tp_q_tiles + tp_kv_tiles), 128, 0, s>>>(
                                 {l.q->data(), r[k]->q.data()}, {l.k->data(), r[k]->k.data()},
@@ -1272,10 +1378,10 @@ public:
                             r[k]->attention.data(), r[k]->context.data(), r[k]->d_pos.data(), width, attn_stride, sliding);
                         apply_gate_quantize<<<width * (tp_heads * dim / 256), 32, 0, s>>>(
                             r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data());
-                        r[k]->mul_decode(l.o, r[k]->branch_a, tp_heads * dim, width, hidden);
+                        r[k]->mul_decode<_Float16>(l.o, r[k]->branch_a_h, tp_heads * dim, width, hidden);
                         p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
-                        p2p_sum2_post_norm_res_pre_norm_pack<<<width, 256, 0, s>>>(
-                            r[k]->x.data(), r[k]->branch_a.data(), r[peer]->branch_a.data(),
+                        p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
+                            r[k]->x.data(), r[k]->branch_a_h.data(), r[peer]->branch_a_h.data(),
                             l.post->data(), l.pre_ff->data(), r[k]->packed.data(), r[k]->error.data());
                         if (width == 1)
                             ff_gate_up_tp<1><<<2 * tp_ff_tiles, 128, 0, s>>>(
@@ -1288,17 +1394,22 @@ public:
                                 {l.ff_gate->data(), r[k]->g.data()}, {l.up->data(), r[k]->up.data()}, r[k]->packed.data());
                         activate_quantize<<<width * (tp_ff / 256), 32, 0, s>>>(
                             r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data());
-                        r[k]->mul_decode(l.down, r[k]->branch_b, tp_ff, width, hidden);
+                        r[k]->mul_decode<_Float16>(l.down, r[k]->branch_b_h, tp_ff, width, hidden);
                         p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
-                        p2p_sum2_post_norm_res<<<width, 256, 0, s>>>(
-                            r[k]->x.data(), r[k]->branch_b.data(), r[peer]->branch_b.data(), l.post_ff->data());
+                        if (i + 1 < 52) {
+                            p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
+                                r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(),
+                                l.post_ff->data(), r[k]->layers[i + 1].pre->data(), r[k]->packed.data(), r[k]->error.data());
+                        } else {
+                            p2p_sum2_post_norm_res<_Float16><<<width, 256, 0, s>>>(
+                                r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(), l.post_ff->data());
+                        }
                     }
                     p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
                     norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), r[k]->final_norm->data(),
                                                     r[k]->work.data(), hidden, 1e-5f, false);
                     quantize<<<width * (hidden / 256), 32, 0, s>>>(r[k]->work.data(), r[k]->packed.data(), r[k]->error.data());
-                    const Device::Matrix &out_m = (k == 0) ? full_output_r0 : r[1]->output_shard;
-                    r[k]->mul_decode(out_m, r[k]->output, hidden, width, r[k]->v_cnt);
+                    r[k]->mul_decode(r[k]->output_shard, r[k]->output, hidden, width, r[k]->v_cnt);
                     if (projection == Projection::leaders)
                         leader_tiles_tp<<<dim3(r[k]->t_cnt, width), 32, 0, s>>>(
                             r[k]->output.data(), r[k]->work.data(), r[k]->error.data(),
@@ -1366,6 +1477,10 @@ public:
             check(hipMemsetAsync(r[k]->error.data(), 0, sizeof(int), s));
             lookup_rows<<<dim3(hidden / 256, width), 256, 0, s>>>(r[k]->lookup->data(), r[k]->x.data(), batch);
             norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, r[k]->x.data(), hidden, 1e-5f, false);
+            if (half_prefill) {
+                norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), r[k]->layers[0].pre->data(), r[k]->work.data(), hidden, 1e-5f, false);
+                muse::pack_half(s, r[k]->work.data(), r[k]->half_strips.data(), hidden / 256, width, r[k]->error.data());
+            }
         }
 
         for (int i = 0; i < 52; ++i) {
@@ -1411,12 +1526,12 @@ public:
                         r[k]->mul_decode(l.gate, r[k]->gate, hidden, width, tp_heads * dim);
                     }
                 } else if (half_prefill) {
-                    norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), l.pre->data(), r[k]->work.data(), hidden, 1e-5f, false);
-                    muse::pack_half(s, r[k]->work.data(), r[k]->half_strips.data(), hidden / 256, width, r[k]->error.data());
-                    r[k]->mul_prefill_half(l.q, r[k]->q, hidden, width, tp_heads * dim);
-                    r[k]->mul_prefill_half(l.k, r[k]->k, hidden, width, tp_kv);
-                    r[k]->mul_prefill_half(l.v, r[k]->v, hidden, width, tp_kv);
-                    r[k]->mul_prefill_half(l.gate, r[k]->gate, hidden, width, tp_heads * dim);
+                    muse::project_half_qkvg(s,
+                        l.q->data(), r[k]->q.data(), tp_heads * dim / 16,
+                        l.k->data(), r[k]->k.data(), tp_kv / 16,
+                        l.v->data(), r[k]->v.data(), tp_kv / 16,
+                        l.gate->data(), r[k]->gate.data(), tp_heads * dim / 16,
+                        r[k]->half_strips.data(), hidden / 256, width);
                 } else {
                     norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), l.pre->data(), r[k]->work.data(), hidden, 1e-5f, false);
                     quantize<<<width * (hidden / 256), 32, 0, s>>>(r[k]->work.data(), r[k]->packed.data(), r[k]->error.data());
@@ -1449,28 +1564,21 @@ public:
             // 2. All-Reduce #1 + Post-Attn Norm + Pre-FFN Norm + FFN
             if (half_prefill) {
                 const int blks = width * (hidden / 32);
-                for (int k = 0; k < 2; ++k) {
-                    check(hipSetDevice(k));
-                    auto s = r[k]->stream.get();
-                    if (i > 0) check(hipStreamWaitEvent(s, r[1 - k]->ev_done_a, 0));
-                    f32_to_q8_comm<<<blks, 32, 0, s>>>(r[k]->branch_a.data(), r[k]->comm_send_a.data());
-                    check(hipEventRecord(r[k]->ev_ready, s));
-                }
+                ++barrier_seq;
                 for (int k = 0; k < 2; ++k) {
                     check(hipSetDevice(k));
                     auto s = r[k]->stream.get();
                     const int peer = 1 - k;
-                    check(hipStreamWaitEvent(s, r[peer]->ev_ready, 0));
-                    check(hipMemcpyPeerAsync(r[k]->comm_recv.data(), k, r[peer]->comm_send_a.data(), peer,
-                                             size_t(blks) * sizeof(Q8Comm), s));
-                    check(hipEventRecord(r[k]->ev_done_a, s));
                     const auto &l = r[k]->layers[i];
-                    sum_f32_q8_post_norm_res<<<width, 256, 0, s>>>(
-                        r[k]->x.data(), r[k]->branch_a.data(), r[k]->comm_recv.data(), l.post->data());
-                    norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), l.pre_ff->data(), r[k]->work.data(), hidden, 1e-5f, false);
-                    muse::pack_half(s, r[k]->work.data(), r[k]->half_strips.data(), hidden / 256, width, r[k]->error.data());
-                    r[k]->mul_prefill_half(l.ff_gate, r[k]->g, hidden, width, tp_ff);
-                    r[k]->mul_prefill_half(l.up, r[k]->up, hidden, width, tp_ff);
+                    f32_to_q8_comm<<<blks, 32, 0, s>>>(r[k]->branch_a.data(), r[k]->comm_send_a.data());
+                    p2p_barrier2<<<1, 1, 0, s>>>(flags, k, barrier_seq);
+                    p2p_sum2_q8_post_norm_res_pack_half<<<width, 256, 0, s>>>(
+                        r[k]->x.data(), r[k]->branch_a.data(), r[peer]->comm_send_a.data(),
+                        l.post->data(), l.pre_ff->data(), r[k]->half_strips.data(), r[k]->error.data());
+                    muse::project_half_pair(s,
+                        l.ff_gate->data(), r[k]->g.data(), tp_ff / 16,
+                        l.up->data(), r[k]->up.data(), tp_ff / 16,
+                        r[k]->half_strips.data(), hidden / 256, width);
                     muse::activate_pack_half(s, r[k]->g.data(), r[k]->up.data(), r[k]->half_strips.data(),
                                              tp_ff / 256, width, r[k]->error.data());
                     r[k]->mul_prefill_half(l.down, r[k]->branch_b, tp_ff, width, hidden);
@@ -1517,27 +1625,25 @@ public:
                 }
             }
 
-            // 3. All-Reduce #2 + Post-FFN Norm + Residual
+            // 3. All-Reduce #2 + Post-FFN Norm + Residual (+ next layer Pre-Attn Norm + pack_half)
             if (half_prefill) {
                 const int blks = width * (hidden / 32);
-                for (int k = 0; k < 2; ++k) {
-                    check(hipSetDevice(k));
-                    auto s = r[k]->stream.get();
-                    if (i > 0) check(hipStreamWaitEvent(s, r[1 - k]->ev_done_b, 0));
-                    f32_to_q8_comm<<<blks, 32, 0, s>>>(r[k]->branch_b.data(), r[k]->comm_send_b.data());
-                    check(hipEventRecord(r[k]->ev_ready, s));
-                }
+                ++barrier_seq;
                 for (int k = 0; k < 2; ++k) {
                     check(hipSetDevice(k));
                     auto s = r[k]->stream.get();
                     const int peer = 1 - k;
-                    check(hipStreamWaitEvent(s, r[peer]->ev_ready, 0));
-                    check(hipMemcpyPeerAsync(r[k]->comm_recv.data(), k, r[peer]->comm_send_b.data(), peer,
-                                             size_t(blks) * sizeof(Q8Comm), s));
-                    check(hipEventRecord(r[k]->ev_done_b, s));
                     const auto &l = r[k]->layers[i];
-                    sum_f32_q8_post_norm_res<<<width, 256, 0, s>>>(
-                        r[k]->x.data(), r[k]->branch_b.data(), r[k]->comm_recv.data(), l.post_ff->data());
+                    f32_to_q8_comm<<<blks, 32, 0, s>>>(r[k]->branch_b.data(), r[k]->comm_send_b.data());
+                    p2p_barrier2<<<1, 1, 0, s>>>(flags, k, barrier_seq);
+                    if (i + 1 < 52) {
+                        p2p_sum2_q8_post_norm_res_pack_half<<<width, 256, 0, s>>>(
+                            r[k]->x.data(), r[k]->branch_b.data(), r[peer]->comm_send_b.data(),
+                            l.post_ff->data(), r[k]->layers[i + 1].pre->data(), r[k]->half_strips.data(), r[k]->error.data());
+                    } else {
+                        sum_f32_q8_post_norm_res<<<width, 256, 0, s>>>(
+                            r[k]->x.data(), r[k]->branch_b.data(), r[peer]->comm_send_b.data(), l.post_ff->data());
+                    }
                 }
             } else {
                 ++barrier_seq;
@@ -1571,8 +1677,7 @@ public:
                 norm_rows<<<head_w, 256, 0, s>>>(r[k]->x.data() + row_off * hidden, r[k]->final_norm->data(),
                                                  r[k]->work.data(), hidden, 1e-5f, false);
                 quantize<<<head_w * (hidden / 256), 32, 0, s>>>(r[k]->work.data(), r[k]->packed.data(), r[k]->error.data());
-                const Device::Matrix &out_m = (k == 0) ? full_output_r0 : r[1]->output_shard;
-                r[k]->mul_decode(out_m, r[k]->output, hidden, head_w, r[k]->v_cnt);
+                r[k]->mul_decode(r[k]->output_shard, r[k]->output, hidden, head_w, r[k]->v_cnt);
                 if (projection == Projection::leaders) {
                     leader_tiles_tp<<<dim3(r[k]->t_cnt, head_w), 32, 0, s>>>(
                         r[k]->output.data(), r[k]->work.data(), r[k]->error.data(),
@@ -1667,6 +1772,351 @@ public:
     }
 };
 
+// Vocab-sharded draft_top for TP=2 DFlash2 LM head (each GPU handles half of vocab in parallel).
+template<int Tiles>
+static __global__ void draft_top_tp(const float *input, DraftKey *output, int v_cnt, int v_off) {
+    constexpr int stride = Tiles * 32;
+    constexpr int count = (101024 + stride - 1) / stride;
+    int lane = threadIdx.x, tile = blockIdx.x, row = blockIdx.y;
+    DraftKey keys[count]{};
+#pragma unroll
+    for (int i = 0; i < count; ++i) {
+        int j = 32 * tile + lane + i * stride;
+        if (j < v_cnt) keys[i] = draft_key(input[size_t(row) * v_cnt + j], v_off + j);
+    }
+    for (int k = 0; k < retained; ++k) {
+        DraftKey best = 0;
+#pragma unroll
+        for (auto x : keys) if (x > best) best = x;
+#pragma unroll
+        for (int step = 16; step; step /= 2) {
+            auto x = __shfl_xor(best, step);
+            if (x > best) best = x;
+        }
+        if (!lane) output[(row * Tiles + tile) * retained + k] = best;
+#pragma unroll
+        for (auto &x : keys) if (x == best) x = 0;
+    }
+}
+
+// Final 16-tile -> 1-tile reduction for TP=2 sharded draft LM head (16 * retained = 256 keys/row).
+static __global__ void draft_top_16(const DraftKey *input, DraftKey *output) {
+    constexpr int width = 16 * retained;
+    constexpr int count = width / 32;
+    int lane = threadIdx.x, row = blockIdx.y;
+    DraftKey keys[count];
+#pragma unroll
+    for (int i = 0; i < count; ++i)
+        keys[i] = input[row * width + lane + i * 32];
+    for (int k = 0; k < retained; ++k) {
+        DraftKey best = 0;
+#pragma unroll
+        for (auto x : keys) if (x > best) best = x;
+#pragma unroll
+        for (int step = 16; step; step /= 2) {
+            auto x = __shfl_xor(best, step);
+            if (x > best) best = x;
+        }
+        if (!lane) output[row * retained + k] = best;
+#pragma unroll
+        for (auto &x : keys) if (x == best) x = 0;
+    }
+}
+
+// Fused DFlash2 mix(side=0) + quantize (eliminates 10 launches & 10 global round-trips per draft round).
+static __global__ void draft_mix_quantize(const float *__restrict__ src, const float *__restrict__ base,
+                                          const float *__restrict__ dynamic, Activation *__restrict__ packed, int *error) {
+    constexpr int blocks = hidden / 256;
+    const int token = blockIdx.x, tok = token / blocks, blk = token % blocks, lane = threadIdx.x;
+    float x[8], peak = 0.f;
+    int first = 256;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int j = blk * 256 + i * 32 + lane;
+        const float v = convolve(src, base, dynamic, tok, j, 0);
+        x[i] = v;
+        if (!isfinite(v)) atomicExch(error, 1);
+        else if (fabsf(v) > fabsf(peak) || (fabsf(v) == fabsf(peak) && i * 32 + lane < first)) {
+            peak = v;
+            first = i * 32 + lane;
+        }
+    }
+    for (int i = 16; i; i /= 2) {
+        const float p = __shfl_xor(peak, i);
+        const int j = __shfl_xor(first, i);
+        if (fabsf(p) > fabsf(peak) || (fabsf(p) == fabsf(peak) && j < first)) { peak = p; first = j; }
+    }
+    float factor = peak == 0.f ? 0.f : __fdiv_rn(-127.f, peak);
+    if (!isfinite(factor)) { atomicExch(error, 1); factor = 0.f; }
+    if (!lane) packed[token].d = factor == 0.f ? 0.f : __fdiv_rn(1.f, factor);
+    __shared__ int s[8][32];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        s[i][lane] = isfinite(x[i]) ? __float2int_rn(x[i] * factor) : 0;
+    __syncthreads();
+    for (int g = lane / 8; g < 8; g += 4) {
+        uint32_t word = 0;
+        for (int i = 0; i < 4; ++i) word |= uint32_t(uint8_t(s[g][lane % 8 + 8 * i])) << (8 * i);
+        packed[token].lane[lane % 8][g / 4].word[g % 4] = word;
+    }
+    int sum = 0;
+    for (int i = 0; i < 8; ++i) sum += s[lane / 4][lane % 4 + i * 4];
+    sum += __shfl_xor(sum, 2);
+    sum += __shfl_xor(sum, 1);
+    uint32_t bytes = uint16_t(sum);
+    bytes |= __shfl_xor(bytes, 4) << 16;
+    uint32_t lo = (bytes & 255) | ((bytes >> 8) & 0xff00);
+    uint32_t hi = ((bytes >> 8) & 255) | ((bytes >> 16) & 0xff00);
+    lo |= __shfl_xor(lo, 8) << 16;
+    hi |= __shfl_xor(hi, 8) << 16;
+    if (!(lane % 16)) {
+        packed[token].lo[lane / 16] = lo;
+        packed[token].hi[lane / 16] = hi;
+    }
+}
+
+// Fused DFlash2 mix(side=1) + residual add into x + next RMS-norm (eliminates 20 launches & round-trips/round).
+static __global__ void draft_mix_add_norm(float *__restrict__ x, const float *__restrict__ branch,
+                                          const float *__restrict__ base, const float *__restrict__ dynamic,
+                                          const float *__restrict__ gamma, float *__restrict__ out) {
+    const int tok = blockIdx.x, tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    __shared__ double parts[8];
+    __shared__ float scale;
+    float xv[hidden / 256];
+    double sum = 0;
+#pragma unroll
+    for (int k = 0; k < hidden / 256; ++k) {
+        const int j = k * 256 + tid;
+        const float xi = x[tok * hidden + j] + convolve(branch, base, dynamic, tok, j, 1);
+        x[tok * hidden + j] = xi;
+        xv[k] = xi;
+        sum += double(xi) * double(xi);
+    }
+    for (int i = 16; i; i /= 2) sum += __shfl_xor(sum, i);
+    if (!lane) parts[wave] = sum;
+    __syncthreads();
+    if (!tid) {
+        sum = 0;
+        for (int i = 0; i < 8; ++i) sum += parts[i];
+        double mean = sum / hidden;
+        scale = __fdiv_rn(1.f, float(__dsqrt_rn(double(float(mean) + 1e-5f))));
+    }
+    __syncthreads();
+    const float sc = scale;
+#pragma unroll
+    for (int k = 0; k < hidden / 256; ++k) {
+        const int j = k * 256 + tid;
+        out[tok * hidden + j] = (xv[k] * sc) * gamma[j];
+    }
+}
+
+// Dynamic control block for HIP-graphed TpDraft::propose().
+struct DraftCtrl {
+    int anchor;
+    int encoded;
+    uint32_t bar_base;
+};
+
+static __global__ void draft_lookup_dev(const Q4 *__restrict__ table, float *__restrict__ x,
+                                        const DraftCtrl *__restrict__ ctrl) {
+    constexpr int blocks = hidden / 256;
+    const int row = blockIdx.y, col = blockIdx.x;
+    const int id = (row == 0) ? ctrl->anchor : mask_token;
+    const Q4 &q = table[id * blocks + col];
+    const int g = threadIdx.x / 32, j = threadIdx.x % 32;
+    x[(row * blocks + col) * 256 + threadIdx.x] =
+        float(q.d) * scale(q, g) * code(q, g, j) - float(q.minimum) * minimum(q, g);
+}
+
+// Fuses Q-norm + NeoX RoPE (blocks 0..31) and K-norm + NeoX RoPE + store_kv<8> (blocks 32..39) into 1 kernel!
+static __global__ void draft_qk_norm_rope_store_dyn(float *__restrict__ q, const float *__restrict__ k_in,
+                                                    const float *__restrict__ v_in, const float *__restrict__ qn,
+                                                    const float *__restrict__ kn, const float *__restrict__ rot_base,
+                                                    _Float16 *__restrict__ keys, _Float16 *__restrict__ vals,
+                                                    const DraftCtrl *__restrict__ ctrl, int *error) {
+    const int pos = ctrl->encoded;
+    const int tid = threadIdx.x, tok = blockIdx.y, blk = blockIdx.x;
+    const bool is_q = blk < heads;
+    const int h = is_q ? blk : (blk - heads);
+    float *q_row = is_q ? q + (tok * heads + h) * dim : nullptr;
+    const float *src = is_q ? q_row : k_in + (tok * 8 + h) * dim;
+    const float *gamma = is_q ? qn : kn;
+    const float val = src[tid];
+    __shared__ double parts[4];
+    __shared__ float sc, sh[dim];
+    double sum = double(val) * double(val);
+    for (int i = 16; i; i /= 2) sum += __shfl_xor(sum, i);
+    if (!(tid % 32)) parts[tid / 32] = sum;
+    __syncthreads();
+    if (!tid) {
+        sum = (parts[0] + parts[1]) + (parts[2] + parts[3]);
+        double mean = sum / dim;
+        sc = __fdiv_rn(1.f, float(__dsqrt_rn(double(float(mean) + 1e-5f))));
+    }
+    __syncthreads();
+    sh[tid] = (val * sc) * gamma[tid];
+    __syncthreads();
+    const int j = tid & (dim / 2 - 1);
+    const float *rot = rot_base + size_t(pos + tok) * dim + 2 * j;
+    const float a = sh[j], b = sh[j + dim / 2];
+    const float out_v = (tid < dim / 2) ? (a * rot[0] - b * rot[1]) : (a * rot[1] + b * rot[0]);
+    if (is_q) {
+        q_row[tid] = out_v;
+    } else {
+        const int slot = cache_slot(pos + tok, true);
+        const int kv_j = h * dim + tid;
+        const _Float16 kv_k = _Float16(out_v);
+        const _Float16 kv_v = _Float16(v_in[tok * draft_kv + kv_j]);
+        if (!isfinite(float(kv_k)) || !isfinite(float(kv_v))) atomicExch(error, 1);
+        keys[cache_half(slot, kv_j, false, 8)] = kv_k;
+        vals[cache_half(slot, kv_j, true, 8)] = kv_v;
+    }
+}
+
+static __global__ void flash_tiles_draft_dyn(const float *__restrict__ query, const _Float16 *__restrict__ keys,
+                                             const _Float16 *__restrict__ vals, float *__restrict__ scratch,
+                                             const DraftCtrl *__restrict__ ctrl, int width) {
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    using Float8 = float __attribute__((ext_vector_type(8)));
+    const int encoded = ctrl->encoded;
+    if (int(blockIdx.x) >= ((encoded + 1) % 4 + width + 3) / 4) return;
+    Attention a{encoded, width, draft_flash_stride(target_capacity), 8, true, false};
+    constexpr int Groups = 8, per_group = heads / Groups, rows = 16 / per_group;
+    const int group = blockIdx.z, r = threadIdx.x % 16, half = threadIdx.x / 16 * 8;
+    const int row = int(blockIdx.x) * rows + r / per_group - (a.pos + 1) % rows;
+    const int t = min(max(row, 0), a.width - 1);
+    const int end = a.end(t), first = end - a.length(t), begin = first / 16 * 16 + blockIdx.y * flash_chunk;
+    if (begin >= end) return;
+    const int head = t * heads + group * per_group + r % per_group;
+    Half8 q[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        Float8 x;
+        __builtin_memcpy(&x, query + head * dim + k * 16 + half, sizeof(x));
+        q[k] = __builtin_convertvector(x, Half8);
+    }
+    Float8 acc[8]{};
+    float peak = -INFINITY, sum = 0;
+#pragma unroll 1
+    for (int tile = begin; tile < min(end, begin + flash_chunk); tile += 16) {
+        const int base = (cache_slot(tile, a.sliding) / 16 * Groups + group) * 16 * dim;
+        Float8 scores{};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            Half8 key;
+            __builtin_memcpy(&key, keys + base + k * 256 + half * 16 + r * 8, sizeof(key));
+            scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(key, q[k], scores);
+        }
+        float next = peak;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int pos = tile + half + i;
+            scores[i] = pos >= first && pos < end ? scores[i] * 0x1.6a09e6p-4f : -INFINITY;
+            next = fmaxf(next, scores[i]);
+        }
+        next = fmaxf(next, __shfl_xor(next, 16, 32));
+        const float scale = __expf(peak - next);
+        peak = next;
+        sum *= scale;
+        Half8 weights;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float w = __expf(scores[i] - peak);
+            sum += w;
+            weights[i] = _Float16(w);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            Half8 v;
+            __builtin_memcpy(&v, vals + base + (k * 16 + r) * 16 + half, sizeof(v));
+            acc[k] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v, weights, acc[k] * scale);
+        }
+    }
+    sum += __shfl_xor(sum, 16, 32);
+    if (row != t) return;
+    float *record = scratch + head * a.stride + blockIdx.y * flash_record;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) __builtin_memcpy(record + k * 16 + half, &acc[k], sizeof(Float8));
+    if (!half) {
+        record[dim] = peak;
+        record[dim + 1] = sum;
+    }
+}
+
+static __global__ void flash_merge_draft_dyn(const float *__restrict__ scratch, float *__restrict__ out,
+                                             const DraftCtrl *__restrict__ ctrl, int width) {
+    Attention a{ctrl->encoded, width, draft_flash_stride(target_capacity), 8, true, false};
+    const int t = blockIdx.y, head = t * heads + blockIdx.x, j = threadIdx.x;
+    const int end = a.end(t), begin = (end - a.length(t)) / 16 * 16;
+    const int count = (end - begin + flash_chunk - 1) / flash_chunk;
+    const float *record = scratch + head * a.stride;
+    __shared__ float peaks[4], sums[4], weights[dim];
+    const float local = j < count ? record[j * flash_record + dim] : -INFINITY;
+    float peak = local;
+    for (int i = 16; i; i /= 2) peak = fmaxf(peak, __shfl_xor(peak, i, 32));
+    if (j % 32 == 0) peaks[j / 32] = peak;
+    __syncthreads();
+    peak = fmaxf(fmaxf(peaks[0], peaks[1]), fmaxf(peaks[2], peaks[3]));
+    const float scale = __expf(local - peak);
+    weights[j] = scale;
+    float sum = j < count ? record[j * flash_record + dim + 1] * scale : 0.f;
+    for (int i = 16; i; i /= 2) sum += __shfl_xor(sum, i, 32);
+    if (j % 32 == 0) sums[j / 32] = sum;
+    __syncthreads();
+    float result = 0;
+#pragma unroll 8
+    for (int i = 0; i < count; ++i) result = fmaf(record[i * flash_record + j], weights[i], result);
+    out[head * dim + j] = result / ((sums[0] + sums[1]) + (sums[2] + sums[3]));
+}
+
+static __global__ void p2p_copy_u32(uint32_t *__restrict__ dst, const uint32_t *__restrict__ src, int words) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < words) dst[i] = src[i];
+}
+
+// Fused TP=2 draft FFN direct-BAR FP16 sum + mix(side=1) + residual add + next RMS-norm!
+static __global__ void draft_p2p_sum2_mix_add_norm(float *__restrict__ x, const _Float16 *__restrict__ b0,
+                                                   const _Float16 *__restrict__ b1, const float *__restrict__ base,
+                                                   const float *__restrict__ dynamic, const float *__restrict__ gamma,
+                                                   float *__restrict__ out) {
+    const int tok = blockIdx.x, tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const float *dyn = dynamic + tok * coefficients + 2 * groups;
+    const float *base0 = base + 2 * hidden;
+    const float *base1 = base + 3 * hidden;
+    __shared__ double parts[8];
+    __shared__ float scale;
+    float xv[hidden / 256];
+    double sum = 0;
+#pragma unroll
+    for (int k = 0; k < hidden / 256; ++k) {
+        const int j = k * 256 + tid;
+        const int g = j >> 4;
+        const float cur_b = float(b0[tok * hidden + j]) + float(b1[tok * hidden + j]);
+        const float prev_b = tok ? (float(b0[(tok - 1) * hidden + j]) + float(b1[(tok - 1) * hidden + j])) : 0.f;
+        const float mixed = (base0[j] + dyn[g]) * cur_b + (base1[j] + dyn[groups + g]) * prev_b;
+        const float xi = x[tok * hidden + j] + mixed;
+        x[tok * hidden + j] = xi;
+        xv[k] = xi;
+        sum += double(xi) * double(xi);
+    }
+    for (int i = 16; i; i /= 2) sum += __shfl_xor(sum, i);
+    if (!lane) parts[wave] = sum;
+    __syncthreads();
+    if (!tid) {
+        sum = 0;
+        for (int i = 0; i < 8; ++i) sum += parts[i];
+        double mean = sum / hidden;
+        scale = __fdiv_rn(1.f, float(__dsqrt_rn(double(float(mean) + 1e-5f))));
+    }
+    __syncthreads();
+    const float sc = scale;
+#pragma unroll
+    for (int k = 0; k < hidden / 256; ++k) {
+        const int j = k * 256 + tid;
+        out[tok * hidden + j] = (xv[k] * sc) * gamma[j];
+    }
+}
+
 // Rank-0 DFlash2 Draft companion for TpTarget (zero changes to glimmer-production.hpp!).
 class TpDraft {
     using Matrix = Device::Matrix;
@@ -1680,6 +2130,9 @@ class TpDraft {
         Gamma ffn_base;
         std::unique_ptr<Buffer<uint16_t>> ffn_proj;
     };
+    struct LayerR1 {
+        Matrix gate, up, down;
+    };
     TpTarget &target;
     TpRank &d; // rank 0
     std::unique_ptr<Buffer<uint16_t>> selector_gate;
@@ -1687,13 +2140,31 @@ class TpDraft {
     Matrix fc;
     Gamma enc, final_norm;
     std::vector<Layer> layers;
+    std::vector<LayerR1> layers_r1;
     static constexpr int B = prefill_rows;
     static constexpr int layer_stride = ring_size * draft_kv;
     Buffer<_Float16> keys, vals;
     // Draft-only scratch (full 32 heads / 19968 ff on rank 0 — small!).
-    Vector q_buf, k_buf, v_buf, ctx_buf, attn_buf, g_buf, up_buf, out_buf, dyn, projected;
+    Vector q_buf, k_buf, v_buf, ctx_buf, attn_buf, g_buf, up_buf, dyn, projected;
     Buffer<Activation> draft_packed;
     Buffer<DraftKey> tiles, merged;
+    std::unique_ptr<Buffer<DraftKey>> tiles_r1, merged_r1; // rank-1 TP=2 draft LM head top-k buffers
+    Buffer<DraftCtrl> d_ctrl;
+    DraftCtrl *h_ctrl = nullptr;
+    DraftKey *h_keys0 = nullptr, *h_keys1 = nullptr;
+    float *h_gate = nullptr;
+    int *h_failed = nullptr;
+    struct DraftGraph {
+        hipGraphExec_t g0 = nullptr, g1 = nullptr;
+        int n = 0, chunks = 0;
+        void clear() {
+            if (g0) { hip::cleanup(hipGraphExecDestroy(g0)); g0 = nullptr; }
+            if (g1) { hip::cleanup(hipGraphExecDestroy(g1)); g1 = nullptr; }
+            n = chunks = 0;
+        }
+    };
+    DraftGraph dgraph[4];
+    int dgraph_next = 0;
 
     std::unique_ptr<Buffer<_Float16>> checkpoint;
     int saved_rows = 0;
@@ -1767,7 +2238,8 @@ class TpDraft {
         check(hipSetDevice(0));
     }
 
-    void draft_mul(const Matrix &w, Vector &dest, int cols, int width, int out_rows) {
+    template<typename OutT = float>
+    void draft_mul(const Matrix &w, Buffer<OutT> &dest, int cols, int width, int out_rows) {
         const int blocks = cols / 256;
         auto s = d.stream.get();
         auto launch = [&](auto tag) {
@@ -1775,9 +2247,9 @@ class TpDraft {
             dim3 grid(out_rows / 16, (width + N - 1) / N);
             if constexpr (N == 8) {
                 dim3 adj(grid.y, grid.x);
-                glimmer_dot<N><<<adj, 128, 0, s>>>(w->data(), draft_packed.data(), dest.data(), blocks, width, grid.x * 16);
+                glimmer_dot<N, OutT><<<adj, 128, 0, s>>>(w->data(), draft_packed.data(), dest.data(), blocks, width, grid.x * 16);
             } else {
-                glimmer_dot<N><<<grid, 128, 0, s>>>(w->data(), draft_packed.data(), dest.data(), blocks, width);
+                glimmer_dot<N, OutT><<<grid, 128, 0, s>>>(w->data(), draft_packed.data(), dest.data(), blocks, width);
             }
         };
         if (width == 1) launch(std::integral_constant<int, 1>{});
@@ -1788,11 +2260,16 @@ class TpDraft {
         else launch(std::integral_constant<int, 8>{});
     }
 
-    void store(int i, int pos, int width) {
+    void store(int i, int pos, int width, bool use_half = false) {
         const auto &l = layers[i];
         auto s = d.stream.get();
-        draft_mul(l.k, k_buf, hidden, width, draft_kv);
-        draft_mul(l.v, v_buf, hidden, width, draft_kv);
+        if (use_half) {
+            muse::project_half(s, draft_kv / 16, l.k->data(), d.half_strips.data(), k_buf.data(), hidden / 256, width);
+            muse::project_half(s, draft_kv / 16, l.v->data(), d.half_strips.data(), v_buf.data(), hidden / 256, width);
+        } else {
+            draft_mul(l.k, k_buf, hidden, width, draft_kv);
+            draft_mul(l.v, v_buf, hidden, width, draft_kv);
+        }
         norm_rows<<<width * (draft_kv / dim), 256, 0, s>>>(k_buf.data(), l.kn->data(), k_buf.data(), dim, 1e-5f, false);
         draft_rope<<<dim3(8, width), dim / 2, 0, s>>>(k_buf.data(), d.rotation.data() + pos * dim);
         const int off = i * layer_stride;
@@ -1806,11 +2283,20 @@ class TpDraft {
         require(keep > 0 && keep <= prefill_rows, "Glimmer TP draft prefix");
         auto s = d.stream.get();
         check(hipMemsetAsync(d.error.data(), 0, 4, s));
-        quantize<<<keep * (features / 256), 32, 0, s>>>(d.taps.data(), draft_packed.data(), d.error.data());
-        draft_mul(fc, d.work, features, keep, hidden);
-        norm_rows<<<keep, 256, 0, s>>>(d.work.data(), enc->data(), d.work.data(), hidden, 1e-5f, false);
-        quantize<<<keep * (hidden / 256), 32, 0, s>>>(d.work.data(), draft_packed.data(), d.error.data());
-        for (int i = 0; i < 5; ++i) store(i, encoded, keep);
+        const bool use_half = (keep == 4 * block_size || keep == prefill_rows);
+        if (use_half) {
+            muse::pack_half(s, d.taps.data(), d.half_strips.data(), features / 256, keep, d.error.data());
+            muse::project_half(s, hidden / 16, fc->data(), d.half_strips.data(), d.work.data(), features / 256, keep);
+            norm_rows<<<keep, 256, 0, s>>>(d.work.data(), enc->data(), d.work.data(), hidden, 1e-5f, false);
+            muse::pack_half(s, d.work.data(), d.half_strips.data(), hidden / 256, keep, d.error.data());
+            for (int i = 0; i < 5; ++i) store(i, encoded, keep, true);
+        } else {
+            quantize<<<keep * (features / 256), 32, 0, s>>>(d.taps.data(), draft_packed.data(), d.error.data());
+            draft_mul(fc, d.work, features, keep, hidden);
+            norm_rows<<<keep, 256, 0, s>>>(d.work.data(), enc->data(), d.work.data(), hidden, 1e-5f, false);
+            quantize<<<keep * (hidden / 256), 32, 0, s>>>(d.work.data(), draft_packed.data(), d.error.data());
+            for (int i = 0; i < 5; ++i) store(i, encoded, keep, false);
+        }
         encoded = target.size();
     }
 
@@ -1822,9 +2308,10 @@ public:
           ctx_buf(block_size * heads * dim),
           attn_buf(block_size * heads * draft_flash_stride(target_capacity)),
           g_buf(block_size * ff), up_buf(block_size * ff),
-          out_buf(block_size * vocab), dyn(block_size * coefficients), projected(block_size * rank),
+          dyn(block_size * coefficients), projected(block_size * rank),
           draft_packed(B * features / 256),
-          tiles(block_size * 1024 * retained), merged(block_size * 32 * retained) {
+          tiles(block_size * 512 * retained), merged(block_size * 16 * retained),
+          d_ctrl(1) {
         check(hipSetDevice(0));
         require(src.count == 5, "Glimmer TP draft geometry");
         for (auto *buf : {&keys, &vals})
@@ -1848,15 +2335,51 @@ public:
         enc = gam("enc.output_norm", hidden);
         for (int i = 0; i < 5; ++i) {
             auto k = "blk." + std::to_string(i) + ".";
-            layers.push_back({gam(k + "attn_norm"), gam(k + "attn_q_norm", dim), gam(k + "attn_k_norm", dim),
-                gam(k + "ffn_norm"), mat(k + "attn_q", heads * dim), mat(k + "attn_k", draft_kv), mat(k + "attn_v", draft_kv),
-                mat(k + "attn_output", hidden, heads * dim), mat(k + "ffn_gate", ff), mat(k + "ffn_up", ff),
-                mat(k + "ffn_down", hidden, ff), gam(k + "attn_conv_base", 4 * hidden), proj(k + "attn_conv_proj"),
+            auto g_pre = gam(k + "attn_norm"), g_qn = gam(k + "attn_q_norm", dim),
+                 g_kn = gam(k + "attn_k_norm", dim), g_fn = gam(k + "ffn_norm");
+            auto m_q = mat(k + "attn_q", heads * dim), m_k = mat(k + "attn_k", draft_kv),
+                 m_v = mat(k + "attn_v", draft_kv), m_o = mat(k + "attn_output", hidden, heads * dim);
+            auto [fg_off, _1] = src.locate(k + "ffn_gate", size_t(ff) * (hidden / 256) * sizeof(Q4));
+            auto [fu_off, _2] = src.locate(k + "ffn_up", size_t(ff) * (hidden / 256) * sizeof(Q4));
+            auto [fd_off, _3] = src.locate(k + "ffn_down", size_t(hidden) * (ff / 256) * sizeof(Q4));
+            layers.push_back({std::move(g_pre), std::move(g_qn), std::move(g_kn), std::move(g_fn),
+                std::move(m_q), std::move(m_k), std::move(m_v), std::move(m_o),
+                up.upload_rows(mm.at<Q4>(fg_off), hidden, 0, tp_ff),
+                up.upload_rows(mm.at<Q4>(fu_off), hidden, 0, tp_ff),
+                up.upload_cols(mm.at<Q4>(fd_off), ff, hidden, 0, tp_ff / 256),
+                gam(k + "attn_conv_base", 4 * hidden), proj(k + "attn_conv_proj"),
                 gam(k + "ffn_conv_base", 4 * hidden), proj(k + "ffn_conv_proj")});
+            check(hipSetDevice(1));
+            TileUploader up1(1, target.r[1]->stream.get(), 4);
+            layers_r1.push_back({
+                up1.upload_rows(mm.at<Q4>(fg_off), hidden, tp_ff, tp_ff),
+                up1.upload_rows(mm.at<Q4>(fu_off), hidden, tp_ff, tp_ff),
+                up1.upload_cols(mm.at<Q4>(fd_off), ff, hidden, tp_ff / 256, tp_ff / 256),
+            });
+            up1.finish();
+            check(hipSetDevice(0));
         }
         final_norm = gam("output_norm", hidden);
         src.finish();
         up.finish();
+        check(hipSetDevice(1));
+        tiles_r1 = std::make_unique<Buffer<DraftKey>>(block_size * 512 * retained);
+        merged_r1 = std::make_unique<Buffer<DraftKey>>(block_size * 16 * retained);
+        check(hipSetDevice(0));
+        check(hipHostMalloc(&h_ctrl, sizeof(DraftCtrl), hipHostMallocDefault));
+        check(hipHostMalloc(&h_keys0, block_size * retained * sizeof(DraftKey), hipHostMallocDefault));
+        check(hipHostMalloc(&h_keys1, block_size * retained * sizeof(DraftKey), hipHostMallocDefault));
+        check(hipHostMalloc(&h_gate, block_size * rank * sizeof(float), hipHostMallocDefault));
+        check(hipHostMalloc(&h_failed, sizeof(int), hipHostMallocDefault));
+    }
+
+    ~TpDraft() {
+        for (auto &dg : dgraph) dg.clear();
+        if (h_ctrl) hip::cleanup(hipHostFree(h_ctrl));
+        if (h_keys0) hip::cleanup(hipHostFree(h_keys0));
+        if (h_keys1) hip::cleanup(hipHostFree(h_keys1));
+        if (h_gate) hip::cleanup(hipHostFree(h_gate));
+        if (h_failed) hip::cleanup(hipHostFree(h_failed));
     }
 
     void allocate_rings() {
@@ -1936,66 +2459,147 @@ public:
         inject();
         check(hipSetDevice(0));
         auto s = d.stream.get();
-        TokenRows noise{};
-        noise.id[0] = anchor;
-        for (int i = 1; i < n; ++i) noise.id[i] = mask_token;
-        lookup_rows<<<dim3(hidden / 256, n), 256, 0, s>>>(d.lookup->data(), d.x.data(), noise);
-        for (int i = 0; i < 5; ++i) {
-            const auto &l = layers[i];
-            norm_rows<<<n, 256, 0, s>>>(d.x.data(), l.pre->data(), d.work.data(), hidden, 1e-5f, false);
-            bf_tile<<<coefficients / 16, dim3(32, 8), 0, s>>>(l.attn_proj->data(), d.work.data(), dyn.data(), d.error.data(), n);
-            mix<<<dim3(hidden / 256, n), 256, 0, s>>>(d.work.data(), l.attn_base->data(), dyn.data(), d.branch_a.data(), 0);
-            quantize<<<n * (hidden / 256), 32, 0, s>>>(d.branch_a.data(), draft_packed.data(), d.error.data());
-            draft_mul(l.q, q_buf, hidden, n, heads * dim);
-            norm_rows<<<n * heads, 256, 0, s>>>(q_buf.data(), l.qn->data(), q_buf.data(), dim, 1e-5f, false);
-            draft_rope<<<dim3(heads, n), dim / 2, 0, s>>>(q_buf.data(), d.rotation.data() + encoded * dim);
-            store(i, encoded, n);
-            const int off = i * layer_stride;
-            Attention a{encoded, n, draft_flash_stride(target_capacity), 8, true, false};
-            const int rows = ((encoded + 1) % 4 + n + 3) / 4;
-            const int span = std::min(encoded + n, window + n - 1 + 15);
-            const int chunks = (span + flash_chunk - 1) / flash_chunk;
-            flash_tiles<8><<<dim3(rows, chunks, 8), 32, 0, s>>>(
-                q_buf.data(), keys.data() + off, vals.data() + off, attn_buf.data(), a);
-            flash_merge<<<dim3(heads, n), dim, 0, s>>>(attn_buf.data(), ctx_buf.data(), a);
-            quantize<<<n * (heads * dim / 256), 32, 0, s>>>(ctx_buf.data(), draft_packed.data(), d.error.data());
-            draft_mul(l.o, d.branch_a, heads * dim, n, hidden);
-            mix<<<dim3(hidden / 256, n), 256, 0, s>>>(d.branch_a.data(), l.attn_base->data(), dyn.data(), d.work.data(), 1);
-            add_branch<<<n * hidden / 256, 256, 0, s>>>(d.x.data(), d.work.data());
-            norm_rows<<<n, 256, 0, s>>>(d.x.data(), l.fn->data(), d.work.data(), hidden, 1e-5f, false);
-            bf_tile<<<coefficients / 16, dim3(32, 8), 0, s>>>(l.ffn_proj->data(), d.work.data(), dyn.data(), d.error.data(), n);
-            mix<<<dim3(hidden / 256, n), 256, 0, s>>>(d.work.data(), l.ffn_base->data(), dyn.data(), d.branch_a.data(), 0);
-            quantize<<<n * (hidden / 256), 32, 0, s>>>(d.branch_a.data(), draft_packed.data(), d.error.data());
-            if (n == 5) ff_gate_up_dot<5><<<2 * ff_tiles, 128, 0, s>>>({l.gate->data(), g_buf.data()}, {l.up->data(), up_buf.data()}, draft_packed.data());
-            else if (n == 8) ff_gate_up_dot<8><<<dim3(1, 2 * ff_tiles), 128, 0, s>>>({l.gate->data(), g_buf.data()}, {l.up->data(), up_buf.data()}, draft_packed.data());
-            else {
-                draft_mul(l.gate, g_buf, hidden, n, ff);
-                draft_mul(l.up, up_buf, hidden, n, ff);
+        auto s1 = target.r[1]->stream.get();
+        const int span = std::min(encoded + n, window + n - 1 + 15);
+        const int chunks = (span + flash_chunk - 1) / flash_chunk;
+        const int max_rows = (3 + n + 3) / 4;
+        h_ctrl->anchor = anchor;
+        h_ctrl->encoded = encoded;
+        check(hipMemcpyAsync(d_ctrl.data(), h_ctrl, sizeof(DraftCtrl), hipMemcpyHostToDevice, s));
+
+        // Find or capture single-graph-per-GPU TP=2 draft (5 TP=2 FFN layers + TP=2 LM head!).
+        DraftGraph *dg = nullptr;
+        for (auto &slot : dgraph)
+            if (slot.g0 && slot.n == n && slot.chunks == chunks) { dg = &slot; break; }
+        const int pack_words = int(size_t(n) * (hidden / 256) * sizeof(Activation) / sizeof(uint32_t));
+        if (!dg) {
+            dg = &dgraph[dgraph_next++ & 3];
+            dg->clear();
+            hipGraph_t g_cap = nullptr;
+            uint32_t bk = 0;
+            // Capture GPU 0 full draft graph (attention + TP=2 FFN shard 0 + LM head shard 0).
+            check(hipStreamBeginCapture(s, hipStreamCaptureModeRelaxed));
+            draft_lookup_dev<<<dim3(hidden / 256, n), 256, 0, s>>>(d.lookup->data(), d.x.data(), d_ctrl.data());
+            norm_rows<<<n, 256, 0, s>>>(d.x.data(), layers[0].pre->data(), d.work.data(), hidden, 1e-5f, false);
+            for (int i = 0; i < 5; ++i) {
+                const auto &l = layers[i];
+                bf_tile<<<coefficients / 16, dim3(32, 8), 0, s>>>(l.attn_proj->data(), d.work.data(), dyn.data(), d.error.data(), n);
+                draft_mix_quantize<<<n * (hidden / 256), 32, 0, s>>>(d.work.data(), l.attn_base->data(), dyn.data(), draft_packed.data(), d.error.data());
+                draft_mul(l.q, q_buf, hidden, n, heads * dim);
+                draft_mul(l.k, k_buf, hidden, n, draft_kv);
+                draft_mul(l.v, v_buf, hidden, n, draft_kv);
+                const int off = i * layer_stride;
+                draft_qk_norm_rope_store_dyn<<<dim3(heads + 8, n), dim, 0, s>>>(
+                    q_buf.data(), k_buf.data(), v_buf.data(), l.qn->data(), l.kn->data(),
+                    d.rotation.data(), keys.data() + off, vals.data() + off, d_ctrl.data(), d.error.data());
+                flash_tiles_draft_dyn<<<dim3(max_rows, chunks, 8), 32, 0, s>>>(
+                    q_buf.data(), keys.data() + off, vals.data() + off, attn_buf.data(), d_ctrl.data(), n);
+                flash_merge_draft_dyn<<<dim3(heads, n), dim, 0, s>>>(attn_buf.data(), ctx_buf.data(), d_ctrl.data(), n);
+                quantize<<<n * (heads * dim / 256), 32, 0, s>>>(ctx_buf.data(), draft_packed.data(), d.error.data());
+                draft_mul(l.o, d.branch_a, heads * dim, n, hidden);
+                draft_mix_add_norm<<<n, 256, 0, s>>>(d.x.data(), d.branch_a.data(), l.attn_base->data(), dyn.data(), l.fn->data(), d.work.data());
+                bf_tile<<<coefficients / 16, dim3(32, 8), 0, s>>>(l.ffn_proj->data(), d.work.data(), dyn.data(), d.error.data(), n);
+                draft_mix_quantize<<<n * (hidden / 256), 32, 0, s>>>(d.work.data(), l.ffn_base->data(), dyn.data(), draft_packed.data(), d.error.data());
+                p2p_barrier2_graph<<<1, 1, 0, s>>>(target.flags, 0, d.d_bar_base.data(), ++bk);
+                if (n == 5) ff_gate_up_tp<5><<<2 * tp_ff_tiles, 128, 0, s>>>({l.gate->data(), g_buf.data()}, {l.up->data(), up_buf.data()}, draft_packed.data());
+                else if (n == 8) ff_gate_up_tp<8><<<dim3(1, 2 * tp_ff_tiles), 128, 0, s>>>({l.gate->data(), g_buf.data()}, {l.up->data(), up_buf.data()}, draft_packed.data());
+                else {
+                    draft_mul(l.gate, g_buf, hidden, n, tp_ff);
+                    draft_mul(l.up, up_buf, hidden, n, tp_ff);
+                }
+                activate_quantize<<<n * (tp_ff / 256), 32, 0, s>>>(g_buf.data(), up_buf.data(), draft_packed.data(), d.error.data());
+                draft_mul<_Float16>(l.down, d.branch_b_h, tp_ff, n, hidden);
+                p2p_barrier2_graph<<<1, 1, 0, s>>>(target.flags, 0, d.d_bar_base.data(), ++bk);
+                const float *next_gamma = (i + 1 < 5) ? layers[i + 1].pre->data() : final_norm->data();
+                draft_p2p_sum2_mix_add_norm<<<n, 256, 0, s>>>(
+                    d.x.data(), d.branch_b_h.data(), target.r[1]->branch_b_h.data(),
+                    l.ffn_base->data(), dyn.data(), next_gamma, d.work.data());
             }
-            activate_quantize<<<n * (ff / 256), 32, 0, s>>>(g_buf.data(), up_buf.data(), draft_packed.data(), d.error.data());
-            draft_mul(l.down, d.branch_a, ff, n, hidden);
-            mix<<<dim3(hidden / 256, n), 256, 0, s>>>(d.branch_a.data(), l.ffn_base->data(), dyn.data(), d.work.data(), 1);
-            add_branch<<<n * hidden / 256, 256, 0, s>>>(d.x.data(), d.work.data());
+            bf_tile<<<rank / 16, dim3(32, 8), 0, s>>>(selector_gate->data(), d.work.data(), projected.data(), d.error.data(), n);
+            quantize<<<n * (hidden / 256), 32, 0, s>>>(d.work.data(), draft_packed.data(), d.error.data());
+            p2p_barrier2_graph<<<1, 1, 0, s>>>(target.flags, 0, d.d_bar_base.data(), ++bk);
+            draft_mul(target.r[0]->output_shard, d.output, hidden, n, target.r[0]->v_cnt);
+            draft_top_tp<512><<<dim3(512, n), 32, 0, s>>>(d.output.data(), tiles.data(), target.r[0]->v_cnt, 0);
+            draft_top<16><<<dim3(16, n), 32, 0, s>>>(tiles.data(), merged.data());
+            draft_top_16<<<dim3(1, n), 32, 0, s>>>(merged.data(), tiles.data());
+            check(hipMemcpyAsync(h_keys0, tiles.data(), n * retained * sizeof(DraftKey), hipMemcpyDeviceToHost, s));
+            check(hipMemcpyAsync(h_gate, projected.data(), n * rank * sizeof(float), hipMemcpyDeviceToHost, s));
+            check(hipMemcpyAsync(h_failed, d.error.data(), sizeof(int), hipMemcpyDeviceToHost, s));
+            check(hipStreamEndCapture(s, &g_cap));
+            check(hipGraphInstantiate(&dg->g0, g_cap, nullptr, nullptr, 0));
+            check(hipGraphDestroy(g_cap));
+
+            // Capture GPU 1 full draft graph (5 TP=2 FFN shard 1 layers + LM head shard 1).
+            check(hipSetDevice(1));
+            uint32_t bk1 = 0;
+            check(hipStreamBeginCapture(s1, hipStreamCaptureModeRelaxed));
+            for (int i = 0; i < 5; ++i) {
+                const auto &l1 = layers_r1[i];
+                p2p_barrier2_graph<<<1, 1, 0, s1>>>(target.flags, 1, target.r[1]->d_bar_base.data(), ++bk1);
+                p2p_copy_u32<<<(pack_words + 255) / 256, 256, 0, s1>>>(
+                    reinterpret_cast<uint32_t *>(target.r[1]->packed.data()),
+                    reinterpret_cast<const uint32_t *>(draft_packed.data()), pack_words);
+                if (n == 5) ff_gate_up_tp<5><<<2 * tp_ff_tiles, 128, 0, s1>>>({l1.gate->data(), target.r[1]->g.data()}, {l1.up->data(), target.r[1]->up.data()}, target.r[1]->packed.data());
+                else if (n == 8) ff_gate_up_tp<8><<<dim3(1, 2 * tp_ff_tiles), 128, 0, s1>>>({l1.gate->data(), target.r[1]->g.data()}, {l1.up->data(), target.r[1]->up.data()}, target.r[1]->packed.data());
+                else {
+                    target.r[1]->mul_decode(l1.gate, target.r[1]->g, hidden, n, tp_ff);
+                    target.r[1]->mul_decode(l1.up, target.r[1]->up, hidden, n, tp_ff);
+                }
+                activate_quantize<<<n * (tp_ff / 256), 32, 0, s1>>>(target.r[1]->g.data(), target.r[1]->up.data(), target.r[1]->packed.data(), target.r[1]->error.data());
+                target.r[1]->mul_decode<_Float16>(l1.down, target.r[1]->branch_b_h, tp_ff, n, hidden);
+                p2p_barrier2_graph<<<1, 1, 0, s1>>>(target.flags, 1, target.r[1]->d_bar_base.data(), ++bk1);
+            }
+            p2p_barrier2_graph<<<1, 1, 0, s1>>>(target.flags, 1, target.r[1]->d_bar_base.data(), ++bk1);
+            p2p_copy_u32<<<(pack_words + 255) / 256, 256, 0, s1>>>(
+                reinterpret_cast<uint32_t *>(target.r[1]->packed.data()),
+                reinterpret_cast<const uint32_t *>(draft_packed.data()), pack_words);
+            target.r[1]->mul_decode(target.r[1]->output_shard, target.r[1]->output, hidden, n, target.r[1]->v_cnt);
+            draft_top_tp<512><<<dim3(512, n), 32, 0, s1>>>(
+                target.r[1]->output.data(), tiles_r1->data(), target.r[1]->v_cnt, target.r[1]->v_off);
+            draft_top<16><<<dim3(16, n), 32, 0, s1>>>(tiles_r1->data(), merged_r1->data());
+            draft_top_16<<<dim3(1, n), 32, 0, s1>>>(merged_r1->data(), tiles_r1->data());
+            check(hipMemcpyAsync(h_keys1, tiles_r1->data(), n * retained * sizeof(DraftKey), hipMemcpyDeviceToHost, s1));
+            check(hipStreamEndCapture(s1, &g_cap));
+            check(hipGraphInstantiate(&dg->g1, g_cap, nullptr, nullptr, 0));
+            check(hipGraphDestroy(g_cap));
+            check(hipSetDevice(0));
+            dg->n = n;
+            dg->chunks = chunks;
         }
-        norm_rows<<<n, 256, 0, s>>>(d.x.data(), final_norm->data(), d.work.data(), hidden, 1e-5f, false);
-        bf_tile<<<rank / 16, dim3(32, 8), 0, s>>>(selector_gate->data(), d.work.data(), projected.data(), d.error.data(), n);
-        quantize<<<n * (hidden / 256), 32, 0, s>>>(d.work.data(), draft_packed.data(), d.error.data());
-        draft_mul(target.full_output_r0, out_buf, hidden, n, vocab);
-        draft_top<1024><<<dim3(1024, n), 32, 0, s>>>(out_buf.data(), tiles.data());
-        draft_top<32><<<dim3(32, n), 32, 0, s>>>(tiles.data(), merged.data());
-        draft_top<1><<<dim3(1, n), 32, 0, s>>>(merged.data(), tiles.data());
-        DraftKey keys_h[block_size * retained];
-        Row gate_h(n * rank);
-        int failed = 0;
-        check(hipMemcpyAsync(keys_h, tiles.data(), n * retained * sizeof(DraftKey), hipMemcpyDeviceToHost, s));
-        check(hipMemcpyAsync(gate_h.data(), projected.data(), n * rank * sizeof(float), hipMemcpyDeviceToHost, s));
-        check(hipMemcpyAsync(&failed, d.error.data(), sizeof(int), hipMemcpyDeviceToHost, s));
+
+        // Launch 1 graph per GPU!
+        h_ctrl->bar_base = target.barrier_seq;
+        target.barrier_seq += 11;
+        check(hipMemcpyAsync(d.d_bar_base.data(), &h_ctrl->bar_base, sizeof(uint32_t), hipMemcpyHostToDevice, s));
+        check(hipGraphLaunch(dg->g0, s));
+        check(hipSetDevice(1));
+        check(hipMemcpyAsync(target.r[1]->d_bar_base.data(), &h_ctrl->bar_base, sizeof(uint32_t), hipMemcpyHostToDevice, s1));
+        check(hipGraphLaunch(dg->g1, s1));
+        target.r[1]->stream.sync();
+        check(hipSetDevice(0));
         d.stream.sync();
-        require(!failed, "Glimmer TP draft values");
+        require(!*h_failed, "Glimmer TP draft values");
+        Row gate_h(h_gate, h_gate + n * rank);
+        DraftKey keys_h[block_size * retained];
+        for (int row = 0; row < n; ++row) {
+            DraftKey both[2 * retained];
+            std::memcpy(both, h_keys0 + row * retained, retained * sizeof(DraftKey));
+            std::memcpy(both + retained, h_keys1 + row * retained, retained * sizeof(DraftKey));
+            std::partial_sort(both, both + retained, both + 2 * retained, std::greater<DraftKey>{});
+            std::memcpy(keys_h + row * retained, both, retained * sizeof(DraftKey));
+        }
         DraftTop rows[block_size];
         if (unpack_top(keys_h, n, rows)) return selector.propose(anchor, n, rows, gate_h);
         Row logits(n * vocab);
-        out_buf.read(d.stream, logits.data(), n * vocab);
+        for (int row = 0; row < n; ++row) {
+            check(hipMemcpy(logits.data() + size_t(row) * vocab, d.output.data() + size_t(row) * target.r[0]->v_cnt,
+                            size_t(target.r[0]->v_cnt) * sizeof(float), hipMemcpyDeviceToHost));
+            check(hipSetDevice(1));
+            check(hipMemcpy(logits.data() + size_t(row) * vocab + target.r[1]->v_off,
+                            target.r[1]->output.data() + size_t(row) * target.r[1]->v_cnt,
+                            size_t(target.r[1]->v_cnt) * sizeof(float), hipMemcpyDeviceToHost));
+            check(hipSetDevice(0));
+        }
         require(std::all_of(logits.begin(), logits.end(), [](float y) { return std::isfinite(y); }), "Glimmer TP draft logits");
         return selector.propose(anchor, logits, gate_h);
     }

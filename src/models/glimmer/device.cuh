@@ -37,8 +37,8 @@ static __device__ inline void accumulate(const Tile &w,int row,const Slice &x,in
     sum+=float(d[0])*x.d*total;
     offset-=float(d[1])*x.d*correction;
 }
-template<int N>
-static __device__ __forceinline__ void dot_rows(const Tile *weights,const Activation *input,float *out,int blocks,int width,unsigned group,unsigned stride) {
+template<int N, typename OutT = float>
+static __device__ __forceinline__ void dot_rows(const Tile *weights,const Activation *input,OutT *out,int blocks,int width,unsigned group,unsigned stride) {
     const int row=group*16+threadIdx.x/8,lane=threadIdx.x%8;
     float sum[N]{}, result[N]{};
     for(int i=0;i<blocks;++i) {
@@ -62,19 +62,19 @@ static __device__ __forceinline__ void dot_rows(const Tile *weights,const Activa
         #pragma unroll
         for(int i=0;i<8;++i) result[j]+=__shfl(sum[j],i,8);
         const int t=(N==8?blockIdx.x:blockIdx.y)*N+j;
-        if(!lane && t<width) out[t*stride+row]=result[j];
+        if(!lane && t<width) out[t*stride+row]=OutT(result[j]);
     }
 }
 
-template<int N>
-__global__ void glimmer_dot(const Tile *weights,const Activation *input,float *out,int blocks,int width) {
-    dot_rows<N>(weights,input,out,blocks,width,blockIdx.x,gridDim.x*16);
+template<int N, typename OutT = float>
+__global__ void glimmer_dot(const Tile *weights,const Activation *input,OutT *out,int blocks,int width) {
+    dot_rows<N, OutT>(weights,input,out,blocks,width,blockIdx.x,gridDim.x*16);
 }
 
-template<int N>
-__global__ void glimmer_dot(const Tile *weights,const Activation *input,float *out,int blocks,int width,unsigned stride) {
+template<int N, typename OutT = float>
+__global__ void glimmer_dot(const Tile *weights,const Activation *input,OutT *out,int blocks,int width,unsigned stride) {
     static_assert(N==8);
-    dot_rows<N>(weights,input,out,blocks,width,blockIdx.y,stride);
+    dot_rows<N, OutT>(weights,input,out,blocks,width,blockIdx.y,stride);
 }
 
 struct ProjectionPair { const Tile *weight; float *out; };

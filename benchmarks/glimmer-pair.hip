@@ -200,14 +200,14 @@ static __device__ __forceinline__ Half8 half_weight(uint32_t word,Half2 d,Half2 
     return Half8{v0[0],v0[1],v1[0],v1[1],v2[0],v2[1],v3[0],v3[1]};
 }
 
-// Each workgroup decodes one weight tile for all 16 * Tiles input rows.
+// Shared device body for one workgroup decoding `cols` weight tiles for 16 * Tiles input rows.
 template<int Tiles>
-static __global__ __launch_bounds__(128) void project_half_kernel(const Tile *__restrict__ weights,
-                                                                 const _Float16 *__restrict__ packed,
-                                                                 float *__restrict__ out,int blocks) {
+static __device__ __forceinline__ void project_half_body(const Tile *__restrict__ weights,
+                                                         const _Float16 *__restrict__ packed,
+                                                         float *__restrict__ out, int blocks,
+                                                         int group, int groups) {
     const int lane=threadIdx.x,wave=threadIdx.y,r=lane%16,slice=2*wave+lane/16;
     constexpr int cols=Tiles==8 ? 2 : 1;
-    const int group=cols*blockIdx.x,groups=cols*gridDim.x;
     Float8 acc[cols][Tiles]{};
 #pragma unroll 1
     for(int block=0;block<blocks;++block) {
@@ -295,11 +295,64 @@ static __global__ __launch_bounds__(128) void project_half_kernel(const Tile *__
     }
 }
 
+template<int Tiles>
+static __global__ __launch_bounds__(128) void project_half_kernel(const Tile *__restrict__ weights,
+                                                                 const _Float16 *__restrict__ packed,
+                                                                 float *__restrict__ out,int blocks) {
+    constexpr int cols=Tiles==8 ? 2 : 1;
+    project_half_body<Tiles>(weights,packed,out,blocks,cols*int(blockIdx.x),cols*int(gridDim.x));
+}
+
+template<int Tiles>
+static __global__ __launch_bounds__(128) void project_half_pair_kernel(
+    const Tile *__restrict__ w0,float *__restrict__ o0,int g0,
+    const Tile *__restrict__ w1,float *__restrict__ o1,int g1,
+    const _Float16 *__restrict__ packed,int blocks) {
+    constexpr int cols=Tiles==8 ? 2 : 1;
+    const int n0=g0/cols, idx=int(blockIdx.x);
+    if(idx<n0) project_half_body<Tiles>(w0,packed,o0,blocks,cols*idx,g0);
+    else project_half_body<Tiles>(w1,packed,o1,blocks,cols*(idx-n0),g1);
+}
+
+template<int Tiles>
+static __global__ __launch_bounds__(128) void project_half_qkvg_kernel(
+    const Tile *__restrict__ wq,float *__restrict__ oq,int gq,
+    const Tile *__restrict__ wk,float *__restrict__ ok,int gk,
+    const Tile *__restrict__ wv,float *__restrict__ ov,int gv,
+    const Tile *__restrict__ wg,float *__restrict__ og,int gg,
+    const _Float16 *__restrict__ packed,int blocks) {
+    constexpr int cols=Tiles==8 ? 2 : 1;
+    const int nq=gq/cols, nk=gk/cols, nv=gv/cols;
+    int idx=int(blockIdx.x);
+    if(idx<nq) { project_half_body<Tiles>(wq,packed,oq,blocks,cols*idx,gq); return; }
+    idx-=nq;
+    if(idx<nk) { project_half_body<Tiles>(wk,packed,ok,blocks,cols*idx,gk); return; }
+    idx-=nk;
+    if(idx<nv) { project_half_body<Tiles>(wv,packed,ov,blocks,cols*idx,gv); return; }
+    idx-=nv;
+    project_half_body<Tiles>(wg,packed,og,blocks,cols*idx,gg);
+}
+
 void project_half(hipStream_t stream,int groups,const Tile *w,const _Float16 *packed,float *out,int blocks,int width) {
     require(width==64 || width==128,"Glimmer half projection");
     require(width!=128 || groups%2==0,"Glimmer paired output groups");
     if(width==128) project_half_kernel<8><<<groups/2,dim3(32,4),0,stream>>>(w,packed,out,blocks);
     else project_half_kernel<4><<<groups,dim3(32,4),0,stream>>>(w,packed,out,blocks);
+}
+
+void project_half_pair(hipStream_t stream,const Tile *w0,float *o0,int g0,
+                       const Tile *w1,float *o1,int g1,const _Float16 *packed,int blocks,int width) {
+    require(width==64 || width==128,"Glimmer half pair projection");
+    if(width==128) project_half_pair_kernel<8><<<(g0+g1)/2,dim3(32,4),0,stream>>>(w0,o0,g0,w1,o1,g1,packed,blocks);
+    else project_half_pair_kernel<4><<<g0+g1,dim3(32,4),0,stream>>>(w0,o0,g0,w1,o1,g1,packed,blocks);
+}
+
+void project_half_qkvg(hipStream_t stream,const Tile *wq,float *oq,int gq,
+                       const Tile *wk,float *ok,int gk,const Tile *wv,float *ov,int gv,
+                       const Tile *wg,float *og,int gg,const _Float16 *packed,int blocks,int width) {
+    require(width==64 || width==128,"Glimmer half qkvg projection");
+    if(width==128) project_half_qkvg_kernel<8><<<(gq+gk+gv+gg)/2,dim3(32,4),0,stream>>>(wq,oq,gq,wk,ok,gk,wv,ov,gv,wg,og,gg,packed,blocks);
+    else project_half_qkvg_kernel<4><<<gq+gk+gv+gg,dim3(32,4),0,stream>>>(wq,oq,gq,wk,ok,gk,wv,ov,gv,wg,og,gg,packed,blocks);
 }
 #endif
 } // namespace muse

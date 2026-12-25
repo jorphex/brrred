@@ -137,6 +137,8 @@ void pack_half(hipStream_t,const float *,_Float16 *,int,int,int *);
 void activate_pack_half(hipStream_t,const float *,const float *,_Float16 *,int,int,int *);
 void apply_gate_pack_half(hipStream_t,const float *,const float *,const double *,_Float16 *,int,int,int *);
 void project_half(hipStream_t,int,const Tile *,const _Float16 *,float *,int,int);
+void project_half_pair(hipStream_t,const Tile *,float *,int,const Tile *,float *,int,const _Float16 *,int,int);
+void project_half_qkvg(hipStream_t,const Tile *,float *,int,const Tile *,float *,int,const Tile *,float *,int,const Tile *,float *,int,const _Float16 *,int,int);
 #endif
 void project_pair(hipStream_t stream,int groups,const Tile *w,const Activation *x,float *y,int blocks);
 #endif
