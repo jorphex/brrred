@@ -110,9 +110,72 @@ static __global__ void pack_half_kernel(const float *__restrict__ input,_Float16
     if(invalid) atomicExch(error,1);
 }
 
+static __global__ void activate_pack_half_kernel(const float *__restrict__ gate,const float *__restrict__ up,
+                                                 _Float16 *__restrict__ packed,int *error) {
+    const int slice=threadIdx.x,r=threadIdx.y,block=blockIdx.x,blocks=gridDim.x;
+    const int tile=blockIdx.y%4,chunk=blockIdx.y/4,lane=16*(slice%2)+r;
+    const size_t base=(size_t(blockIdx.y*16+r)*blocks+block)*256+slice;
+    const float *gp=gate+base,*up_p=up+base;
+    bool invalid=false;
+#pragma unroll
+    for(int p=0;p<4;++p) {
+        Half8 a;
+#pragma unroll
+        for(int g=0;g<2;++g)
+#pragma unroll
+            for(int j=0;j<4;++j) {
+                const int idx=(2*p+g)*32+8*j;
+                const float gv=gp[idx];
+                const float act=__fdiv_rn(gv,1.f+vector_exp(-gv))*up_p[idx];
+                const _Float16 v=_Float16(act);
+                invalid|=!isfinite(float(v));
+                a[4*g+2*(j%2)+j/2]=v;
+            }
+        const int at=half_index(chunk,blocks,block,slice/2,p,tile,lane);
+        __builtin_memcpy(__builtin_assume_aligned(packed+at,16),&a,sizeof(a));
+    }
+    if(invalid) atomicExch(error,1);
+}
+
+static __global__ void apply_gate_pack_half_kernel(const float *__restrict__ ctx,const float *__restrict__ gate,
+                                                   const double *__restrict__ powers,_Float16 *__restrict__ packed,int *error) {
+    const int slice=threadIdx.x,r=threadIdx.y,block=blockIdx.x,blocks=gridDim.x;
+    const int tile=blockIdx.y%4,chunk=blockIdx.y/4,lane=16*(slice%2)+r;
+    const size_t base=(size_t(blockIdx.y*16+r)*blocks+block)*256+slice;
+    const float *cp=ctx+base,*gp=gate+base;
+    bool invalid=false;
+#pragma unroll
+    for(int p=0;p<4;++p) {
+        Half8 a;
+#pragma unroll
+        for(int g=0;g<2;++g)
+#pragma unroll
+            for(int j=0;j<4;++j) {
+                const int idx=(2*p+g)*32+8*j;
+                const float val=cp[idx]*__fdiv_rn(1.f,1.f+gate_exp(-gp[idx],powers));
+                const _Float16 v=_Float16(val);
+                invalid|=!isfinite(float(v));
+                a[4*g+2*(j%2)+j/2]=v;
+            }
+        const int at=half_index(chunk,blocks,block,slice/2,p,tile,lane);
+        __builtin_memcpy(__builtin_assume_aligned(packed+at,16),&a,sizeof(a));
+    }
+    if(invalid) atomicExch(error,1);
+}
+
 void pack_half(hipStream_t stream,const float *input,_Float16 *packed,int blocks,int width,int *error) {
     require(width==64 || width==128,"Glimmer half pack");
     pack_half_kernel<<<dim3(blocks,width/16),dim3(8,16),0,stream>>>(input,packed,error);
+}
+
+void activate_pack_half(hipStream_t stream,const float *gate,const float *up,_Float16 *packed,int blocks,int width,int *error) {
+    require(width==64 || width==128,"Glimmer half activate pack");
+    activate_pack_half_kernel<<<dim3(blocks,width/16),dim3(8,16),0,stream>>>(gate,up,packed,error);
+}
+
+void apply_gate_pack_half(hipStream_t stream,const float *ctx,const float *gate,const double *powers,_Float16 *packed,int blocks,int width,int *error) {
+    require(width==64 || width==128,"Glimmer half gate pack");
+    apply_gate_pack_half_kernel<<<dim3(blocks,width/16),dim3(8,16),0,stream>>>(ctx,gate,powers,packed,error);
 }
 
 // At 1024 the FP16 spacing is exactly one. Insert two unsigned integers

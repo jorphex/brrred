@@ -27,12 +27,12 @@ The production engine (`src/models/nemochonk/hip/tp_engine.hpp`) uses 3-GPU tens
 
 ## Muse Glimmer 1.5 30B on one or two GPUs
 
-Muse Glimmer fits on a single 32 GiB R9700 in INT4 Q4_K with a 262,144-token F16 KV cache.
-The engine lives in `src/models/glimmer/` and `benchmarks/glimmer-target.hip`.
+Muse Glimmer fits on a single 32 GiB R9700 in INT4 Q4_K with a 262,144-token F16 KV cache, or scales across two GPUs with native TP=2 (`--gpus BDF0,BDF1`).
+The engine lives in `src/models/glimmer/` (`device.cuh`, `tp_device.cuh`, `draft.cuh`, `flash.cuh`) and `benchmarks/glimmer-target.hip`.
 
-- **128-row WMMA prefill.** Prompt ingestion uses wave matrix multiply-accumulate tiles to reach 977 to 1,448 tok/s on one GPU.
-- **Optional `--mirror` prefill.** Passing a second GPU with `--mirror` replicates 26 layers on the peer card to double long-prompt prefill throughput to 1,709 to 2,364 tok/s while keeping single-GPU decode.
-- **DFlash2 speculative decoding.** The engine runs depth 7 in greedy mode and depth 4 in sampled mode, with GPU logit shortlisting to reduce CPU synchronization.
+- **1-GPU fused decode and 128-row FP16 WMMA prefill.** Fused `norm_pack_hidden`, `qk_norm_rope_store_kv`, `apply_gate_quantize`, `activate_quantize`, `ff_gate_up_dot`, and 128-row FP16 `Q/K/V/gate` + fused `activate_pack_half` push single-GPU throughput to 1,531 tok/s prefill and up to 143 tok/s sampled decode (`--sample-depth 7`).
+- **2-GPU TP=2 with HIP-graphed P2P spin-barrier decode.** Passing two PCI BDFs via `--gpus` automatically enables TP=2 (`tp_device.cuh`): 16/16 attention heads, 1/1 KV head, 9,984/9,984 FFN rows, sharded `output.weight`, Q8_0 SDMA prefill all-reduce, and per-rank HIP-graphed decode with `float4` direct-BAR-read fused all-reduce + norm + pack. This reaches 1,795 tok/s 12.5K prefill and 171 to 193 tok/s decode while leaving ~20 GiB free per GPU.
+- **DFlash2 speculative decoding.** The engine runs depth 7 in greedy mode and configurable depth 4 to 7 in sampled mode (`--sample-depth`), with GPU logit shortlisting to reduce CPU synchronization.
 - **Checkpoints and multi-slot cache.** Sliding-window attention state is checkpointed every 4,096 or 8,192 tokens so edits or multi-turn branches restore without replaying the full prompt.
 
 ## Swift Qwen4 35B A3B on two GPUs

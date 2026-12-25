@@ -470,10 +470,20 @@ public:
             bf(l.ffn_proj,d.work,dyn);
             conv(d.work,l.ffn_base,d.branch,0);
             d.pack_row(d.branch);
+#ifdef ENGINE_GLIMMER_LONG
+            if(n==5) ff_gate_up_dot<5><<<2*ff_tiles,128,0,s>>>({l.gate->data(),d.g.data()},{l.up->data(),d.up.data()},d.packed.data());
+            else if(n==8) ff_gate_up_dot<8><<<dim3(1,2*ff_tiles),128,0,s>>>({l.gate->data(),d.g.data()},{l.up->data(),d.up.data()},d.packed.data());
+            else {
+                d.mul(l.gate,d.g,hidden);
+                d.mul(l.up,d.up,hidden);
+            }
+            activate_quantize<<<n*(ff/256),32,0,s>>>(d.g.data(),d.up.data(),d.packed.data(),d.error.data());
+#else
             d.mul(l.gate,d.g,hidden);
             d.mul(l.up,d.up,hidden);
             activate<<<n*ff/256,256,0,s>>>(d.g.data(),d.up.data());
             d.pack_row(d.g);
+#endif
             d.mul(l.down,d.branch,ff);
             conv(d.branch,l.ffn_base,d.work,1);
             add_branch<<<n*hidden/256,256,0,s>>>(d.x.data(),d.work.data());
@@ -484,6 +494,8 @@ public:
         d.mul(target.output,d.output,hidden);
         DraftTop rows[block_size];
         bool compact=false;
+        Row gate(n*rank);
+        int failed=0;
         if(!reference) {
             draft_top<1024><<<dim3(1024,n),32,0,s>>>(d.output.data(),tiles.data());
             check(hipGetLastError());
@@ -492,11 +504,18 @@ public:
             draft_top<1><<<dim3(1,n),32,0,s>>>(merged.data(),tiles.data());
             check(hipGetLastError());
             DraftKey keys[block_size*retained];
-            tiles.read(d.stream,keys,n*retained);
+            check(hipMemcpyAsync(keys,tiles.data(),n*retained*sizeof(DraftKey),hipMemcpyDeviceToHost,s));
+            check(hipMemcpyAsync(gate.data(),projected.data(),n*rank*sizeof(float),hipMemcpyDeviceToHost,s));
+            check(hipMemcpyAsync(&failed,d.error.data(),sizeof(int),hipMemcpyDeviceToHost,s));
+            d.stream.sync();
+            d.inputs_pending=false;
             compact=unpack_top(keys,n,rows);
+        } else {
+            gate=d.read(projected,n*rank);
+            failed=d.read_error();
         }
-        Row logits=compact?Row{}:d.read(d.output,n*vocab),gate=d.read(projected,n*rank);
-        require(!d.read_error() && std::all_of(logits.begin(),logits.end(),[](float y){return std::isfinite(y);}),"Glimmer draft values");
+        Row logits=compact?Row{}:d.read(d.output,n*vocab);
+        require(!failed && std::all_of(logits.begin(),logits.end(),[](float y){return std::isfinite(y);}),"Glimmer draft values");
         if(compact) return selector.propose(anchor,n,rows,gate);
         Row audit;
         auto input=selector.propose(anchor,logits,gate,reference?&audit:nullptr);

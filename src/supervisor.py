@@ -61,10 +61,11 @@ def discover_amd_gpus(count: int) -> str:
     return ",".join(found[:count])
 
 
-def resolve_gpus(gpus: str, expected_count: int):
+def resolve_gpus(gpus: str, expected_count: int | tuple[int, ...]):
     """Validate PCI BDFs from sysfs and return (bdfs, visible_ids, hwmon_paths)."""
     bdfs = [b.strip().lower() for b in gpus.split(",") if b.strip()]
-    require(len(bdfs) == expected_count and len(set(bdfs)) == len(bdfs),
+    allowed = (expected_count,) if isinstance(expected_count, int) else expected_count
+    require(len(bdfs) in allowed and len(set(bdfs)) == len(bdfs),
             f"expected {expected_count} distinct GPU PCI address(es)")
     visible, cards = [], []
     for bdf in bdfs:
@@ -207,7 +208,7 @@ def serve_production(family, control, binary, model, draft, gpus, maximum, *,
     require(1 <= maximum < WIDE_CONTEXT, "invalid production reply ceiling")
     require(checkpoint_step in CHECKPOINT_STEPS, "invalid checkpoint step")
     require(cache_slots in CACHE_SLOTS, "invalid conversation slots")
-    expected_gpus = 3 if family == "nemochonk" else 2 if family == "swift" else 1
+    expected_gpus = 3 if family == "nemochonk" else 2 if family == "swift" else (1, 2)
     bdfs, visible, cards = resolve_gpus(gpus, expected_gpus)
 
     cmd, reply = _receive_op(control)

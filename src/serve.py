@@ -225,11 +225,15 @@ DEFAULT_SUPERVISOR = Path(__file__).resolve().parent / "supervisor.py"
 _BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
 
 
-def _check_gpus(gpus, resident, mirror, mirror_three, swift_production, nemochonk_production=False):
+def _check_gpus(gpus, resident, mirror, mirror_three, swift_production, nemochonk_production=False, glimmer_production=False):
     if gpus is not None:
         check(resident or swift_production or nemochonk_production,
               "--gpus requires --resident or production Swift/NemoChonk")
         names = [n.strip().lower() for n in gpus.split(",") if n.strip()]
+        if glimmer_production:
+            check(len(names) in (1, 2) and len(set(names)) == len(names) and all(_BDF_RE.fullmatch(n) for n in names),
+                  "--gpus: expected 1 or 2 distinct PCI BDF(s) for Glimmer production")
+            return
         want = 3 if (mirror_three or nemochonk_production) else 2 if (mirror or swift_production) else 1
         check(len(names) == want and len(set(names)) == want and all(_BDF_RE.fullmatch(n) for n in names),
               f"--gpus: expected {want} distinct PCI BDF(s)")
@@ -285,7 +289,8 @@ class SupervisedModel(ChatModel):
               "mirror requires cached 32- or 128-row Glimmer with draft")
         check(not mirror_three or (reuse_prefix and prefill_chunk == 32 and draft),
               "three-card mirror requires cached 32-row Glimmer with draft")
-        _check_gpus(gpus, resident, mirror, mirror_three, swift_production, nemochonk_production)
+        _check_gpus(gpus, resident, mirror, mirror_three, swift_production, nemochonk_production,
+                    glimmer_production=production and family == "glimmer")
         self.prefill_chunk = 14 if family == "swift" and prefill_chunk is None else prefill_chunk
         for exe in (supervisor, binary):
             check(exe.is_file() and os.access(exe, os.X_OK), "expected executable supervisor and binary")
@@ -555,7 +560,8 @@ def main(argv=None):
     if args.mirror_three and not (args.reuse_prefix and args.prefill_chunk == 32 and args.draft):
         parser.error("--mirror-three requires --reuse-prefix, --prefill-chunk 32 and --draft")
     try:
-        _check_gpus(gpus, args.resident, args.mirror, args.mirror_three, swift_production, nemochonk_production)
+        _check_gpus(gpus, args.resident, args.mirror, args.mirror_three, swift_production, nemochonk_production,
+                    glimmer_production=args.serve_production and args.family == "glimmer")
     except ValueError as exc:
         parser.error(str(exc))
     key = os.environ.pop("ENGINE_API_KEY", "")

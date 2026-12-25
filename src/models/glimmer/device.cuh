@@ -101,6 +101,21 @@ static __global__ void qkvg(ProjectionPair q,ProjectionPair k,ProjectionPair v,P
     dot_rows<N>(p.weight,input,p.out,hidden/256,N,tile,N==1?0:stride);
 }
 
+#ifdef ENGINE_GLIMMER_LONG
+static constexpr int ff_tiles=ff/16;
+template<int N>
+static __global__ void ff_gate_up_dot(ProjectionPair gate,ProjectionPair up,const Activation *input) {
+    static_assert(N==1 || N==5 || N==8);
+    int tile=N==8 ? blockIdx.y : blockIdx.x;
+    ProjectionPair p=gate;
+    if(tile>=ff_tiles) {
+        p=up;
+        tile-=ff_tiles;
+    }
+    dot_rows<N>(p.weight,input,p.out,hidden/256,N,tile,N==1?0:ff);
+}
+#endif
+
 struct Attention {
     int pos,width,stride,groups;
     bool sliding,causal;
@@ -493,6 +508,211 @@ static __global__ void activate(float *g,const float *up) {
 }
 
 #ifdef ENGINE_GLIMMER_LONG
+// Fused RMS-norm (Q and K) + optional RoPE + F16 KV cache store.
+// Grid: dim3(heads + 2, width), block: 128 threads.
+static __global__ void qk_norm_rope_store_kv(float *__restrict__ q,const float *__restrict__ k_in,
+                                              const float *__restrict__ v_in,const float *__restrict__ qnorm,
+                                              const float *__restrict__ knorm,const float *__restrict__ table,
+                                              _Float16 *__restrict__ keys,_Float16 *__restrict__ vals,
+                                              int pos,bool sliding,int *error) {
+    const int tid=threadIdx.x, tok=blockIdx.y, blk=blockIdx.x;
+    const bool is_q=blk<heads;
+    const int g=blk-heads;
+    float *q_row=is_q ? q+(tok*heads+blk)*dim : nullptr;
+    const float *src=is_q ? q_row : k_in+(tok*2+g)*dim;
+    const float *gamma=is_q ? qnorm : knorm;
+    const float val=src[tid];
+    __shared__ double parts[4];
+    __shared__ float scale, sh[dim];
+    double sum=val*val;
+    for(int i=16;i;i/=2) sum+=__shfl_xor(sum,i);
+    if(!(tid%32)) parts[tid/32]=sum;
+    __syncthreads();
+    if(!tid) {
+        sum=(parts[0]+parts[1])+(parts[2]+parts[3]);
+        double mean=sum/dim;
+        if(float(mean*(1.-0x1p-37))!=float(mean*(1.+0x1p-37))) {
+            sum=0;
+            for(int i=0;i<dim;++i) sum+=src[i]*src[i];
+            mean=sum/dim;
+        }
+        scale=__fdiv_rn(1.f,float(__dsqrt_rn(double(float(mean)+1e-5f))));
+    }
+    __syncthreads();
+    sh[tid]=(val*scale)*gamma[tid];
+    __syncthreads();
+    float out_v=sh[tid];
+    if(sliding) {
+        const int pair=tid&~1;
+        const float c=table[tok*dim+pair], s=table[tok*dim+pair+1];
+        const float a=sh[pair], b=sh[pair+1];
+        out_v=(tid&1) ? (a*s+b*c) : (a*c-b*s);
+    }
+    if(is_q) {
+        q_row[tid]=out_v;
+    } else {
+        const int slot=cache_slot(pos+tok,sliding);
+        const int j=g*dim+tid;
+        const _Float16 kv_k=_Float16(out_v);
+        const _Float16 kv_v=_Float16(v_in[tok*kv+j]);
+        if(!isfinite(float(kv_k)) || !isfinite(float(kv_v))) atomicExch(error,1);
+        keys[cache_half(slot,j,false,2)]=kv_k;
+        vals[cache_half(slot,j,true,2)]=kv_v;
+    }
+}
+
+static __device__ __forceinline__ void wave_pack_q8(const float (&x)[8],Activation &dst,int *error,int (&s)[8][32]) {
+    const int lane=threadIdx.x&31;
+    float peak=0;
+    int first=256;
+    #pragma unroll
+    for(int i=0;i<8;++i) {
+        const int j=32*i+lane;
+        if(!isfinite(x[i])) atomicExch(error,1);
+        if(fabsf(x[i])>fabsf(peak)) {peak=x[i];first=j;}
+    }
+    for(int i=16;i;i/=2) {
+        float p=__shfl_xor(peak,i);
+        int j=__shfl_xor(first,i);
+        if(fabsf(p)>fabsf(peak) || (fabsf(p)==fabsf(peak) && j<first)) {peak=p;first=j;}
+    }
+    float factor=peak==0 ? 0 : __fdiv_rn(-127.f,peak);
+    if(!isfinite(factor)) {atomicExch(error,1);factor=0;}
+    if(!lane) dst.d=factor==0 ? 0 : __fdiv_rn(1.f,factor);
+    #pragma unroll
+    for(int i=0;i<8;++i) s[i][lane]=isfinite(x[i]) ? __float2int_rn(x[i]*factor) : 0;
+    __builtin_amdgcn_wave_barrier();
+    for(int g=lane/8;g<8;g+=4) {
+        uint32_t word=0;
+        for(int i=0;i<4;++i) word|=uint32_t(uint8_t(s[g][lane%8+8*i]))<<(8*i);
+        dst.lane[lane%8][g/4].word[g%4]=word;
+    }
+    int sum=0;
+    for(int i=0;i<8;++i) sum+=s[lane/4][lane%4+i*4];
+    sum+=__shfl_xor(sum,2);
+    sum+=__shfl_xor(sum,1);
+    uint32_t bytes=uint16_t(sum);
+    bytes|=__shfl_xor(bytes,4)<<16;
+    uint32_t lo=(bytes&255)|((bytes>>8)&0xff00);
+    uint32_t hi=((bytes>>8)&255)|((bytes>>16)&0xff00);
+    lo|=__shfl_xor(lo,8)<<16;
+    hi|=__shfl_xor(hi,8)<<16;
+    if(!(lane%16)) {
+        dst.lo[lane/16]=lo;
+        dst.hi[lane/16]=hi;
+    }
+}
+
+static __global__ void apply_gate_quantize(const float *__restrict__ ctx,const float *__restrict__ gate,
+                                           const double *__restrict__ powers,Activation *__restrict__ packed,int *error) {
+    const int lane=threadIdx.x, b=blockIdx.x;
+    ctx+=256*b; gate+=256*b;
+    float x[8];
+    #pragma unroll
+    for(int i=0;i<8;++i) {
+        const int j=32*i+lane;
+        x[i]=ctx[j]*__fdiv_rn(1.f,1.f+gate_exp(-gate[j],powers));
+    }
+    __shared__ int s[8][32];
+    wave_pack_q8(x,packed[b],error,s);
+}
+
+static __global__ void activate_quantize(const float *__restrict__ g,const float *__restrict__ up,
+                                         Activation *__restrict__ packed,int *error) {
+    const int lane=threadIdx.x, b=blockIdx.x;
+    g+=256*b; up+=256*b;
+    float x[8];
+    #pragma unroll
+    for(int i=0;i<8;++i) {
+        const int j=32*i+lane;
+        const float gv=g[j];
+        x[i]=__fdiv_rn(gv,1.f+vector_exp(-gv))*up[j];
+    }
+    __shared__ int s[8][32];
+    wave_pack_q8(x,packed[b],error,s);
+}
+
+// Fused RMS-norm + Q8 pack for decode (hidden=6656, 26 blocks of 256).
+// When post != nullptr: first computes x += rms_norm(branch, 1e-8) * post, then packs rms_norm(x, 1e-5) * pre.
+static __global__ void norm_pack_hidden(float *__restrict__ x,const float *__restrict__ branch,
+                                        const float *__restrict__ post,const float *__restrict__ pre,
+                                        Activation *__restrict__ packed,int *error) {
+    const int tid=threadIdx.x, wave=tid/32, lane=tid%32, tok=blockIdx.x;
+    x+=tok*hidden;
+    packed+=tok*(hidden/256);
+    __shared__ double parts[8];
+    __shared__ float s1, s2;
+    __shared__ float sh_x[hidden];
+    __shared__ int qbuf[8][8][32];
+    if(post) {
+        branch+=tok*hidden;
+        double sum=0;
+        #pragma unroll 8
+        for(int i=tid;i<hidden;i+=256) sum+=branch[i]*branch[i];
+        for(int i=16;i;i/=2) sum+=__shfl_xor(sum,i);
+        if(!lane) parts[wave]=sum;
+        __syncthreads();
+        if(!tid) {
+            sum=0;
+            for(int i=0;i<8;++i) sum+=parts[i];
+            double mean=sum/hidden;
+            if(float(mean*(1.-0x1p-37))!=float(mean*(1.+0x1p-37))) {
+                sum=0;
+                for(int i=0;i<hidden;++i) sum+=branch[i]*branch[i];
+                mean=sum/hidden;
+            }
+            s1=__fdiv_rn(1.f,float(__dsqrt_rn(double(float(mean)+1e-8f))));
+        }
+        __syncthreads();
+        double sum2=0;
+        #pragma unroll 8
+        for(int i=tid;i<hidden;i+=256) {
+            const float xj=x[i]+(branch[i]*s1)*post[i];
+            x[i]=xj;
+            sh_x[i]=xj;
+            sum2+=xj*xj;
+        }
+        for(int i=16;i;i/=2) sum2+=__shfl_xor(sum2,i);
+        if(!lane) parts[wave]=sum2;
+        __syncthreads();
+    } else {
+        double sum2=0;
+        #pragma unroll 8
+        for(int i=tid;i<hidden;i+=256) {
+            const float xj=x[i];
+            sh_x[i]=xj;
+            sum2+=xj*xj;
+        }
+        for(int i=16;i;i/=2) sum2+=__shfl_xor(sum2,i);
+        if(!lane) parts[wave]=sum2;
+        __syncthreads();
+    }
+    if(!tid) {
+        double sum=0;
+        for(int i=0;i<8;++i) sum+=parts[i];
+        double mean=sum/hidden;
+        if(float(mean*(1.-0x1p-37))!=float(mean*(1.+0x1p-37))) {
+            sum=0;
+            for(int i=0;i<hidden;++i) sum+=sh_x[i]*sh_x[i];
+            mean=sum/hidden;
+        }
+        s2=__fdiv_rn(1.f,float(__dsqrt_rn(double(float(mean)+1e-5f))));
+    }
+    __syncthreads();
+    const float sc=s2;
+    for(int blk=wave;blk<hidden/256;blk+=8) {
+        float v[8];
+        #pragma unroll
+        for(int i=0;i<8;++i) {
+            const int j=blk*256+32*i+lane;
+            v[i]=(sh_x[j]*sc)*pre[j];
+        }
+        wave_pack_q8(v,packed[blk],error,qbuf[wave]);
+    }
+}
+#endif
+
+#ifdef ENGINE_GLIMMER_LONG
 static __global__ void leader_tiles(const float *raw,float *records,int *error) {
     const int row=blockIdx.y, tile=blockIdx.x;
     float hi=-INFINITY,lo=-INFINITY;
@@ -689,6 +909,16 @@ private:
             {l.q->data(),q.data()},{l.k->data(),k.data()},
             {l.v->data(),v.data()},{l.gate->data(),gate.data()},packed.data());
     }
+#ifdef ENGINE_GLIMMER_LONG
+    template<int N,class Layer> void project_ff_gate_up(const Layer &l) {
+        projection_blocks(l.ff_gate,g,hidden);
+        projection_blocks(l.up,up,hidden);
+        constexpr int tiles=2*ff_tiles;
+        const dim3 grid=N==8 ? dim3(1,tiles) : dim3(tiles);
+        ff_gate_up_dot<N><<<grid,128,0,stream.get()>>>(
+            {l.ff_gate->data(),g.data()},{l.up->data(),up.data()},packed.data());
+    }
+#endif
     template<Kernel K=Kernel::dot> void mul(const Matrix &w,Vector &dest,int cols) {
         const int blocks=projection_blocks(w,dest,cols);
         if constexpr(K!=Kernel::dot) {
@@ -939,6 +1169,77 @@ public:
             if(count==52 || peer) for(int j=0;j<tap_count;++j) if(i==tap_layers[j])
                 check(hipMemcpy2DAsync(taps.data()+j*hidden,tap_count*hidden*4,x.data(),hidden*4,
                                        hidden*4,width,hipMemcpyDeviceToDevice,s));
+#ifdef ENGINE_GLIMMER_LONG
+            const bool fused_decode=count!=4 && !wide_prompt(width) && width<block_size;
+            const bool half_prefill=count!=4 && (width==4*block_size || width==B);
+            if(fused_decode) {
+                norm_pack_hidden<<<width,256,0,s>>>(x.data(),nullptr,nullptr,l.pre->data(),packed.data(),error.data());
+                if(width==1) project_qkvg<1>(l);
+                else if(width==5) project_qkvg<5>(l);
+                else if(width==8) project_qkvg<8>(l);
+                else {
+                    mul(l.q,q,hidden);
+                    mul(l.k,k,hidden);
+                    mul(l.v,v,hidden);
+                    mul(l.gate,gate,hidden);
+                }
+                const bool sliding=i%4!=3;
+                const int base=cache_rows(i,capacity)*kv;
+                qk_norm_rope_store_kv<<<dim3(heads+2,width),dim,0,s>>>(
+                    q.data(),k.data(),v.data(),l.qnorm->data(),l.knorm->data(),rope(pos),
+                    keys.data()+base,vals.data()+base,pos,sliding,error.data());
+                const int rows=flash_rows(width,capacity);
+                for(int at=0;at<width;at+=rows) {
+                    const int offset=at*heads*dim;
+                    flash_attention(q.data()+offset,keys.data()+base,vals.data()+base,attention.data(),context.data()+offset,
+                                    {pos+at,rows,attention_stride(),2,sliding,true},s);
+                }
+                apply_gate_quantize<<<width*(heads*dim/256),32,0,s>>>(context.data(),gate.data(),powers.data(),packed.data(),error.data());
+                mul(l.o,branch,heads*dim);
+                norm_pack_hidden<<<width,256,0,s>>>(x.data(),branch.data(),l.post->data(),l.pre_ff->data(),packed.data(),error.data());
+                if(width==1) project_ff_gate_up<1>(l);
+                else if(width==5) project_ff_gate_up<5>(l);
+                else if(width==8) project_ff_gate_up<8>(l);
+                else {
+                    mul(l.ff_gate,g,hidden);
+                    mul(l.up,up,hidden);
+                }
+                activate_quantize<<<width*(ff/256),32,0,s>>>(g.data(),up.data(),packed.data(),error.data());
+                mul(l.down,branch,ff);
+                norm(branch,x,l.post_ff.get(),1e-8f,true);
+                continue;
+            }
+            if(half_prefill) {
+                norm(x,work,l.pre.get());
+                pack_row<Kernel::ffn>(work);
+                mul<Kernel::ffn>(l.q,q,hidden);
+                mul<Kernel::ffn>(l.k,k,hidden);
+                mul<Kernel::ffn>(l.v,v,hidden);
+                mul<Kernel::ffn>(l.gate,gate,hidden);
+                const bool sliding=i%4!=3;
+                const int base=cache_rows(i,capacity)*kv;
+                qk_norm_rope_store_kv<<<dim3(heads+2,width),dim,0,s>>>(
+                    q.data(),k.data(),v.data(),l.qnorm->data(),l.knorm->data(),rope(pos),
+                    keys.data()+base,vals.data()+base,pos,sliding,error.data());
+                const int rows=flash_rows(width,capacity);
+                for(int at=0;at<width;at+=rows) {
+                    const int offset=at*heads*dim;
+                    flash_attention(q.data()+offset,keys.data()+base,vals.data()+base,attention.data(),context.data()+offset,
+                                    {pos+at,rows,attention_stride(),2,sliding,true},s);
+                }
+                muse::apply_gate_pack_half(s,context.data(),gate.data(),powers.data(),half_strips.data(),heads*dim/256,width,error.data());
+                mul<Kernel::ffn>(l.o,branch,heads*dim);
+                norm(branch,x,l.post.get(),1e-8f,true);
+                norm(x,work,l.pre_ff.get());
+                pack_row<Kernel::ffn>(work);
+                mul<Kernel::ffn>(l.ff_gate,g,hidden);
+                mul<Kernel::ffn>(l.up,up,hidden);
+                muse::activate_pack_half(s,g.data(),up.data(),half_strips.data(),ff/256,width,error.data());
+                mul<Kernel::ffn>(l.down,branch,ff);
+                norm(branch,x,l.post_ff.get(),1e-8f,true);
+                continue;
+            }
+#endif
             norm(x,work,l.pre.get());
             trace("attn_norm",i,work);
             pack_row(work);
@@ -1025,8 +1326,15 @@ public:
                         leader_tiles<<<dim3(leader_count,width),32,0,s>>>(output.data(),work.data(),error.data());
                     check(hipGetLastError());
                     const int n=width*(sampled?sample_stride:leader_count*3);
-                    work.read(stream,staging.get(),n);
+                    int failed=0;
+                    check(hipMemcpyAsync(staging.get(),work.data(),n*sizeof(float),hipMemcpyDeviceToHost,s));
+                    if(!peer) check(hipMemcpyAsync(&failed,error.data(),sizeof(int),hipMemcpyDeviceToHost,s));
+                    stream.sync();
+                    inputs_pending=false;
+                    if(!peer) require(!failed,"nonfinite Glimmer activation or scale");
                     y.assign(staging.get(),staging.get()+n);
+                    width=rows;
+                    return y;
                 } else
 #endif
                     y=read(output,width*vocab);

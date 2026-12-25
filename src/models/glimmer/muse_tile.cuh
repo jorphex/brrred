@@ -134,6 +134,8 @@ static __global__ __launch_bounds__(256) void project(const Tile *__restrict__ w
 
 #ifdef ENGINE_GLIMMER_LONG
 void pack_half(hipStream_t,const float *,_Float16 *,int,int,int *);
+void activate_pack_half(hipStream_t,const float *,const float *,_Float16 *,int,int,int *);
+void apply_gate_pack_half(hipStream_t,const float *,const float *,const double *,_Float16 *,int,int,int *);
 void project_half(hipStream_t,int,const Tile *,const _Float16 *,float *,int,int);
 #endif
 void project_pair(hipStream_t stream,int groups,const Tile *w,const Activation *x,float *y,int blocks);

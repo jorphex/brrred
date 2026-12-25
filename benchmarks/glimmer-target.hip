@@ -2,6 +2,7 @@
 #include "glimmer-resident.hpp"
 #ifdef ENGINE_GLIMMER_LONG
 #include "glimmer-production.hpp"
+#include "models/glimmer/tp_device.cuh"
 #endif
 #include "models/glimmer/pipeline.hpp"
 #include "models/glimmer/visibility.hpp"
@@ -293,7 +294,8 @@ constexpr size_t long_reserve=14520-3712-1145;
 void run_production(const char *path,const char *draft_path) {
     const auto bdfs=std::getenv("ENGINE_GLIMMER_BDFS");
     require(bdfs,"Glimmer production requires an explicit BDF");
-    const Visibility visibility(bdfs,true,false,false);
+    const bool tp2=std::string_view(bdfs).find(',')!=std::string_view::npos;
+    const Visibility visibility(bdfs,true,tp2,false);
     const int limit=production::reply_limit(std::getenv("ENGINE_GLIMMER_MAX_OUTPUT_TOKENS"));
     const int step=production::checkpoint_step(std::getenv("ENGINE_GLIMMER_CHECKPOINT_STEP"));
     const int slots=production::cache_slots(std::getenv("ENGINE_GLIMMER_CACHE_SLOTS"));
@@ -302,6 +304,21 @@ void run_production(const char *path,const char *draft_path) {
     Source src(path,"layout.txt"),weights(draft_path,"draft.txt",true);
     require(src.count==52,"Glimmer production model");
     verify_devices(visibility);
+    if(tp2) {
+        TpTarget target(src);
+        TpDraft draft(target,weights);
+        draft.allocate_rings();
+        resident::synchronize();
+        resident::quiet();
+        resident::publish("ready");
+        resident::admit_production();
+        production::serve(STDIN_FILENO,limit,target,draft,[]{
+            require(resident::regular("ready") && resident::regular("go") && !resident::present("hold"),
+                    "Glimmer production release");
+            engine::hip::check(engine::hip::cleanup_status);
+        },step,cache_generated,slots);
+        return;
+    }
     Device device(src.count,false,0);
     Target<Device> target(device,src);
     Draft draft(target,weights);
