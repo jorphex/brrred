@@ -11,8 +11,18 @@ from src.core.gguf import check
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 TYPES = {"string": (str,), "integer": (int,), "number": (int, float), "boolean": (bool,),
          "object": (dict,), "array": (list,), "null": (type(None),)}
-FIELDS = {"type", "description", "title", "default", "enum", "properties", "required", "additionalProperties",
-          "items", "anyOf", "oneOf"}
+FIELDS = {
+    "type", "description", "title", "default", "enum", "const", "examples",
+    "properties", "required", "additionalProperties", "minProperties", "maxProperties",
+    "items", "minItems", "maxItems", "uniqueItems",
+    "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+    "minLength", "maxLength", "pattern", "format",
+    "anyOf", "oneOf", "nullable", "readOnly", "writeOnly", "deprecated",
+}
+_NUM_FIELDS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
+_INT_FIELDS = ("minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties")
+_STR_FIELDS = ("description", "title", "pattern", "format")
+_BOOL_FIELDS = ("uniqueItems", "nullable", "readOnly", "writeOnly", "deprecated")
 
 
 def _named(name):
@@ -42,15 +52,24 @@ def _enum_key(value):
 
 
 def _typed(kind, value):
+    if isinstance(kind, list):
+        return any(_typed(k, value) for k in kind)
     return type(value) in TYPES[kind] or (kind == "integer" and type(value) is float and value.is_integer())
 
 
 def _schema(spec, *, root=False):
     check(isinstance(spec, dict) and spec.keys() <= FIELDS and
-          all(isinstance(spec.get(k, ""), str) for k in ("description", "title")), "unsupported function schema")
+          all(isinstance(spec.get(k, ""), str) for k in _STR_FIELDS) and
+          all(type(spec[k]) in (int, float) and math.isfinite(spec[k]) for k in _NUM_FIELDS if k in spec) and
+          all(type(spec[k]) is int and spec[k] >= 0 for k in _INT_FIELDS if k in spec) and
+          all(type(spec[k]) is bool for k in _BOOL_FIELDS if k in spec), "unsupported function schema")
     kind = spec.get("type")
     if "type" in spec:
-        check(isinstance(kind, str) and kind in TYPES, "unsupported parameter type")
+        if isinstance(kind, list):
+            check(kind and all(isinstance(k, str) and k in TYPES for k in kind) and len(set(kind)) == len(kind),
+                  "unsupported parameter type")
+        else:
+            check(isinstance(kind, str) and kind in TYPES, "unsupported parameter type")
     if root:
         check(kind in (None, "object"), "expected object parameter schema")
     props = spec.get("properties", {})
@@ -99,7 +118,10 @@ def _schemas(tools):
 
 
 def _matches(spec, value, *, root=False):
-    if "type" in spec and not _typed(spec["type"], value):
+    if "type" in spec:
+        if not (_typed(spec["type"], value) or (value is None and spec.get("nullable") is True)):
+            return False
+    if "const" in spec and _enum_key(value) != _enum_key(spec["const"]):
         return False
     if "enum" in spec and not any(_enum_key(value) == _enum_key(item) for item in spec["enum"]):
         return False

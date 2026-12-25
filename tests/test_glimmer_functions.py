@@ -62,8 +62,10 @@ class FunctionTest(unittest.TestCase):
                 prepare_tools([USER], [{"type": "function", "function": {"name": "f", **field}}])
 
     def test_schemas(self):
-        for spec in ({"type": ["string"]}, {"type": "object", "properties": []}, {"type": "array", "items": []},
-                     {"type": "integer", "minimum": 0}, {"anyOf": [{"type": "invalid"}]}, {"title": 1},
+        for spec in ({"type": []}, {"type": ["string", "string"]}, {"type": ["invalid"]},
+                     {"type": "object", "properties": []}, {"type": "array", "items": []},
+                     {"type": "integer", "minimum": "0"}, {"type": "string", "minLength": -1},
+                     {"type": "string", "unknownKeyword": 1}, {"anyOf": [{"type": "invalid"}]}, {"title": 1},
                      {"type": "number", "enum": [True]}, {"type": "string", "enum": []},
                      {"type": "string", "enum": ["<atem:invoke>"]}, {"type": "number", "enum": [1, 1.0]},
                      {"type": "number", "enum": [float("inf")]}):
@@ -75,6 +77,19 @@ class FunctionTest(unittest.TestCase):
                       {"properties": []}, {"type": "array"}, {"oneOf": []}):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 prepare_tools([USER], [{"type": "function", "function": {"name": "f", "parameters": SCHEMA | field}}])
+
+    def test_json_schema_constraints_and_nullable_types(self):
+        rich = {"type": "object", "properties": {
+            "count": {"type": "integer", "minimum": 0, "maximum": 100},
+            "tag": {"type": ["string", "null"], "minLength": 1, "maxLength": 32, "pattern": "^[a-z]+$"},
+            "meta": {"type": ["object", "null"], "properties": {"k": {"type": "string"}}},
+            "items": {"type": "array", "items": {"type": "string"}, "minItems": 0, "maxItems": 10, "uniqueItems": True},
+        }, "required": ["count"], "additionalProperties": False}
+        prepare_tools([USER], [{"type": "function", "function": {"name": "rich", "parameters": rich}}])
+        validate_arguments(rich, {"count": 5, "tag": None, "meta": {"k": "v"}, "items": ["a"]})
+        validate_arguments(rich, {"count": 5, "tag": "abc", "meta": None})
+        with self.assertRaises(ValueError):
+            validate_arguments(rich, {"count": 5, "tag": 123})
 
     def test_nested(self):
         messages, schemas = prepare_tools([USER] * 51, EDIT_TOOLS)

@@ -201,6 +201,10 @@ def _options(body, *, lenient=False):
         for field in ("frequency_penalty", "min_p"):
             value = body.get(field, 0)
             check(type(value) in (int, float) and value == 0, f"only zero {field} is supported")
+        for field in ("continue_final_message", "logprobs"):
+            value = body.get(field, False)
+            check(value is False or value is None, f"{field} is only supported on NemoChonk")
+        check(body.get("top_logprobs") is None, "top_logprobs is only supported on NemoChonk")
         check(type(body.get("parallel_tool_calls", True)) is bool, "expected boolean parallel_tool_calls")
         check(body.get("tool_choice", "auto") in ("none", "auto"), "only automatic or disabled tools are supported")
     return tuple(stops)
@@ -232,6 +236,7 @@ class ChatModel:
         if self.production:
             stops = _options(body, lenient=lenient)
             extra -= {"stop", "parallel_tool_calls", "tool_choice", "frequency_penalty", "min_p",
+                      "continue_final_message", "logprobs", "top_logprobs",
                       "user", "metadata", "store", "response_format"}
             if nemochonk:
                 extra.clear()
