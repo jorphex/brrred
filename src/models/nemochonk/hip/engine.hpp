@@ -727,7 +727,7 @@ struct Head {
         run_graph(g_argmax2, s, streams.data(), 0, [&] {
             hc_read_norm<<<2, 256, 0, s.get()>>>(streams.data(), hc_head_read.data(), output_norm.data(), norm_x.data(), act.data());
             engine::hip::check(hipGetLastError());
-            q8_gemv_n<n_embd, n_vocab, 2><<<n_vocab / 8, 256, 0, s.get()>>>(output.data(), act.data(), logits.data());
+            q8_gemv_n<n_embd, n_vocab, 2><<<n_vocab / 16, 256, 0, s.get()>>>(output.data(), act.data(), logits.data());
             engine::hip::check(hipGetLastError());
             for (int r = 0; r < 2; ++r) {
                 argmax_pass1<<<256, 256, 0, s.get()>>>(logits.data() + size_t(r) * n_vocab, partials.data());
@@ -758,7 +758,7 @@ struct Head {
         run_graph(g_topk2, s, streams.data(), k, [&] {
             hc_read_norm<<<2, 256, 0, s.get()>>>(streams.data(), hc_head_read.data(), output_norm.data(), norm_x.data(), act.data());
             engine::hip::check(hipGetLastError());
-            q8_gemv_n<n_embd, n_vocab, 2><<<n_vocab / 8, 256, 0, s.get()>>>(output.data(), act.data(), logits.data());
+            q8_gemv_n<n_embd, n_vocab, 2><<<n_vocab / 16, 256, 0, s.get()>>>(output.data(), act.data(), logits.data());
             engine::hip::check(hipGetLastError());
             topk_pass1<<<dim3(16, 2), 256, 0, s.get()>>>(logits.data(), k, topk_partials.data());
             engine::hip::check(hipGetLastError());
@@ -776,7 +776,7 @@ struct Head {
         run_graph(g_argmax3, s, streams.data(), 0, [&] {
             hc_read_norm<<<3, 256, 0, s.get()>>>(streams.data(), hc_head_read.data(), output_norm.data(), norm_x.data(), act.data());
             engine::hip::check(hipGetLastError());
-            q8_gemv_n<n_embd, n_vocab, 3><<<n_vocab / 8, 256, 0, s.get()>>>(output.data(), act.data(), logits.data());
+            q8_gemv_n<n_embd, n_vocab, 3><<<n_vocab / 16, 256, 0, s.get()>>>(output.data(), act.data(), logits.data());
             engine::hip::check(hipGetLastError());
             for (int r = 0; r < 3; ++r) {
                 argmax_pass1<<<256, 256, 0, s.get()>>>(logits.data() + size_t(r) * n_vocab, partials.data());
@@ -794,7 +794,7 @@ struct Head {
         run_graph(g_topk3, s, streams.data(), k, [&] {
             hc_read_norm<<<3, 256, 0, s.get()>>>(streams.data(), hc_head_read.data(), output_norm.data(), norm_x.data(), act.data());
             engine::hip::check(hipGetLastError());
-            q8_gemv_n<n_embd, n_vocab, 3><<<n_vocab / 8, 256, 0, s.get()>>>(output.data(), act.data(), logits.data());
+            q8_gemv_n<n_embd, n_vocab, 3><<<n_vocab / 16, 256, 0, s.get()>>>(output.data(), act.data(), logits.data());
             engine::hip::check(hipGetLastError());
             topk_pass1<<<dim3(16, 3), 256, 0, s.get()>>>(logits.data(), k, topk_partials.data());
             engine::hip::check(hipGetLastError());

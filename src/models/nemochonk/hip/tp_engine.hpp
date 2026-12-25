@@ -46,6 +46,7 @@ struct TpScratch {
     Buffer<_Float16> peer_b{size_t(tp_max_batch) * n_embd};
     Buffer<float> branch_out{size_t(tp_max_batch) * n_embd};
     Buffer<float> ffn_out{size_t(tp_max_batch) * n_embd};
+    Buffer<_Float16> ffn_out_h{size_t(3) * n_embd};
     Buffer<Activation> act_embd{size_t(tp_max_batch) * (n_embd / 32)};
     Buffer<Activation> act_shortcut{size_t(tp_max_batch) * (n_embd / 32)};
     Buffer<Activation> act_inner{size_t(tp_max_batch) * (tp_dense_inner / 32)};
@@ -63,7 +64,8 @@ struct TpScratch {
     Buffer<float> idx_k_raw{size_t(tp_max_batch) * idx_dim};
     Buffer<float> idx_q{size_t(tp_max_batch) * idx_heads * idx_dim};
     Buffer<float> idx_w{size_t(tp_max_batch) * idx_heads};
-    Buffer<float> idx_scores{size_t(tp_max_batch) * max_context};
+    // Sized to 576 * max_context (604 MB): holds 512-row sparse indexer chunks AND full 2048-tok MQA flash scratch (554 MB).
+    Buffer<float> idx_scores{size_t(576) * max_context};
     Buffer<int> idx_selected{size_t(tp_max_batch) * idx_top_k};
 
     // EP=3 MoE scratch (moe_mid only used by n<=3 decode; prefill fuses up+pack into moe_mid_q)
@@ -347,9 +349,9 @@ struct TpBlock {
         engine::hip::check(hipMemcpyAsync(attn->idx_k_cache.data(), src + 2 * kv_s, ik * sizeof(_Float16), hipMemcpyHostToDevice, s.get()));
     }
 
-    // Stage A: pre-attention norm + SSM partial or owned Attn output into sc.partial[slot].
+    // Stage A: pre-attention norm + SSM partial or owned Attn output into sc.partial[slot] (or partial_h[slot] in FP16 decode).
     void forward_branch_local(hipStream_t s, TpScratch &sc, const Position *d_pos, int n, bool sparse, int slot,
-                              int max_vis = 0) const {
+                              int max_vis = 0, bool fp16_bar = false) const {
         if (moe) {
             tp_hc_read_norm_dual<<<n, 256, 0, s>>>(
                 sc.streams.data(), hc_attn_read.data(), attn_norm.data(), sc.norm_x.data(), sc.act_embd.data(),
@@ -378,8 +380,12 @@ struct TpBlock {
                 ssm->state.data(), (n == 2 || n == 3) ? ssm->snap_state.data() : nullptr, sc.ssm_core.data(), n);
             tp_gdp_gate_norm_pack<<<dim3(tp_ssm_heads, n), ssm_v_dim, 0, s>>>(
                 sc.ssm_core.data(), sc.ssm_proj.data(), ssm->ssm_norm.data(), sc.act_inner.data());
-            run_q8<tp_ssm_inner, n_embd>(s, ssm->wo.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
-            apply_lora(s, lora_wo.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n);
+            if (fp16_bar) {
+                run_q8_f16<tp_ssm_inner, n_embd>(s, ssm->wo.data(), sc.act_inner.data(), sc.partial_h[slot].data(), n);
+            } else {
+                run_q8<tp_ssm_inner, n_embd>(s, ssm->wo.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
+                apply_lora(s, lora_wo.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n);
+            }
         } else if (attn) {
             run_q8<n_embd, attn_heads * attn_head_dim>(s, attn->wq.data(), sc.act_embd.data(), sc.attn_q.data(), n);
             apply_lora(s, lora_wq.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.attn_q.data(), n);
@@ -394,30 +400,37 @@ struct TpBlock {
                 idx_q_ln_pack<<<n, 256, 0, s>>>(sc.norm_x.data(), attn->idx_q_norm.data(), attn->idx_q_norm_b.data(), sc.act_embd.data());
                 run_q8<n_embd, idx_heads * idx_dim>(s, attn->idx_q_b.data(), sc.act_embd.data(), sc.idx_q.data(), n);
                 idx_proj_weights<<<dim3(idx_heads, n), 256, 0, s>>>(sc.norm_x.data(), attn->idx_proj.data(), sc.idx_w.data());
-                if (n % 64 == 0) {
-                    const int k_blks = max_vis > 0 ? (max_vis + 63) / 64 : (max_context / 64);
-                    idx_scores_wmma_4t<<<dim3(n / 64, k_blks), dim3(32, 4), 0, s>>>(
-                        sc.idx_q.data(), sc.idx_w.data(), attn->idx_k_cache.data(), d_pos, sc.idx_scores.data());
-                } else if (n % 16 == 0) {
-                    const int k_blks = max_vis > 0 ? (max_vis + 63) / 64 : (max_context / 64);
-                    idx_scores_wmma<<<dim3(n / 16, k_blks), dim3(32, 4), 0, s>>>(
-                        sc.idx_q.data(), sc.idx_w.data(), attn->idx_k_cache.data(), d_pos, sc.idx_scores.data());
-                } else {
-                    idx_scores_batch<<<dim3(n, max_context / 64), 256, 0, s>>>(
-                        sc.idx_q.data(), sc.idx_w.data(), attn->idx_k_cache.data(), d_pos, sc.idx_scores.data());
+                for (int t0 = 0; t0 < n; t0 += 512) {
+                    const int m = (n - t0) < 512 ? (n - t0) : 512;
+                    if (m % 64 == 0) {
+                        const int k_blks = max_vis > 0 ? (max_vis + 63) / 64 : (max_context / 64);
+                        idx_scores_wmma_4t<<<dim3(m / 64, k_blks), dim3(32, 4), 0, s>>>(
+                            sc.idx_q.data(), sc.idx_w.data(), attn->idx_k_cache.data(), d_pos, sc.idx_scores.data(), t0);
+                    } else if (m % 16 == 0) {
+                        const int k_blks = max_vis > 0 ? (max_vis + 63) / 64 : (max_context / 64);
+                        idx_scores_wmma<<<dim3(m / 16, k_blks), dim3(32, 4), 0, s>>>(
+                            sc.idx_q.data(), sc.idx_w.data(), attn->idx_k_cache.data(), d_pos, sc.idx_scores.data(), t0);
+                    } else {
+                        idx_scores_batch<<<dim3(m, max_context / 64), 256, 0, s>>>(
+                            sc.idx_q.data(), sc.idx_w.data(), attn->idx_k_cache.data(), d_pos, sc.idx_scores.data());
+                    }
+                    idx_select_top2048<<<m, 1024, 0, s>>>(sc.idx_scores.data(), d_pos, sc.idx_selected.data(), t0);
                 }
-                idx_select_top2048<<<n, 1024, 0, s>>>(sc.idx_scores.data(), d_pos, sc.idx_selected.data());
             }
             mqa_flash_tiles<<<dim3(mqa_splits, n), 32, 0, s>>>(
                 sc.attn_q.data(), attn->k_cache.data(), attn->v_cache.data(), sc.idx_selected.data(), d_pos, sc.idx_scores.data());
             mqa_flash_merge_pack<<<n * attn_heads, attn_head_dim, 0, s>>>(sc.idx_scores.data(), d_pos, sc.act_inner.data());
-            run_q8<attn_heads * attn_head_dim, n_embd>(s, attn->wo.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
-            apply_lora(s, lora_wo.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n);
+            if (fp16_bar) {
+                run_q8_f16<attn_heads * attn_head_dim, n_embd>(s, attn->wo.data(), sc.act_inner.data(), sc.partial_h[slot].data(), n);
+            } else {
+                run_q8<attn_heads * attn_head_dim, n_embd>(s, attn->wo.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
+                apply_lora(s, lora_wo.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n);
+            }
         }
     }
 
     // Routed MoE only (depends strictly on pre-attention shortcut_x; overlaps with branch all-reduce!).
-    void forward_moe_routed_local(hipStream_t s, TpScratch &sc, int n, int slot) const {
+    void forward_moe_routed_local(hipStream_t s, TpScratch &sc, int n, int slot, bool fp16_bar = false) const {
         if (n % 16 == 0) {
             router_wmma<<<dim3(n_experts / 64, n / 16), dim3(32, 4), 0, s>>>(sc.shortcut_x.data(), moe->gate_inp.data(), sc.moe_logits.data());
         } else if (n == 1) {
@@ -451,27 +464,37 @@ struct TpBlock {
             prepare_moe_dedup_ep<<<1, 32, 0, s>>>(sc.moe_ids.data(), n * n_active, es, ee, sc.moe_counts.data(), sc.moe_members.data());
             mxfp4_expert_dedup_up_q8<<<dim3(moe_inner / 32, n * n_active), dim3(32, 8), 0, s>>>(
                 sc.moe_counts.data(), sc.moe_members.data(), moe->up_exps.data(), sc.moe_latent_q.data(), sc.moe_mid_q.data());
-            mxfp4_expert_dedup<false><<<dim3(moe_latent / 4, n * n_active), dim3(32, 4), 0, s>>>(
+            mxfp4_expert_dedup_down2<<<dim3(moe_latent / 8, n * n_active), dim3(32, 4), 0, s>>>(
                 sc.moe_counts.data(), sc.moe_members.data(), moe->down_exps.data(), sc.moe_mid_q.data(), sc.moe_down.data());
         }
-        moe_ep_partial_sum<<<n, 256, 0, s>>>(sc.moe_ids.data(), sc.moe_down.data(), sc.moe_weights.data(),
-                                             es, ee, sc.partial[slot].data());
+        if (fp16_bar) {
+            moe_ep_partial_sum<_Float16><<<n, 256, 0, s>>>(sc.moe_ids.data(), sc.moe_down.data(), sc.moe_weights.data(),
+                                                           es, ee, sc.partial_h[slot].data());
+        } else {
+            moe_ep_partial_sum<float><<<n, 256, 0, s>>>(sc.moe_ids.data(), sc.moe_down.data(), sc.moe_weights.data(),
+                                                        es, ee, sc.partial[slot].data());
+        }
     }
 
     template<int ShCnt>
-    void run_shexp_shard(hipStream_t s, TpScratch &sc, int n, float *dst) const {
+    void run_shexp_shard(hipStream_t s, TpScratch &sc, int n, float *dst, _Float16 *dst_h = nullptr) const {
         const Weight *up_ptr = moe->up_shexp.data() + size_t(tp_shexp_off[rank]) * (n_embd / 32);
         run_q8<n_embd, ShCnt>(s, up_ptr, sc.act_embd.data(), sc.dense_mid.data(), n);
         apply_lora(s, lora_up_shexp_tp.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n);
         activate_and_pack_q8<<<n * ShCnt / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
-        run_q8<ShCnt, n_embd>(s, moe->down_shexp_tp.data(), sc.act_inner.data(), dst, n);
-        apply_lora(s, lora_down_shexp_tp.get(), sc.act_inner.data(), sc.lora_mid.data(), dst, n);
+        if (dst_h) {
+            run_q8_f16<ShCnt, n_embd>(s, moe->down_shexp_tp.data(), sc.act_inner.data(), dst_h, n);
+        } else {
+            run_q8<ShCnt, n_embd>(s, moe->down_shexp_tp.data(), sc.act_inner.data(), dst, n);
+            apply_lora(s, lora_down_shexp_tp.get(), sc.act_inner.data(), sc.lora_mid.data(), dst, n);
+        }
     }
 
     // Shared FFN only: TP=3 sharded in decode (n<=3, zero extra barriers), replicated in prefill (n>=4, zero extra AR).
-    void forward_shexp_local(hipStream_t s, TpScratch &sc, const float *branch_src, int n) const {
+    template<typename BranchT = float>
+    void forward_shexp_local(hipStream_t s, TpScratch &sc, const BranchT *branch_src, int n, bool fp16_bar = false) const {
         if (branch_src) {
-            tp_hc_write_mix_read_norm<<<n, 256, 0, s>>>(
+            tp_hc_write_mix_read_norm<BranchT><<<n, 256, 0, s>>>(
                 sc.streams.data(), hc_attn_mix.data(), hc_attn_write.data(), branch_src,
                 hc_ffn_read->data(), ffn_norm->data(), sc.norm_x.data(), sc.act_embd.data());
         } else {
@@ -480,8 +503,9 @@ struct TpBlock {
         }
         engine::hip::check(hipGetLastError());
         if (n <= 3) {
-            if (rank == 0) run_shexp_shard<1408>(s, sc, n, sc.ffn_out.data());
-            else run_shexp_shard<1344>(s, sc, n, sc.ffn_out.data());
+            _Float16 *dh = fp16_bar ? sc.ffn_out_h.data() : nullptr;
+            if (rank == 0) run_shexp_shard<1408>(s, sc, n, sc.ffn_out.data(), dh);
+            else run_shexp_shard<1344>(s, sc, n, sc.ffn_out.data(), dh);
             return;
         }
         if (n % 128 == 0 && !lora_up_shexp) {
@@ -497,19 +521,22 @@ struct TpBlock {
     }
 
     // Stage B: mix branch_out -> streams (unless branch_src == nullptr, already mixed), then run local FFN/MoE into sc.partial[slot].
-    void forward_ffn_local(hipStream_t s, TpScratch &sc, const float *branch_src, int n, int slot,
-                           bool norm_done = false) const {
+    template<typename BranchT = float>
+    void forward_ffn_local(hipStream_t s, TpScratch &sc, const BranchT *branch_src, int n, int slot,
+                           bool norm_done = false, bool fp16_bar = false) const {
         if (!ffn_norm) {
-            if (branch_src) {
-                hc_write_mix<<<dim3((n_embd + 255) / 256, n), 256, 0, s>>>(
-                    sc.streams.data(), hc_attn_mix.data(), hc_attn_write.data(), branch_src);
-                engine::hip::check(hipGetLastError());
+            if constexpr (std::is_same_v<BranchT, float>) {
+                if (branch_src) {
+                    hc_write_mix<<<dim3((n_embd + 255) / 256, n), 256, 0, s>>>(
+                        sc.streams.data(), hc_attn_mix.data(), hc_attn_write.data(), branch_src);
+                    engine::hip::check(hipGetLastError());
+                }
             }
             return;
         }
         if (!norm_done) {
             if (branch_src) {
-                tp_hc_write_mix_read_norm<<<n, 256, 0, s>>>(
+                tp_hc_write_mix_read_norm<BranchT><<<n, 256, 0, s>>>(
                     sc.streams.data(), hc_attn_mix.data(), hc_attn_write.data(), branch_src,
                     hc_ffn_read->data(), ffn_norm->data(), sc.norm_x.data(), sc.act_embd.data());
             } else {
@@ -527,28 +554,34 @@ struct TpBlock {
                 apply_lora(s, lora_up.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n);
                 activate_and_pack_q8<<<n * tp_dense_inner / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
             }
-            run_q8<tp_dense_inner, n_embd>(s, dense->down.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
-            apply_lora(s, lora_down.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n);
+            if (fp16_bar) {
+                run_q8_f16<tp_dense_inner, n_embd>(s, dense->down.data(), sc.act_inner.data(), sc.partial_h[slot].data(), n);
+            } else {
+                run_q8<tp_dense_inner, n_embd>(s, dense->down.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
+                apply_lora(s, lora_down.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n);
+            }
         } else {
-            if (rank == 0) run_shexp_shard<1408>(s, sc, n, sc.ffn_out.data());
-            else run_shexp_shard<1344>(s, sc, n, sc.ffn_out.data());
-            forward_moe_routed_local(s, sc, n, slot);
+            _Float16 *dh = fp16_bar ? sc.ffn_out_h.data() : nullptr;
+            if (rank == 0) run_shexp_shard<1408>(s, sc, n, sc.ffn_out.data(), dh);
+            else run_shexp_shard<1344>(s, sc, n, sc.ffn_out.data(), dh);
+            forward_moe_routed_local(s, sc, n, slot, fp16_bar);
         }
     }
 
     // Stage C (decode fused): p2p_sum3 + hc_write_mix (dense) or p2p_moe_sum_norm_pack + latent_up + p2p_sum3_hc_write_mix_add (MoE).
+    template<typename PeerT = float>
     void forward_ffn_finish_p2p(hipStream_t s, TpScratch &sc, int n,
-                                const float *p0, const float *p1, const float *p2,
-                                const float *s0 = nullptr, const float *s1 = nullptr, const float *s2 = nullptr) const {
+                                const PeerT *p0, const PeerT *p1, const PeerT *p2,
+                                const PeerT *s0 = nullptr, const PeerT *s1 = nullptr, const PeerT *s2 = nullptr) const {
         if (!ffn_norm) return;
         if (moe) {
-            p2p_moe_sum_norm_pack<<<n, 256, 0, s>>>(p0, p1, p2, moe->routed_norm.data(), sc.moe_latent_q.data());
+            p2p_moe_sum_norm_pack<PeerT><<<n, 192, 0, s>>>(p0, p1, p2, moe->routed_norm.data(), sc.moe_latent_q.data());
             run_q8<moe_latent, n_embd>(s, moe->latent_up.data(), sc.moe_latent_q.data(), sc.moe_routed_out.data(), n);
             apply_lora(s, lora_latent_up.get(), sc.moe_latent_q.data(), sc.lora_mid.data(), sc.moe_routed_out.data(), n);
-            p2p_sum3_hc_write_mix_add<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
+            p2p_sum3_hc_write_mix_add<PeerT><<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
                 sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), s0, s1, s2, sc.moe_routed_out.data());
         } else {
-            p2p_sum3_hc_write_mix<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
+            p2p_sum3_hc_write_mix<PeerT><<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
                 sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), p0, p1, p2);
         }
         engine::hip::check(hipGetLastError());
@@ -659,8 +692,8 @@ struct TpHead {
             if (v_cnt == 87392) q8_gemv_single<n_embd, 87392><<<(87392 + 15) / 16, 256, 0, st>>>(output.data(), act.data(), logits.data());
             else q8_gemv_single<n_embd, 87360><<<(87360 + 15) / 16, 256, 0, st>>>(output.data(), act.data(), logits.data());
         } else {
-            if (v_cnt == 87392) q8_gemv_n<n_embd, 87392, N><<<87392 / 8, 256, 0, st>>>(output.data(), act.data(), logits.data());
-            else q8_gemv_n<n_embd, 87360, N><<<87360 / 8, 256, 0, st>>>(output.data(), act.data(), logits.data());
+            if (v_cnt == 87392) q8_gemv_n<n_embd, 87392, N><<<87392 / 16, 256, 0, st>>>(output.data(), act.data(), logits.data());
+            else q8_gemv_n<n_embd, 87360, N><<<87360 / 16, 256, 0, st>>>(output.data(), act.data(), logits.data());
         }
         engine::hip::check(hipGetLastError());
     }
@@ -830,6 +863,7 @@ class NemoChonkTpEngine {
     float *h_stage = nullptr;               // pinned 32 MiB host staging buffer for async 3-GPU SSM cache DMA
     uint32_t bar_epoch = 0;
     int pos = 0, mtp_pos = 0;
+    bool has_lora = false;
 
     void allreduce_3_prefill(int total, int slot, bool to_branch, bool to_moe_sum = false, bool use_copy = false) {
         auto get_st = [&](int r) { return use_copy ? ranks[r]->copy_stream.get() : ranks[r]->stream.get(); };
@@ -930,11 +964,11 @@ class NemoChonkTpEngine {
         const Position *d_pos = ranks[r]->d_pos.data();
         uint32_t k = 0;
         int slot = 0;
-        // Wait for GPU 0 embed_gather -> streams broadcast
+        // Wait for GPU 0 tp_embed_gather_f16 -> compact 1-stream FP16 broadcast over BAR (6x less BAR traffic!)
         p2p_barrier<<<1, 1, 0, st>>>(bar_flags, r, d_base, ++k);
         if (r > 0) {
-            const int tot = n * n_streams * n_embd;
-            p2p_copy<<<(tot + 255) / 256, 256, 0, st>>>(sc.streams.data(), ranks[0]->scratch.streams.data(), tot);
+            tp_embed_f16_to_streams<<<dim3(n_embd / 256, n), 256, 0, st>>>(
+                ranks[0]->scratch.partial_h[3].data(), sc.streams.data(), n);
         }
         for (int il = 0; il < n_layers; ++il) {
             const bool attn_layer = is_attn_layer(il);
@@ -943,52 +977,96 @@ class NemoChonkTpEngine {
             const int b_slot = slot++ & 3;
             const int f_slot = slot++ & 3;
             const bool overlap_moe = attn_layer && !no_ffn && !is_dense_layer(il) && (r != owner);
-            ranks[r]->blocks[il]->forward_branch_local(st, sc, d_pos, n, sparse, b_slot);
+            const bool fp16_bar = !has_lora;
+            ranks[r]->blocks[il]->forward_branch_local(st, sc, d_pos, n, sparse, b_slot, 0, fp16_bar);
             // Non-owner GPUs overlap routed MoE (depends only on pre-attn shortcut_x) while owner runs Attention!
             if (overlap_moe) {
-                ranks[r]->blocks[il]->forward_moe_routed_local(st, sc, n, f_slot);
+                ranks[r]->blocks[il]->forward_moe_routed_local(st, sc, n, f_slot, fp16_bar);
             }
             p2p_barrier<<<1, 1, 0, st>>>(bar_flags, r, d_base, ++k);
             bool ffn_norm_done = false;
             if (!attn_layer) {
                 if (!no_ffn) {
-                    p2p_sum3_hc_write_mix_read_norm<<<n, 256, 0, st>>>(
-                        sc.streams.data(),
-                        ranks[r]->blocks[il]->hc_attn_mix.data(),
-                        ranks[r]->blocks[il]->hc_attn_write.data(),
-                        ranks[0]->scratch.partial[b_slot].data(),
-                        ranks[1]->scratch.partial[b_slot].data(),
-                        ranks[2]->scratch.partial[b_slot].data(),
-                        ranks[r]->blocks[il]->hc_ffn_read->data(),
-                        ranks[r]->blocks[il]->ffn_norm->data(),
-                        sc.norm_x.data(), sc.act_embd.data());
+                    if (fp16_bar) {
+                        p2p_sum3_hc_write_mix_read_norm<_Float16><<<n, 256, 0, st>>>(
+                            sc.streams.data(),
+                            ranks[r]->blocks[il]->hc_attn_mix.data(),
+                            ranks[r]->blocks[il]->hc_attn_write.data(),
+                            ranks[0]->scratch.partial_h[b_slot].data(),
+                            ranks[1]->scratch.partial_h[b_slot].data(),
+                            ranks[2]->scratch.partial_h[b_slot].data(),
+                            ranks[r]->blocks[il]->hc_ffn_read->data(),
+                            ranks[r]->blocks[il]->ffn_norm->data(),
+                            sc.norm_x.data(), sc.act_embd.data());
+                    } else {
+                        p2p_sum3_hc_write_mix_read_norm<float><<<n, 256, 0, st>>>(
+                            sc.streams.data(),
+                            ranks[r]->blocks[il]->hc_attn_mix.data(),
+                            ranks[r]->blocks[il]->hc_attn_write.data(),
+                            ranks[0]->scratch.partial[b_slot].data(),
+                            ranks[1]->scratch.partial[b_slot].data(),
+                            ranks[2]->scratch.partial[b_slot].data(),
+                            ranks[r]->blocks[il]->hc_ffn_read->data(),
+                            ranks[r]->blocks[il]->ffn_norm->data(),
+                            sc.norm_x.data(), sc.act_embd.data());
+                    }
                     ffn_norm_done = true;
                 } else {
-                    p2p_sum3_hc_write_mix<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, st>>>(
-                        sc.streams.data(),
-                        ranks[r]->blocks[il]->hc_attn_mix.data(),
-                        ranks[r]->blocks[il]->hc_attn_write.data(),
-                        ranks[0]->scratch.partial[b_slot].data(),
-                        ranks[1]->scratch.partial[b_slot].data(),
-                        ranks[2]->scratch.partial[b_slot].data());
+                    if (fp16_bar) {
+                        p2p_sum3_hc_write_mix<_Float16><<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, st>>>(
+                            sc.streams.data(),
+                            ranks[r]->blocks[il]->hc_attn_mix.data(),
+                            ranks[r]->blocks[il]->hc_attn_write.data(),
+                            ranks[0]->scratch.partial_h[b_slot].data(),
+                            ranks[1]->scratch.partial_h[b_slot].data(),
+                            ranks[2]->scratch.partial_h[b_slot].data());
+                    } else {
+                        p2p_sum3_hc_write_mix<float><<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, st>>>(
+                            sc.streams.data(),
+                            ranks[r]->blocks[il]->hc_attn_mix.data(),
+                            ranks[r]->blocks[il]->hc_attn_write.data(),
+                            ranks[0]->scratch.partial[b_slot].data(),
+                            ranks[1]->scratch.partial[b_slot].data(),
+                            ranks[2]->scratch.partial[b_slot].data());
+                    }
                 }
             }
-            const float *b_src = attn_layer ? ranks[owner]->scratch.partial[b_slot].data() : nullptr;
-            if (overlap_moe) {
-                ranks[r]->blocks[il]->forward_shexp_local(st, sc, b_src, n);
+            if (fp16_bar) {
+                const _Float16 *b_src_h = attn_layer ? ranks[owner]->scratch.partial_h[b_slot].data() : nullptr;
+                if (overlap_moe) {
+                    ranks[r]->blocks[il]->forward_shexp_local(st, sc, b_src_h, n, true);
+                } else {
+                    ranks[r]->blocks[il]->forward_ffn_local(st, sc, b_src_h, n, f_slot, ffn_norm_done, true);
+                }
             } else {
-                ranks[r]->blocks[il]->forward_ffn_local(st, sc, b_src, n, f_slot, ffn_norm_done);
+                const float *b_src = attn_layer ? ranks[owner]->scratch.partial[b_slot].data() : nullptr;
+                if (overlap_moe) {
+                    ranks[r]->blocks[il]->forward_shexp_local(st, sc, b_src, n, false);
+                } else {
+                    ranks[r]->blocks[il]->forward_ffn_local(st, sc, b_src, n, f_slot, ffn_norm_done, false);
+                }
             }
             if (!no_ffn) {
                 p2p_barrier<<<1, 1, 0, st>>>(bar_flags, r, d_base, ++k);
-                ranks[r]->blocks[il]->forward_ffn_finish_p2p(
-                    st, sc, n,
-                    ranks[0]->scratch.partial[f_slot].data(),
-                    ranks[1]->scratch.partial[f_slot].data(),
-                    ranks[2]->scratch.partial[f_slot].data(),
-                    ranks[0]->scratch.ffn_out.data(),
-                    ranks[1]->scratch.ffn_out.data(),
-                    ranks[2]->scratch.ffn_out.data());
+                if (fp16_bar) {
+                    ranks[r]->blocks[il]->forward_ffn_finish_p2p<_Float16>(
+                        st, sc, n,
+                        ranks[0]->scratch.partial_h[f_slot].data(),
+                        ranks[1]->scratch.partial_h[f_slot].data(),
+                        ranks[2]->scratch.partial_h[f_slot].data(),
+                        ranks[0]->scratch.ffn_out_h.data(),
+                        ranks[1]->scratch.ffn_out_h.data(),
+                        ranks[2]->scratch.ffn_out_h.data());
+                } else {
+                    ranks[r]->blocks[il]->forward_ffn_finish_p2p<float>(
+                        st, sc, n,
+                        ranks[0]->scratch.partial[f_slot].data(),
+                        ranks[1]->scratch.partial[f_slot].data(),
+                        ranks[2]->scratch.partial[f_slot].data(),
+                        ranks[0]->scratch.ffn_out.data(),
+                        ranks[1]->scratch.ffn_out.data(),
+                        ranks[2]->scratch.ffn_out.data());
+                }
             }
         }
     }
@@ -1024,8 +1102,9 @@ class NemoChonkTpEngine {
                 ScopedDevice d0(0);
                 auto st0 = ranks[0]->stream.get();
                 if (!ids_on_device) d_ids->upload(ranks[0]->stream, ids, size_t(n));
-                embed_gather<<<dim3(n_embd / 256, n), 256, 0, st0>>>(
-                    token_embd->data(), d_ids->data(), ranks[0]->scratch.streams.data());
+                tp_embed_gather_f16<<<dim3(n_embd / 256, n), 256, 0, st0>>>(
+                    token_embd->data(), d_ids->data(), ranks[0]->scratch.streams.data(),
+                    ranks[0]->scratch.partial_h[3].data());
             }
             for (int r = 0; r < 3; ++r) {
                 ScopedDevice dr(r);
@@ -1304,6 +1383,7 @@ public:
         }
         for (auto &t : threads) t.join();
         for (int r = 0; r < 3; ++r) if (errs[r]) std::rethrow_exception(errs[r]);
+        has_lora = !lora_path.empty();
         if (!lora_path.empty()) {
             std::set<std::string> all;
             for (int r = 0; r < 3; ++r) all.insert(matched[r].begin(), matched[r].end());

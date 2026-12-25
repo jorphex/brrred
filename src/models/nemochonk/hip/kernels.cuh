@@ -251,9 +251,9 @@ static __global__ void lora_b_add(const float *__restrict__ mid, const float *__
 
 // ---------------- Q8_0 Dense Projections (Decode GEMV + Prefill INT8 WMMA) ----------------
 
-template<int Width, int Height>
+template<int Width, int Height, typename OutT = float>
 static __global__ void q8_gemv_single(const Weight *__restrict__ w, const Activation *__restrict__ x,
-                                      float *__restrict__ out) {
+                                      OutT *__restrict__ out) {
     constexpr int blocks = Width / 32;
     const int row = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 2;
     if (row >= Height) return;
@@ -277,8 +277,8 @@ static __global__ void q8_gemv_single(const Weight *__restrict__ w, const Activa
     acc0 = sum32(acc0);
     acc1 = sum32(acc1);
     if (!lane) {
-        out[row] = acc0;
-        if (row + 1 < Height) out[row + 1] = acc1;
+        out[row] = OutT(acc0);
+        if (row + 1 < Height) out[row + 1] = OutT(acc1);
     }
 }
 
@@ -354,31 +354,43 @@ static __global__ void q4_0_gemv_single(const Q4_0 *__restrict__ w, const Activa
     }
 }
 
-// N-token batched GEMV (N=2 or 3): reads each weight block ONCE for all N tokens.
-template<int Width, int Height, int N>
+// N-token batched GEMV (N=2 or 3): 2 rows/wave, reads each activation block ONCE across both rows for 2x MLP.
+template<int Width, int Height, int N, typename OutT = float>
 static __global__ void q8_gemv_n(const Weight *__restrict__ w, const Activation *__restrict__ x,
-                                 float *__restrict__ out) {
+                                 OutT *__restrict__ out) {
     constexpr int blocks = Width / 32;
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int row = (blockIdx.x * 8 + (threadIdx.x >> 5)) * 2;
     if (row >= Height) return;
     const int lane = threadIdx.x & 31;
     const int sub = (lane & 3) * 8;
-    const Weight *wr = w + size_t(row) * blocks;
-    float acc[N]{};
+    const Weight *wr0 = w + size_t(row) * blocks;
+    const Weight *wr1 = (row + 1 < Height) ? (wr0 + blocks) : wr0;
+    float acc0[N]{}, acc1[N]{};
     for (int b = lane >> 2; b < blocks; b += 8) {
-        const Weight &wb = wr[b];
-        const float wd = float(wb.d);
+        const Weight &wb0 = wr0[b];
+        const Weight &wb1 = wr1[b];
+        const float wd0 = float(wb0.d);
+        const float wd1 = float(wb1.d);
 #pragma unroll
         for (int t = 0; t < N; ++t) {
             const Activation &at = x[size_t(t) * blocks + b];
-            acc[t] = fmaf(wd * float(at.data.d), float(dot8_i8(wb.qs + sub, at.qs + sub)), acc[t]);
+            const float xd = float(at.data.d);
+            acc0[t] = fmaf(wd0 * xd, float(dot8_i8(wb0.qs + sub, at.qs + sub)), acc0[t]);
+            if (row + 1 < Height)
+                acc1[t] = fmaf(wd1 * xd, float(dot8_i8(wb1.qs + sub, at.qs + sub)), acc1[t]);
         }
     }
 #pragma unroll
-    for (int t = 0; t < N; ++t) acc[t] = sum32(acc[t]);
+    for (int t = 0; t < N; ++t) {
+        acc0[t] = sum32(acc0[t]);
+        if (row + 1 < Height) acc1[t] = sum32(acc1[t]);
+    }
     if (!lane) {
 #pragma unroll
-        for (int t = 0; t < N; ++t) out[size_t(t) * Height + row] = acc[t];
+        for (int t = 0; t < N; ++t) {
+            out[size_t(t) * Height + row] = OutT(acc0[t]);
+            if (row + 1 < Height) out[size_t(t) * Height + row + 1] = OutT(acc1[t]);
+        }
     }
 }
 
@@ -539,13 +551,25 @@ static __global__ void q8_wmma_i8_8t(const Weight *__restrict__ w, const Activat
 }
 
 template<int Width, int Height>
+static inline void run_q8_f16(hipStream_t s, const Weight *w, const Activation *x, _Float16 *out, int n) {
+    if (n == 1) {
+        q8_gemv_single<Width, Height, _Float16><<<(Height + 15) / 16, 256, 0, s>>>(w, x, out);
+    } else if (n == 2) {
+        q8_gemv_n<Width, Height, 2, _Float16><<<(Height + 15) / 16, 256, 0, s>>>(w, x, out);
+    } else {
+        q8_gemv_n<Width, Height, 3, _Float16><<<(Height + 15) / 16, 256, 0, s>>>(w, x, out);
+    }
+    engine::hip::check(hipGetLastError());
+}
+
+template<int Width, int Height>
 static inline void run_q8(hipStream_t s, const Weight *w, const Activation *x, float *out, int n) {
     if (n == 1) {
         q8_gemv_single<Width, Height><<<(Height + 15) / 16, 256, 0, s>>>(w, x, out);
     } else if (n == 2) {
-        q8_gemv_n<Width, Height, 2><<<(Height + 7) / 8, 256, 0, s>>>(w, x, out);
+        q8_gemv_n<Width, Height, 2><<<(Height + 15) / 16, 256, 0, s>>>(w, x, out);
     } else if (n == 3) {
-        q8_gemv_n<Width, Height, 3><<<(Height + 7) / 8, 256, 0, s>>>(w, x, out);
+        q8_gemv_n<Width, Height, 3><<<(Height + 15) / 16, 256, 0, s>>>(w, x, out);
     } else if (Height >= 512 && n % 128 == 0) {
         q8_wmma_i8_8t<Width, Height><<<dim3((Height + 63) / 64, n / 128), dim3(32, 4), 0, s>>>(w, x, out);
     } else if (n % 64 == 0) {
@@ -1210,10 +1234,11 @@ static __global__ void idx_scores_batch(const float *__restrict__ q, const float
 // Lightning Indexer scores: 4-tile (64 queries) x 16 keys FP16 WMMA (4x lower idx_k_cache traffic).
 static __global__ void idx_scores_wmma_4t(const float *__restrict__ q, const float *__restrict__ w_idx,
                                           const _Float16 *__restrict__ k_cache, const Position *pos,
-                                          float *__restrict__ scores) {
+                                          float *__restrict__ scores, int t_off = 0) {
     using Half8 = _Float16 __attribute__((ext_vector_type(8)));
     using Float8 = float __attribute__((ext_vector_type(8)));
-    const int t0 = blockIdx.x * 64;
+    const int lt0 = blockIdx.x * 64;
+    const int t0 = t_off + lt0;
     const int k0 = (blockIdx.y * 4 + threadIdx.y) * 16;
     const int max_vis = pos->start + t0 + 64;
     if (max_vis <= idx_top_k || k0 >= max_vis) return;
@@ -1247,7 +1272,7 @@ static __global__ void idx_scores_wmma_4t(const float *__restrict__ q, const flo
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int ik = k0 + half + i;
-                if (ik < vis) scores[size_t(tr) * max_context + ik] = acc[qt][i];
+                if (ik < vis) scores[size_t(lt0 + qt * 16 + r) * max_context + ik] = acc[qt][i];
             }
         }
     }
@@ -1256,10 +1281,11 @@ static __global__ void idx_scores_wmma_4t(const float *__restrict__ q, const flo
 // Lightning Indexer scores: 16 queries x 16 keys FP16 WMMA for prefill.
 static __global__ void idx_scores_wmma(const float *__restrict__ q, const float *__restrict__ w_idx,
                                        const _Float16 *__restrict__ k_cache, const Position *pos,
-                                       float *__restrict__ scores) {
+                                       float *__restrict__ scores, int t_off = 0) {
     using Half8 = _Float16 __attribute__((ext_vector_type(8)));
     using Float8 = float __attribute__((ext_vector_type(8)));
-    const int t0 = blockIdx.x * 16;
+    const int lt0 = blockIdx.x * 16;
+    const int t0 = t_off + lt0;
     const int k0 = (blockIdx.y * 4 + threadIdx.y) * 16;
     const int max_vis = pos->start + t0 + 16;
     if (max_vis <= idx_top_k || k0 >= max_vis) return;
@@ -1286,7 +1312,7 @@ static __global__ void idx_scores_wmma(const float *__restrict__ q, const float 
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int ik = k0 + half + i;
-            if (ik < vis) scores[size_t(t0 + r) * max_context + ik] = acc[i];
+            if (ik < vis) scores[size_t(lt0 + r) * max_context + ik] = acc[i];
         }
     }
 }
@@ -1299,11 +1325,12 @@ static __device__ __forceinline__ unsigned score_key(float value) {
 // Radix histogram top-2048 selection over up to 262,144 scores (1 block of 1024 threads per token).
 static __global__ __launch_bounds__(1024) void idx_select_top2048(const float *__restrict__ scores,
                                                                   const Position *pos,
-                                                                  int *__restrict__ selected) {
-    const int t = blockIdx.x, i = threadIdx.x, wave = i >> 5, lane = i & 31;
+                                                                  int *__restrict__ selected,
+                                                                  int t_off = 0) {
+    const int lt = blockIdx.x, t = t_off + lt, i = threadIdx.x, wave = i >> 5, lane = i & 31;
     const int vis = pos->start + t + 1;
     if (vis <= idx_top_k) return;
-    const float *sc = scores + size_t(t) * max_context;
+    const float *sc = scores + size_t(lt) * max_context;
     int *dst = selected + size_t(t) * idx_top_k;
 
     __shared__ unsigned bins[32][256], totals[32], cutoff, needed;
