@@ -28,6 +28,9 @@ PIECES = re.compile(
     r"| ?[^\sA-Za-z0-9~]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+", re.ASCII)
 
 
+_ASCII_TRANS = str.maketrans({"~": "!", "@": "!"})
+
+
 def _category(c):
     if c.isascii():
         return "!" if c in "~@" else c
@@ -60,6 +63,8 @@ class NemoChonkTokenizer(Tokenizer):
         self._vocabulary(p)
 
     def _matches(self, part):
+        if part.isascii():
+            return PIECES.finditer(part.translate(_ASCII_TRANS))
         return PIECES.finditer("".join(map(_category, part)))
 
     def render(self, messages, effort="high", *, tools=None, json_schema=None, continue_final=False):

@@ -1,5 +1,6 @@
 """Qwen byte BPE and the two pinned CPU sampling modes for tiny fixtures."""
 
+from collections import OrderedDict
 import re
 import unicodedata
 
@@ -60,33 +61,56 @@ class Tokenizer:
         byte = {c: i for i, c in enumerate(self.alphabet)}
         self.pieces = [s.encode() if s in self.special or s in self.unused else bytes(byte[c] for c in s)
                        for s in p["tokens"]]
+        self._piece_cache = {}
+        self._encode_cache = OrderedDict()
 
     def _matches(self, part):
+        if part.isascii():
+            return PIECES.finditer(part)
         return PIECES.finditer("".join(category(c, self.marks) for c in part))
 
     def encode(self, text, *, special=True):
         check(len(text.encode()) <= self.max_bytes, "prompt exceeds tiny tokenizer limit")
+        cache = getattr(self, "_encode_cache", None)
+        key = (special, text)
+        if cache is not None and key in cache:
+            cache.move_to_end(key)
+            return list(cache[key])
+        piece_cache = getattr(self, "_piece_cache", None)
         ids = []
         for part in (self.pattern.split(text) if special else [text]):
             if special and part in self.special:
                 ids.append(self.ids[part])
                 continue
             for match in self._matches(part):
-                span = part[match.start():match.end()].encode()
+                tok_str = part[match.start():match.end()]
+                if piece_cache is not None and (cached_ids := piece_cache.get(tok_str)) is not None:
+                    ids.extend(cached_ids)
+                    continue
+                span = tok_str.encode()
                 # The ranked merge loop can take quadratic time in one span.
                 check(len(span) <= 4096, "tokenizer span too long")
                 symbols = [self.alphabet[b] for b in span]
                 if self.whole and (piece := "".join(symbols)) in self.ids and (
                         piece not in self.special and piece not in self.unused):
-                    ids.append(self.ids[piece])
-                    continue
-                while len(symbols) > 1:
-                    rank, i = min((self.ranks.get(pair, len(self.ranks)), j)
-                                  for j, pair in enumerate(zip(symbols, symbols[1:])))
-                    if rank == len(self.ranks):
-                        break
-                    symbols[i:i+2] = [symbols[i] + symbols[i+1]]
-                ids.extend(self.ids[s] for s in symbols)
+                    res = (self.ids[piece],)
+                else:
+                    while len(symbols) > 1:
+                        rank, i = min((self.ranks.get(pair, len(self.ranks)), j)
+                                      for j, pair in enumerate(zip(symbols, symbols[1:])))
+                        if rank == len(self.ranks):
+                            break
+                        symbols[i:i+2] = [symbols[i] + symbols[i+1]]
+                    res = tuple(self.ids[s] for s in symbols)
+                if piece_cache is not None:
+                    if len(piece_cache) >= 65536:
+                        piece_cache.clear()
+                    piece_cache[tok_str] = res
+                ids.extend(res)
+        if cache is not None and len(text) <= 262144:
+            cache[key] = tuple(ids)
+            if len(cache) > 1024:
+                cache.popitem(last=False)
         return ids
 
     def decode(self, ids):
