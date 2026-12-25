@@ -437,9 +437,8 @@ struct TpBlock {
                 sc.moe_counts.data(), sc.moe_members.data(), moe->down_exps.data(), sc.moe_mid_q.data(), sc.moe_down.data());
         } else {
             prepare_moe_dedup_ep<<<1, 32, 0, s>>>(sc.moe_ids.data(), n * n_active, es, ee, sc.moe_counts.data(), sc.moe_members.data());
-            mxfp4_expert_dedup<true><<<dim3(moe_inner / 4, n * n_active), dim3(32, 4), 0, s>>>(
-                sc.moe_counts.data(), sc.moe_members.data(), moe->up_exps.data(), sc.moe_latent_q.data(), sc.moe_mid.data());
-            pack_q8_kernel<<<n * n_active * moe_inner / 256, 256, 0, s>>>(sc.moe_mid.data(), sc.moe_mid_q.data());
+            mxfp4_expert_dedup_up_q8<<<dim3(moe_inner / 32, n * n_active), dim3(32, 8), 0, s>>>(
+                sc.moe_counts.data(), sc.moe_members.data(), moe->up_exps.data(), sc.moe_latent_q.data(), sc.moe_mid_q.data());
             mxfp4_expert_dedup<false><<<dim3(moe_latent / 4, n * n_active), dim3(32, 4), 0, s>>>(
                 sc.moe_counts.data(), sc.moe_members.data(), moe->down_exps.data(), sc.moe_mid_q.data(), sc.moe_down.data());
         }
@@ -524,7 +523,7 @@ struct TpBlock {
             tp_hc_write_mix_add2<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
                 sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), sc.ffn_out.data(), sc.moe_routed_out.data());
         } else {
-            p2p_sum3_hc_write_mix<<<dim3((n_embd + 255) / 256, n), 256, 0, s>>>(
+            p2p_sum3_hc_write_mix<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
                 sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), p0, p1, p2);
         }
         engine::hip::check(hipGetLastError());
@@ -799,6 +798,9 @@ class NemoChonkTpEngine {
     std::unique_ptr<MtpHeadBuf> mtp_head_scratch; // ~1 MB (no 856 MB output.weight on GPU 2!)
     std::unique_ptr<MtpHead> mtp;
     std::unique_ptr<MtpScratch> mtp_sc; // ~1.5 MB (n=1 only; replaces ~800 MB PartitionScratch)
+    std::unique_ptr<Buffer<int>> d_mtp_d1; // device int on GPU 2 for zero-host-sync d1 -> d2 chain
+    std::unique_ptr<Buffer<int>> d_drafts; // device int[2] on GPU 0 for [d1, d2] readback
+    int *h_drafts = nullptr;               // pinned int[2] host buffer for [d1, d2]
     volatile uint32_t *bar_flags = nullptr; // coherent mapped 3-GPU spin-barrier flags
     float *h_stage = nullptr;               // pinned 32 MiB host staging buffer for async 3-GPU SSM cache DMA
     uint32_t bar_epoch = 0;
@@ -914,7 +916,13 @@ class NemoChonkTpEngine {
             const int owner = attn_layer ? tp_attn_owner(il) : -1;
             const bool no_ffn = is_no_ffn_layer(il);
             const int b_slot = slot++ & 3;
+            const int f_slot = slot++ & 3;
+            const bool overlap_moe = attn_layer && !no_ffn && !is_dense_layer(il) && (r != owner);
             ranks[r]->blocks[il]->forward_branch_local(st, sc, d_pos, n, sparse, b_slot);
+            // Non-owner GPUs overlap routed MoE (depends only on pre-attn shortcut_x) while owner runs Attention!
+            if (overlap_moe) {
+                ranks[r]->blocks[il]->forward_moe_routed_local(st, sc, n, f_slot);
+            }
             p2p_barrier<<<1, 1, 0, st>>>(bar_flags, r, d_base, ++k);
             bool ffn_norm_done = false;
             if (!attn_layer) {
@@ -931,7 +939,7 @@ class NemoChonkTpEngine {
                         sc.norm_x.data(), sc.act_embd.data());
                     ffn_norm_done = true;
                 } else {
-                    p2p_sum3_hc_write_mix<<<dim3((n_embd + 255) / 256, n), 256, 0, st>>>(
+                    p2p_sum3_hc_write_mix<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, st>>>(
                         sc.streams.data(),
                         ranks[r]->blocks[il]->hc_attn_mix.data(),
                         ranks[r]->blocks[il]->hc_attn_write.data(),
@@ -940,9 +948,12 @@ class NemoChonkTpEngine {
                         ranks[2]->scratch.partial[b_slot].data());
                 }
             }
-            const int f_slot = slot++ & 3;
             const float *b_src = attn_layer ? ranks[owner]->scratch.partial[b_slot].data() : nullptr;
-            ranks[r]->blocks[il]->forward_ffn_local(st, sc, b_src, n, f_slot, ffn_norm_done);
+            if (overlap_moe) {
+                ranks[r]->blocks[il]->forward_shexp_local(st, sc, b_src, n);
+            } else {
+                ranks[r]->blocks[il]->forward_ffn_local(st, sc, b_src, n, f_slot, ffn_norm_done);
+            }
             if (!no_ffn) {
                 p2p_barrier<<<1, 1, 0, st>>>(bar_flags, r, d_base, ++k);
                 ranks[r]->blocks[il]->forward_ffn_finish_p2p(
@@ -954,7 +965,7 @@ class NemoChonkTpEngine {
         }
     }
 
-    void forward_tile(const int *ids, int n) {
+    void forward_tile(const int *ids, int n, bool ids_on_device = false) {
         const bool sparse = (pos + n) > idx_top_k;
         if (n >= 1 && n <= 3) {
             const int gi = n - 1, si = sparse ? 1 : 0;
@@ -984,7 +995,7 @@ class NemoChonkTpEngine {
             {
                 ScopedDevice d0(0);
                 auto st0 = ranks[0]->stream.get();
-                d_ids->upload(ranks[0]->stream, ids, size_t(n));
+                if (!ids_on_device) d_ids->upload(ranks[0]->stream, ids, size_t(n));
                 embed_gather<<<dim3(n_embd / 256, n), 256, 0, st0>>>(
                     token_embd->data(), d_ids->data(), ranks[0]->scratch.streams.data());
             }
@@ -1246,6 +1257,7 @@ public:
                     if (r == 0) {
                         token_embd = std::make_unique<Buffer<Weight>>(size_t(n_vocab) * (n_embd / 32));
                         d_ids = std::make_unique<Buffer<int>>(tp_max_batch);
+                        d_drafts = std::make_unique<Buffer<int>>(4);
                         w.upload(ranks[0]->stream, *token_embd, "token_embd.weight", 8);
                         ranks[0]->stream.sync();
                     }
@@ -1255,6 +1267,7 @@ public:
                             mtp_head_scratch = std::make_unique<MtpHeadBuf>();
                             mtp = std::make_unique<MtpHead>(ranks[2]->stream, w, nullptr, mtp_path);
                             mtp_sc = std::make_unique<MtpScratch>();
+                            d_mtp_d1 = std::make_unique<Buffer<int>>(1);
                         }
                         ranks[r]->stream.sync();
                     }
@@ -1275,14 +1288,17 @@ public:
             (size_t(ssm_d_conv - 1) * tp_ssm_channels + size_t(tp_ssm_heads) * ssm_v_dim * ssm_d_state);
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_stage),
                                          ssm_stage_floats * sizeof(float), hipHostMallocPortable));
+        engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_drafts),
+                                         4 * sizeof(int), hipHostMallocPortable));
     }
 
     ~NemoChonkTpEngine() {
+        if (h_drafts) engine::hip::cleanup(hipHostFree(h_drafts));
         if (h_stage) engine::hip::cleanup(hipHostFree(h_stage));
         if (bar_flags) engine::hip::cleanup(hipHostFree(const_cast<uint32_t *>(bar_flags)));
-        { ScopedDevice d2(2); mtp.reset(); mtp_sc.reset(); mtp_head_scratch.reset(); ranks[2].reset(); }
+        { ScopedDevice d2(2); d_mtp_d1.reset(); mtp.reset(); mtp_sc.reset(); mtp_head_scratch.reset(); ranks[2].reset(); }
         { ScopedDevice d1(1); ranks[1].reset(); }
-        { ScopedDevice d0(0); d_ids.reset(); token_embd.reset(); ranks[0].reset(); }
+        { ScopedDevice d0(0); d_drafts.reset(); d_ids.reset(); token_embd.reset(); ranks[0].reset(); }
     }
 
     bool has_mtp() const { return mtp != nullptr; }
@@ -1432,8 +1448,8 @@ public:
     int decode_mtp_round(int &tok, int &last_h_row, std::vector<int> &out, int limit, int &accepted,
                          std::mt19937 *rng = nullptr, float temperature = 1.f, float top_p = 0.95f,
                          int top_k = 64, float min_p = 0.f) {
-        sync_mtp_h(last_h_row + 1);
-        const int draft = propose_tp(tok, last_h_row, mtp_pos++, true);
+        sync_mtp_h(last_h_row);
+        const int draft = propose_tp(tok, 0, mtp_pos++, true);
         const int pair[2] = {tok, draft};
         forward_tile(pair, 2);
         int t[2]{};
@@ -1552,11 +1568,12 @@ public:
         return project_row(0, rng, temperature, top_p, top_k, min_p, n_logprobs, lp_out);
     }
 
-    // Copy GPU 2's TpHead::norm_x into mtp_head_scratch->norm_x for MtpHead::propose.
-    void sync_mtp_h(int n_rows) {
+    // Copy GPU 2's TpHead::norm_x[row] into mtp_head_scratch->norm_x[0] for MtpHead::propose (h_src=0).
+    void sync_mtp_h(int row) {
         ScopedDevice d2(2);
-        engine::hip::check(hipMemcpyAsync(mtp_head_scratch->norm_x.data(), ranks[2]->head->norm_x.data(),
-                                          size_t(n_rows) * n_embd * sizeof(float), hipMemcpyDeviceToDevice,
+        engine::hip::check(hipMemcpyAsync(mtp_head_scratch->norm_x.data(),
+                                          ranks[2]->head->norm_x.data() + size_t(row) * n_embd,
+                                          size_t(n_embd) * sizeof(float), hipMemcpyDeviceToDevice,
                                           ranks[2]->stream.get()));
     }
 
@@ -1603,12 +1620,70 @@ public:
     int decode_mtp2_round(int &tok, int &last_h_row, std::vector<int> &out, int limit, int &accepted,
                           std::mt19937 *rng = nullptr, float temperature = 1.f, float top_p = 0.95f,
                           int top_k = 64, float min_p = 0.f) {
-        sync_mtp_h(last_h_row + 1);
-        const int d1 = propose_tp(tok, last_h_row, mtp_pos, true);
-        const int d2 = propose_tp(d1, 3, mtp_pos + 1, true);
+        const Activation *act_src = mtp_head_scratch->act.data();
+        const int p0 = mtp_pos, p1 = mtp_pos + 1;
         mtp_pos += 2;
-        const int triple[3] = {tok, d1, d2};
-        forward_tile(triple, 3);
+        // Stage 1 (zero host sync): GPU 2 sync_mtp_h + MTP step 1 -> all 3 GPUs argmax(d1).
+        {
+            ScopedDevice d2(2);
+            auto &st2 = ranks[2]->stream;
+            engine::hip::check(hipMemcpyAsync(mtp_head_scratch->norm_x.data(),
+                                              ranks[2]->head->norm_x.data() + size_t(last_h_row) * n_embd,
+                                              size_t(n_embd) * sizeof(float), hipMemcpyDeviceToDevice, st2.get()));
+            *mtp->h_tok = tok;
+            mtp->d_tok.upload(st2, mtp->h_tok, 1);
+            mtp->h_pos[0] = {p0, 1};
+            mtp->d_pos.upload(st2, mtp->h_pos, 1);
+            mtp->launch_step(st2, *mtp_sc, *mtp_head_scratch, 0, (p0 + 1) > idx_top_k, true,
+                             mtp->d_tok.data(), mtp->d_pos.data(), nullptr, false);
+            engine::hip::check(hipEventRecord(ranks[2]->ev, st2.get()));
+        }
+        for (int r = 0; r < 3; ++r) {
+            ScopedDevice d(r);
+            auto &st = ranks[r]->stream;
+            if (r != 2) engine::hip::check(hipStreamWaitEvent(st.get(), ranks[2]->ev, 0));
+            ranks[r]->head->launch_draft_argmax(st, act_src);
+            if (r != 2) engine::hip::check(hipEventRecord(ranks[r]->ev2, st.get()));
+        }
+        // Stage 2 (zero host sync): GPU 2 merges d1 over BAR -> MTP step 2 -> all 3 GPUs argmax(d2).
+        {
+            ScopedDevice d2(2);
+            auto &st2 = ranks[2]->stream;
+            engine::hip::check(hipStreamWaitEvent(st2.get(), ranks[0]->ev2, 0));
+            engine::hip::check(hipStreamWaitEvent(st2.get(), ranks[1]->ev2, 0));
+            p2p_merge_argmax3_dev<<<1, 1, 0, st2.get()>>>(
+                ranks[0]->head->best.data(), ranks[1]->head->best.data(), ranks[2]->head->best.data(),
+                d_mtp_d1->data());
+            mtp->h_pos[1] = {p1, 1};
+            engine::hip::check(hipMemcpyAsync(mtp->d_pos.data(), mtp->h_pos + 1, sizeof(Position),
+                                              hipMemcpyHostToDevice, st2.get()));
+            engine::hip::check(hipMemcpyAsync(mtp->prev_res.data(), mtp->res_buf.data(), n_embd * sizeof(float),
+                                              hipMemcpyDeviceToDevice, st2.get()));
+            mtp->launch_step(st2, *mtp_sc, *mtp_head_scratch, 3, (p1 + 1) > idx_top_k, true,
+                             d_mtp_d1->data(), mtp->d_pos.data(), nullptr, false);
+            engine::hip::check(hipEventRecord(ranks[2]->ev, st2.get()));
+        }
+        for (int r = 0; r < 3; ++r) {
+            ScopedDevice d(r);
+            auto &st = ranks[r]->stream;
+            if (r != 2) engine::hip::check(hipStreamWaitEvent(st.get(), ranks[2]->ev, 0));
+            ranks[r]->head->launch_draft_argmax(st, act_src);
+            if (r != 0) engine::hip::check(hipEventRecord(ranks[r]->ev2, st.get()));
+        }
+        // Stage 3 (zero host sync): GPU 0 merges [tok, d1, d2] directly into d_ids + async D2H of [d1, d2].
+        {
+            ScopedDevice d0(0);
+            auto &st0 = ranks[0]->stream;
+            engine::hip::check(hipStreamWaitEvent(st0.get(), ranks[1]->ev2, 0));
+            engine::hip::check(hipStreamWaitEvent(st0.get(), ranks[2]->ev2, 0));
+            p2p_merge_triple_dev<<<1, 1, 0, st0.get()>>>(
+                tok, d_mtp_d1->data(),
+                ranks[0]->head->best.data(), ranks[1]->head->best.data(), ranks[2]->head->best.data(),
+                d_ids->data(), d_drafts->data());
+            engine::hip::check(hipMemcpyAsync(h_drafts, d_drafts->data(), 2 * sizeof(int),
+                                              hipMemcpyDeviceToHost, st0.get()));
+        }
+        forward_tile(nullptr, 3, /*ids_on_device=*/true);
         int t[3]{};
         if (!rng) {
             project_argmax_n<3>(t);
@@ -1616,6 +1691,7 @@ public:
             const int k = std::clamp(top_k > 0 ? top_k : 64, 1, 64);
             project_sample_n<3>(t, k, *rng, temperature, top_p, 0, min_p);
         }
+        const int d1 = h_drafts[0], d2 = h_drafts[1];
         out.push_back(t[0]);
         if (t[0] == 2 || int(out.size()) >= limit) {
             rollback_all(0);

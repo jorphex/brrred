@@ -31,6 +31,129 @@ static __global__ void p2p_copy_u32(uint32_t *__restrict__ dst, const uint32_t *
     for (int i = threadIdx.x; i < n_u32; i += 256) dst[i] = src[i];
 }
 
+static __device__ __forceinline__ int load_sys_i32(const int *p) {
+    return *reinterpret_cast<const volatile int *>(p);
+}
+
+static __device__ __forceinline__ Pick load_pick_sys(const Pick *p) {
+    Pick out;
+    out.value = *reinterpret_cast<const volatile float *>(&p->value);
+    out.id = *reinterpret_cast<const volatile int *>(&p->id);
+    return out;
+}
+
+// GPU-side 3-way argmax merge over P2P BAR (scope:SCOPE_SYS loads bypass stale local L2 cache across GPUs).
+static __global__ void p2p_merge_argmax3_dev(const Pick *__restrict__ p0, const Pick *__restrict__ p1,
+                                             const Pick *__restrict__ p2, int *__restrict__ dst_id) {
+    Pick best = load_pick_sys(p0);
+    const Pick b1 = load_pick_sys(p1), b2 = load_pick_sys(p2);
+    if (b1.value > best.value || (b1.value == best.value && b1.id < best.id)) best = b1;
+    if (b2.value > best.value || (b2.value == best.value && b2.id < best.id)) best = b2;
+    *dst_id = best.id;
+    __threadfence_system();
+}
+
+// GPU-side merge of d2 + assembly of [tok, d1, d2] directly in GPU 0 d_ids (and drafts_out for host verify).
+static __global__ void p2p_merge_triple_dev(int tok, const int *__restrict__ d1_ptr,
+                                            const Pick *__restrict__ p0, const Pick *__restrict__ p1,
+                                            const Pick *__restrict__ p2, int *__restrict__ d_ids,
+                                            int *__restrict__ drafts_out) {
+    Pick best = load_pick_sys(p0);
+    const Pick b1 = load_pick_sys(p1), b2 = load_pick_sys(p2);
+    if (b1.value > best.value || (b1.value == best.value && b1.id < best.id)) best = b1;
+    if (b2.value > best.value || (b2.value == best.value && b2.id < best.id)) best = b2;
+    const int d1 = load_sys_i32(d1_ptr);
+    const int d2 = best.id;
+    d_ids[0] = tok;
+    d_ids[1] = d1;
+    d_ids[2] = d2;
+    drafts_out[0] = d1;
+    drafts_out[1] = d2;
+}
+
+// Fused decode (N=1..3) deduplicated MXFP4 Up GEMV + capped ReLU^2 + Q8_0 pack (eliminates moe_mid FP32 & 2/3 wasted pack).
+// Grid: dim3(moe_inner / 32, n * n_active), Block: dim3(32, 8) (8 waves, 4 rows/wave = 32 rows = 1 Q8_0 Activation block).
+static __global__ void mxfp4_expert_dedup_up_q8(const int *__restrict__ dedup_cnt, const int *__restrict__ dedup_buf,
+                                                const MXFP4 *__restrict__ w, const Activation *__restrict__ x,
+                                                Activation *__restrict__ out_q) {
+    constexpr int blocks = moe_latent / 32; // 24
+    constexpr size_t exp_blocks = size_t(moe_inner) * blocks;
+    const int u = blockIdx.y;
+    const int m = dedup_cnt[u];
+    if (!m) return;
+
+    const int lane = threadIdx.x, wave = threadIdx.y;
+    const int expert = dedup_buf[u];
+    const int *s_ptr = dedup_buf + 32 + u * 3;
+    const int s0 = s_ptr[0];
+    const int s1 = m > 1 ? s_ptr[1] : s0;
+    const int s2 = m > 2 ? s_ptr[2] : s0;
+
+    const Activation *x0 = x + size_t(s0 / n_active) * blocks;
+    const Activation *x1 = x + size_t(s1 / n_active) * blocks;
+    const Activation *x2 = x + size_t(s2 / n_active) * blocks;
+
+    __shared__ float sm[3][32];
+    const int base_row = blockIdx.x * 32 + wave * 4;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int row = base_row + r;
+        const MXFP4 *wr = w + size_t(expert) * exp_blocks + size_t(row) * blocks;
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f;
+        if (lane < blocks) {
+            const MXFP4 &wb = wr[lane];
+            const float wd = mxfp4_half_scale(wb.exponent);
+            uint64_t p0, p1;
+            __builtin_memcpy(&p0, wb.pairs, 8);
+            __builtin_memcpy(&p1, wb.pairs + 8, 8);
+            int8_t wlo[16], whi[16];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t q0 = uint8_t(p0 >> (j * 8));
+                const uint8_t q1 = uint8_t(p1 >> (j * 8));
+                wlo[j] = e2m1_twice(q0 & 15u);
+                whi[j] = e2m1_twice(q0 >> 4);
+                wlo[8 + j] = e2m1_twice(q1 & 15u);
+                whi[8 + j] = e2m1_twice(q1 >> 4);
+            }
+            auto dot_x = [&](const Activation &xb) -> int {
+                return dot8_i8(wlo, xb.qs) + dot8_i8(wlo + 8, xb.qs + 8) +
+                       dot8_i8(whi, xb.qs + 16) + dot8_i8(whi + 8, xb.qs + 24);
+            };
+            const Activation &b0 = x0[lane];
+            a0 = wd * float(b0.data.d) * float(dot_x(b0));
+            if (m > 1) {
+                const Activation &b1 = x1[lane];
+                a1 = wd * float(b1.data.d) * float(dot_x(b1));
+                if (m > 2) {
+                    const Activation &b2 = x2[lane];
+                    a2 = wd * float(b2.data.d) * float(dot_x(b2));
+                }
+            }
+        }
+        a0 = sum32(a0);
+        if (m > 1) a1 = sum32(a1);
+        if (m > 2) a2 = sum32(a2);
+        if (!lane) {
+            sm[0][wave * 4 + r] = activate_capped_relu2(a0);
+            if (m > 1) sm[1][wave * 4 + r] = activate_capped_relu2(a1);
+            if (m > 2) sm[2][wave * 4 + r] = activate_capped_relu2(a2);
+        }
+    }
+    __syncthreads();
+    if (wave < m) {
+        const int s = (wave == 0) ? s0 : (wave == 1 ? s1 : s2);
+        const float v = sm[wave][lane];
+        float amax = fabsf(v);
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off));
+        const float d = amax / 127.f;
+        const float inv = amax > 0.f ? 127.f / amax : 0.f;
+        Activation &dst = out_q[size_t(s) * (moe_inner / 32) + blockIdx.x];
+        if (!lane) dst.data.d = _Float16(d);
+        dst.qs[lane] = int8_t(__float2int_rn(v * inv));
+    }
+}
+
 // Dual pre-attention hc_read_norm: reads streams once and produces both attn norm_x/act_embd and MoE shortcut_x/act_shortcut.
 static __global__ void tp_hc_read_norm_dual(const float *__restrict__ streams,
                                             const float *__restrict__ w1, const float *__restrict__ g1,
@@ -176,7 +299,7 @@ static __global__ void tp_hc_write_mix_add2(float *__restrict__ streams, const u
     };
 }
 
-// Fused direct-BAR-read 3-GPU all-reduce + hc_write_mix + hc_read_norm (eliminates 28 launches + streams round-trip in decode).
+// Fused direct-BAR-read (float4 vectorized) 3-GPU all-reduce + hc_write_mix + hc_read_norm.
 static __global__ void p2p_sum3_hc_write_mix_read_norm(float *__restrict__ streams,
                                                        const uint16_t *__restrict__ mix_bf16,
                                                        const float *__restrict__ w_write,
@@ -193,26 +316,43 @@ static __global__ void p2p_sum3_hc_write_mix_read_norm(float *__restrict__ strea
     for (int i = 0; i < 9; ++i) m[i] = bf16_to_f32(mix_bf16[i]);
     const float ww0 = w_write[0], ww1 = w_write[1], ww2 = w_write[2];
     const float wr0 = w_read[0], wr1 = w_read[1], wr2 = w_read[2];
-    float *s0 = streams + size_t(t) * n_streams * n_embd;
-    float *s1 = s0 + n_embd;
-    float *s2 = s1 + n_embd;
-    const size_t base = size_t(t) * n_embd;
-    float rv[n_embd / 256];
+    constexpr int n4 = n_embd / 4; // 768 = 3 * 256
+    float4 *s0 = reinterpret_cast<float4 *>(streams + size_t(t) * n_streams * n_embd);
+    float4 *s1 = s0 + n4;
+    float4 *s2 = s1 + n4;
+    const float4 *a4 = reinterpret_cast<const float4 *>(a + size_t(t) * n_embd);
+    const float4 *b4 = reinterpret_cast<const float4 *>(b + size_t(t) * n_embd);
+    const float4 *c4 = reinterpret_cast<const float4 *>(c + size_t(t) * n_embd);
+    float4 rv[3];
     float sq = 0.f;
 #pragma unroll
-    for (int i = 0; i < n_embd / 256; ++i) {
-        const int d = i * 256 + tid;
-        const float v0 = s0[d], v1 = s1[d], v2 = s2[d];
-        const float ud = a[base + d] + b[base + d] + c[base + d];
-        const float n0 = m[0] * v0 + m[1] * v1 + m[2] * v2 + ww0 * ud;
-        const float n1 = m[3] * v0 + m[4] * v1 + m[5] * v2 + ww1 * ud;
-        const float n2 = m[6] * v0 + m[7] * v1 + m[8] * v2 + ww2 * ud;
-        s0[d] = n0;
-        s1[d] = n1;
-        s2[d] = n2;
-        const float v = wr0 * n0 + wr1 * n1 + wr2 * n2;
-        rv[i] = v;
-        sq = fmaf(v, v, sq);
+    for (int i = 0; i < 3; ++i) {
+        const int d4 = i * 256 + tid;
+        const float4 v0 = s0[d4], v1 = s1[d4], v2 = s2[d4];
+        const float4 pa = a4[d4], pb = b4[d4], pc = c4[d4];
+        const float ux = pa.x + pb.x + pc.x, uy = pa.y + pb.y + pc.y;
+        const float uz = pa.z + pb.z + pc.z, uw = pa.w + pb.w + pc.w;
+        const float4 n0{m[0] * v0.x + m[1] * v1.x + m[2] * v2.x + ww0 * ux,
+                        m[0] * v0.y + m[1] * v1.y + m[2] * v2.y + ww0 * uy,
+                        m[0] * v0.z + m[1] * v1.z + m[2] * v2.z + ww0 * uz,
+                        m[0] * v0.w + m[1] * v1.w + m[2] * v2.w + ww0 * uw};
+        const float4 n1{m[3] * v0.x + m[4] * v1.x + m[5] * v2.x + ww1 * ux,
+                        m[3] * v0.y + m[4] * v1.y + m[5] * v2.y + ww1 * uy,
+                        m[3] * v0.z + m[4] * v1.z + m[5] * v2.z + ww1 * uz,
+                        m[3] * v0.w + m[4] * v1.w + m[5] * v2.w + ww1 * uw};
+        const float4 n2{m[6] * v0.x + m[7] * v1.x + m[8] * v2.x + ww2 * ux,
+                        m[6] * v0.y + m[7] * v1.y + m[8] * v2.y + ww2 * uy,
+                        m[6] * v0.z + m[7] * v1.z + m[8] * v2.z + ww2 * uz,
+                        m[6] * v0.w + m[7] * v1.w + m[8] * v2.w + ww2 * uw};
+        s0[d4] = n0;
+        s1[d4] = n1;
+        s2[d4] = n2;
+        const float4 r{wr0 * n0.x + wr1 * n1.x + wr2 * n2.x,
+                       wr0 * n0.y + wr1 * n1.y + wr2 * n2.y,
+                       wr0 * n0.z + wr1 * n1.z + wr2 * n2.z,
+                       wr0 * n0.w + wr1 * n1.w + wr2 * n2.w};
+        rv[i] = r;
+        sq = fmaf(r.x, r.x, fmaf(r.y, r.y, fmaf(r.z, r.z, fmaf(r.w, r.w, sq))));
     }
     __shared__ float waves[8];
     sq = sum32(sq);
@@ -224,35 +364,64 @@ static __global__ void p2p_sum3_hc_write_mix_read_norm(float *__restrict__ strea
     }
     __syncthreads();
     const float inv = waves[0];
-    float *o = out + size_t(t) * n_embd;
+    float4 *o4 = reinterpret_cast<float4 *>(out + size_t(t) * n_embd);
+    const float4 *g4 = reinterpret_cast<const float4 *>(gamma);
     Activation *p = packed + size_t(t) * (n_embd / 32);
 #pragma unroll
-    for (int i = 0; i < n_embd / 256; ++i) {
-        const int d = i * 256 + tid;
-        const float v = rv[i] * inv * gamma[d];
-        o[d] = v;
-        pack_lane(v, p, d);
+    for (int i = 0; i < 3; ++i) {
+        const int d4 = i * 256 + tid;
+        const float4 gv = g4[d4], r = rv[i];
+        const float4 v{r.x * inv * gv.x, r.y * inv * gv.y, r.z * inv * gv.z, r.w * inv * gv.w};
+        o4[d4] = v;
+        // Pack 4 lanes across 8 contiguous threads (= 32 elements = 1 Activation block).
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        amax = fmaxf(amax, __shfl_xor(amax, 4));
+        amax = fmaxf(amax, __shfl_xor(amax, 2));
+        amax = fmaxf(amax, __shfl_xor(amax, 1));
+        const float sc = amax / 127.f;
+        const float inv_s = amax > 0.f ? 127.f / amax : 0.f;
+        const int blk = d4 >> 3, sub = (d4 & 7) << 2;
+        if (!(d4 & 7)) p[blk].data.d = _Float16(sc);
+        p[blk].qs[sub + 0] = int8_t(__float2int_rn(v.x * inv_s));
+        p[blk].qs[sub + 1] = int8_t(__float2int_rn(v.y * inv_s));
+        p[blk].qs[sub + 2] = int8_t(__float2int_rn(v.z * inv_s));
+        p[blk].qs[sub + 3] = int8_t(__float2int_rn(v.w * inv_s));
     }
 }
 
-// Fused direct-BAR-read 3-GPU all-reduce + hc_write_mix (eliminates branch_out/ffn_out round-trip in decode).
+// Fused direct-BAR-read (float4 vectorized) 3-GPU all-reduce + hc_write_mix.
 static __global__ void p2p_sum3_hc_write_mix(float *__restrict__ streams, const uint16_t *__restrict__ mix_bf16,
                                              const float *__restrict__ w,
                                              const float *__restrict__ a, const float *__restrict__ b,
                                              const float *__restrict__ c) {
     const int t = blockIdx.y;
-    const int d = blockIdx.x * 256 + threadIdx.x;
-    if (d >= n_embd) return;
-    float *s0 = streams + size_t(t) * n_streams * n_embd + d;
-    const float v0 = s0[0 * n_embd], v1 = s0[1 * n_embd], v2 = s0[2 * n_embd];
-    const size_t idx = size_t(t) * n_embd + d;
-    const float u = a[idx] + b[idx] + c[idx];
+    const int d4 = blockIdx.x * 256 + threadIdx.x;
+    constexpr int n4 = n_embd / 4;
+    if (d4 >= n4) return;
+    float4 *s0 = reinterpret_cast<float4 *>(streams + size_t(t) * n_streams * n_embd) + d4;
+    const float4 v0 = s0[0], v1 = s0[n4], v2 = s0[2 * n4];
+    const size_t idx4 = size_t(t) * n4 + d4;
+    const float4 pa = reinterpret_cast<const float4 *>(a)[idx4];
+    const float4 pb = reinterpret_cast<const float4 *>(b)[idx4];
+    const float4 pc = reinterpret_cast<const float4 *>(c)[idx4];
+    const float ux = pa.x + pb.x + pc.x, uy = pa.y + pb.y + pc.y;
+    const float uz = pa.z + pb.z + pc.z, uw = pa.w + pb.w + pc.w;
     float m[9];
 #pragma unroll
     for (int i = 0; i < 9; ++i) m[i] = bf16_to_f32(mix_bf16[i]);
-    s0[0 * n_embd] = m[0] * v0 + m[1] * v1 + m[2] * v2 + w[0] * u;
-    s0[1 * n_embd] = m[3] * v0 + m[4] * v1 + m[5] * v2 + w[1] * u;
-    s0[2 * n_embd] = m[6] * v0 + m[7] * v1 + m[8] * v2 + w[2] * u;
+    const float w0 = w[0], w1 = w[1], w2 = w[2];
+    s0[0] = {m[0] * v0.x + m[1] * v1.x + m[2] * v2.x + w0 * ux,
+             m[0] * v0.y + m[1] * v1.y + m[2] * v2.y + w0 * uy,
+             m[0] * v0.z + m[1] * v1.z + m[2] * v2.z + w0 * uz,
+             m[0] * v0.w + m[1] * v1.w + m[2] * v2.w + w0 * uw};
+    s0[n4] = {m[3] * v0.x + m[4] * v1.x + m[5] * v2.x + w1 * ux,
+              m[3] * v0.y + m[4] * v1.y + m[5] * v2.y + w1 * uy,
+              m[3] * v0.z + m[4] * v1.z + m[5] * v2.z + w1 * uz,
+              m[3] * v0.w + m[4] * v1.w + m[5] * v2.w + w1 * uw};
+    s0[2 * n4] = {m[6] * v0.x + m[7] * v1.x + m[8] * v2.x + w2 * ux,
+                  m[6] * v0.y + m[7] * v1.y + m[8] * v2.y + w2 * uy,
+                  m[6] * v0.z + m[7] * v1.z + m[8] * v2.z + w2 * uz,
+                  m[6] * v0.w + m[7] * v1.w + m[8] * v2.w + w2 * uw};
 }
 
 // Fused direct-BAR-read 3-GPU MoE latent all-reduce + RMSNorm (768) + pack Q8_0 (eliminates moe_sum round-trip).

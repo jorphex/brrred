@@ -1591,7 +1591,10 @@ static __global__ void argmax_pass2(const Pick *__restrict__ partials, Pick *__r
             const int oi = __shfl_xor(best_id, step, 32);
             if (ov > best || (ov == best && oi < best_id)) { best = ov; best_id = oi; }
         }
-        if (!tid) out[0] = {best, best_id};
+        if (!tid) {
+            out[0] = {best, best_id};
+            __threadfence_system();
+        }
     }
 }
 
