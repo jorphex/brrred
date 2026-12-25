@@ -926,4 +926,71 @@ static __global__ __launch_bounds__(256) void tp_topk_pass1(const float *__restr
     }
 }
 
+struct LsePair {
+    float max_v;
+    float sum_e;
+};
+
+struct LogprobEntry {
+    uint32_t id;
+    float logprob;
+};
+static_assert(sizeof(LogprobEntry) == 8);
+
+static __device__ __forceinline__ LsePair lse_merge(LsePair a, LsePair b) {
+    if (a.sum_e == 0.f) return b;
+    if (b.sum_e == 0.f) return a;
+    const float m = fmaxf(a.max_v, b.max_v);
+    return {m, a.sum_e * __expf(a.max_v - m) + b.sum_e * __expf(b.max_v - m)};
+}
+
+static __global__ void tp_logsumexp_pass1(const float *__restrict__ logits, int vocab_cnt,
+                                          LsePair *__restrict__ partials) {
+    const int tid = threadIdx.x;
+    LsePair acc = {-INFINITY, 0.f};
+    for (int idx = blockIdx.x * 256 + tid; idx < vocab_cnt; idx += 256 * 256) {
+        const float v = logits[idx];
+        acc = lse_merge(acc, {v, 1.f});
+    }
+#pragma unroll
+    for (int step = 16; step; step /= 2) {
+        LsePair o = {__shfl_xor(acc.max_v, step, 32), __shfl_xor(acc.sum_e, step, 32)};
+        acc = lse_merge(acc, o);
+    }
+    __shared__ LsePair sv[8];
+    if (!(tid & 31)) sv[tid >> 5] = acc;
+    __syncthreads();
+    if (tid < 32) {
+        acc = tid < 8 ? sv[tid] : LsePair{-INFINITY, 0.f};
+#pragma unroll
+        for (int step = 4; step; step /= 2) {
+            LsePair o = {__shfl_xor(acc.max_v, step, 32), __shfl_xor(acc.sum_e, step, 32)};
+            acc = lse_merge(acc, o);
+        }
+        if (!tid) partials[blockIdx.x] = acc;
+    }
+}
+
+static __global__ void tp_logsumexp_pass2(const LsePair *__restrict__ partials, LsePair *__restrict__ out) {
+    const int tid = threadIdx.x;
+    LsePair acc = partials[tid];
+#pragma unroll
+    for (int step = 16; step; step /= 2) {
+        LsePair o = {__shfl_xor(acc.max_v, step, 32), __shfl_xor(acc.sum_e, step, 32)};
+        acc = lse_merge(acc, o);
+    }
+    __shared__ LsePair sv[8];
+    if (!(tid & 31)) sv[tid >> 5] = acc;
+    __syncthreads();
+    if (tid < 32) {
+        acc = tid < 8 ? sv[tid] : LsePair{-INFINITY, 0.f};
+#pragma unroll
+        for (int step = 4; step; step /= 2) {
+            LsePair o = {__shfl_xor(acc.max_v, step, 32), __shfl_xor(acc.sum_e, step, 32)};
+            acc = lse_merge(acc, o);
+        }
+        if (!tid) out[0] = acc;
+    }
+}
+
 } // namespace engine::nemochonk::hip

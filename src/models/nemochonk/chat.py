@@ -62,10 +62,12 @@ class NemoChonkTokenizer(Tokenizer):
     def _matches(self, part):
         return PIECES.finditer("".join(map(_category, part)))
 
-    def render(self, messages, effort="high", *, tools=None, json_schema=None):
+    def render(self, messages, effort="high", *, tools=None, json_schema=None, continue_final=False):
         """Render validated chat and tool history matching the pinned GGUF chat template."""
         check(effort in ("low", "high", "max"), "NemoChonk reasoning_effort must be low, high or max")
         check(isinstance(messages, list) and messages, "expected chat messages")
+        if continue_final:
+            check(messages[-1]["role"] == "assistant", "continue_final_message requires final assistant message")
         normalized = []
         for m in messages:
             role = "system" if m["role"] == "developer" else m["role"]
@@ -73,8 +75,9 @@ class NemoChonkTokenizer(Tokenizer):
         ids = [BOS]
         first_user = True
         calls = []
-        for role, group_iter in groupby(normalized, key=lambda m: m["role"]):
-            group = list(group_iter)
+        groups = [(role, list(group_iter)) for role, group_iter in groupby(normalized, key=lambda m: m["role"])]
+        for gi, (role, group) in enumerate(groups):
+            is_last_group = gi == len(groups) - 1
             if role == "system":
                 for message in group:
                     ids.extend((SYSTEM, *self.encode(message["content"], special=False), END_SYSTEM))
@@ -109,6 +112,10 @@ class NemoChonkTokenizer(Tokenizer):
             if role == "assistant":
                 calls = []
                 has_text = False
+                cont = continue_final and is_last_group
+                any_reasoning = any(m.get("reasoning_content") for m in group)
+                if cont and not any_reasoning:
+                    ids.extend((THINK, END_THINK))
                 for message in group:
                     reasoning = message.get("reasoning_content")
                     if reasoning:
@@ -130,7 +137,8 @@ class NemoChonkTokenizer(Tokenizer):
                     ids.extend(self.encode(fn["name"], special=False))
                     ids.append(ARGS)
                     ids.extend(self.encode(args_str, special=False))
-                ids.append(EOS)
+                if not cont:
+                    ids.append(EOS)
                 continue
             if role == "tool":
                 call_ids = [c["id"] for c in calls if c.get("id")]

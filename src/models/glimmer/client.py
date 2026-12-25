@@ -172,7 +172,8 @@ class Production:
                 self._start()
             try:
                 with self._channel(b"R") as channel:
-                    cancelled = yield from self._reply(channel, wire, cancel)
+                    n_lp = request.row.get("n_logprobs", 0) if self.family == "nemochonk" else 0
+                    cancelled = yield from self._reply(channel, wire, cancel, n_lp)
             except GeneratorExit:
                 # yield from propagated close() after _reply cancelled and drained.
                 raise
@@ -184,7 +185,7 @@ class Production:
             if cancelled:
                 raise CancelledError
 
-    def _reply(self, channel, wire, cancel):
+    def _reply(self, channel, wire, cancel, n_lp=0):
         sent = abandoned = False
 
         def poll():
@@ -208,17 +209,23 @@ class Production:
                     and cached < frames.SWIFT_HEADER.unpack_from(wire)[1], "invalid Swift cache hit")
         self.ready = self.child
         while True:
-            body = frames.recv_frame(channel, time.monotonic() + 60, poll, maximum=1024)
+            body = frames.recv_frame(channel, time.monotonic() + 60, poll, maximum=2048)
             if body[:1] == b"M":
                 metrics = _metrics(body[1:], cached)
                 break
+            stride = 4 + 8 * n_lp
             size = len(body) - frames.BLOCK.size
-            require(body[:1] in (b"P", b"D") and 0 <= size <= 32 and size % 4 == 0, "invalid supervisor block")
-            for token, in frames.LENGTH.iter_unpack(body[frames.BLOCK.size:]):
+            require(body[:1] in (b"P", b"D") and 0 <= size <= 8 * stride and size % stride == 0,
+                    "invalid supervisor block")
+            count = size // stride
+            ids_end = frames.BLOCK.size + 4 * count
+            ids = [t for t, in frames.LENGTH.iter_unpack(body[frames.BLOCK.size:ids_end])]
+            lps = list(frames.LP_ENTRY.iter_unpack(body[ids_end:])) if n_lp else None
+            for idx, token in enumerate(ids):
                 poll()
                 if not sent:
                     try:
-                        yield token
+                        yield (token, tuple(lps[idx * n_lp:(idx + 1) * n_lp])) if lps is not None else token
                     except GeneratorExit:
                         abandoned = True
 

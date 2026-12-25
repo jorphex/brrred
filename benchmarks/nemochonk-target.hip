@@ -30,7 +30,8 @@ struct Header {
     uint32_t count, limit;
     int64_t seed;
     float temperature, top_p;
-    uint16_t depth, top_k;
+    uint8_t depth, n_logprobs;
+    uint16_t top_k;
     float min_p;
 };
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && sizeof(Header) == 32);
@@ -71,7 +72,7 @@ bool prefix_eq(const std::vector<int> &a, const std::vector<int> &b, size_t n) {
 
 struct ProdRequest {
     std::vector<int> prompt;
-    int limit, depth, top_k;
+    int limit, depth, n_logprobs, top_k;
     int64_t seed;
     float temperature, top_p, min_p;
 };
@@ -84,12 +85,12 @@ ProdRequest parse_request(std::string_view body, int maximum) {
     control::require(maximum > 0 && maximum < max_context && h.limit && h.limit <= uint32_t(maximum) &&
                      h.count && h.count <= uint32_t(max_context) - h.limit && body.size() == 4 * size_t(h.count),
                      "NemoChonk request size");
-    control::require(h.depth <= 1 && h.seed >= -1 && h.seed <= UINT32_MAX &&
+    control::require(h.depth <= 1 && h.n_logprobs <= 21 && h.seed >= -1 && h.seed <= UINT32_MAX &&
                      h.temperature >= 0.01f && h.temperature <= 2.f &&
                      h.top_p >= 0.001f && h.top_p <= 1.f && h.top_k >= 1 && h.top_k <= 64 &&
                      h.min_p >= 0.f && h.min_p <= 1.f,
                      "NemoChonk sampling");
-    ProdRequest r{{}, int(h.limit), int(h.depth), int(h.top_k), h.seed, h.temperature, h.top_p, h.min_p};
+    ProdRequest r{{}, int(h.limit), int(h.depth), int(h.n_logprobs), int(h.top_k), h.seed, h.temperature, h.top_p, h.min_p};
     r.prompt.resize(h.count);
     std::memcpy(r.prompt.data(), body.data(), body.size());
     for (int id : r.prompt) control::require(id >= 0 && id < n_vocab, "NemoChonk prompt ID");
@@ -254,7 +255,7 @@ int run_production_impl(const std::string &model_path, const std::string &mtp_pa
                             : std::min(active_floor, cached);
         std::vector<int> generated;
         control::require(r.depth == 0 || engine.has_mtp(), "NemoChonk MTP unavailable");
-        const bool use_mtp = r.depth == 1;
+        const bool use_mtp = r.depth == 1 && r.n_logprobs == 0;
         std::mt19937 rng(r.seed >= 0 ? uint32_t(r.seed) : 0u);
         std::mt19937 *rng_ptr = r.seed >= 0 ? &rng : nullptr;
 
@@ -273,6 +274,7 @@ int run_production_impl(const std::string &model_path, const std::string &mtp_pa
             const int width = prefill ? std::min(prompt - pos, nemo_tile)
                                       : std::min(nemo_decode_batch, remaining);
             std::vector<int> drawn;
+            std::vector<std::pair<uint32_t, float>> lp_buf;
             if (prefill) {
                 if (!prepared) {
                     prepared = true;
@@ -346,7 +348,8 @@ int run_production_impl(const std::string &model_path, const std::string &mtp_pa
                 }
                 if (pos == prompt) {
                     engine.save_anchor();
-                    anchor = engine.project_row(last_n - 1, rng_ptr, r.temperature, r.top_p, r.top_k, r.min_p);
+                    anchor = engine.project_row(last_n - 1, rng_ptr, r.temperature, r.top_p, r.top_k, r.min_p,
+                                                r.n_logprobs, r.n_logprobs ? &lp_buf : nullptr);
                     last_h_row = 0;
                     drawn.push_back(anchor);
                 } else {
@@ -362,7 +365,8 @@ int run_production_impl(const std::string &model_path, const std::string &mtp_pa
                         engine.decode_mtp_round(anchor, last_h_row, drawn, width, accepted,
                                                 rng_ptr, r.temperature, r.top_p, r.top_k, r.min_p);
                     } else {
-                        anchor = engine.decode_one(anchor, rng_ptr, r.temperature, r.top_p, r.top_k, r.min_p);
+                        anchor = engine.decode_one(anchor, rng_ptr, r.temperature, r.top_p, r.top_k, r.min_p,
+                                                   r.n_logprobs, r.n_logprobs ? &lp_buf : nullptr);
                         last_h_row = 0;
                         drawn.push_back(anchor);
                     }
@@ -376,6 +380,12 @@ int run_production_impl(const std::string &model_path, const std::string &mtp_pa
                 const uint32_t u = uint32_t(id);
                 reply.append(reinterpret_cast<const char *>(&u), sizeof(u));
                 generated.push_back(id);
+            }
+            if (r.n_logprobs > 0) {
+                for (const auto &[lid, lval] : lp_buf) {
+                    reply.append(reinterpret_cast<const char *>(&lid), sizeof(lid));
+                    reply.append(reinterpret_cast<const char *>(&lval), sizeof(lval));
+                }
             }
             emitted += int(drawn.size());
             respond(reply);

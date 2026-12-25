@@ -15,9 +15,10 @@ CHECKPOINT_STEPS = (0, 4096, 8192)
 CACHE_SLOTS = (1, 2, 3, 4)
 SAMPLE_DEPTHS = (4, 5, 6, 7)
 LENGTH = Struct("<I")
+LP_ENTRY = Struct("<If")
 HEADER = Struct("<cIIqffII")
 SWIFT_HEADER = Struct("<cIIqffIf")
-NEMO_HEADER = Struct("<cIIqffHHf")
+NEMO_HEADER = Struct("<cIIqffBBHf")
 # The opening admission uses seven rows, then up to 31 groups of 14.
 SWIFT_FIRST, SWIFT_TILE = 441, 448
 NEMO_TILE = 8192
@@ -35,6 +36,7 @@ class Prompt:
     ids: tuple[int, ...]
     limit: int
     depth: int
+    n_logprobs: int = 0
 
     @property
     def prompt_tokens(self):
@@ -49,8 +51,9 @@ def encode(request, family="glimmer"):
         header = SWIFT_HEADER.pack(b"S", *fields, 6, row.get("presence_penalty", 0))
     elif family == "nemochonk":
         depth = row.get("depth", 0)
-        check(depth in (0, 1), "invalid NemoChonk depth")
-        header = NEMO_HEADER.pack(b"N", *fields, depth, row.get("top_k", 64), row.get("min_p", 0.0))
+        n_lp = row.get("n_logprobs", 0)
+        check(depth in (0, 1) and 0 <= n_lp <= 21, "invalid NemoChonk depth or logprobs")
+        header = NEMO_HEADER.pack(b"N", *fields, depth, n_lp, row.get("top_k", 64), row.get("min_p", 0.0))
     else:
         check(family == "glimmer", "invalid production family")
         header = HEADER.pack(b"R", *fields, row["depth"], row.get("top_k", 20))
@@ -92,7 +95,8 @@ def decode_swift(body, max_output):
 
 
 def decode_nemochonk(body, max_output):
-    n, limit, seed, temperature, p, depth, k, min_p = _unpack(body, max_output, NEMO_HEADER, b"N")
+    n, limit, seed, temperature, p, depth, n_lp, k, min_p = _unpack(body, max_output, NEMO_HEADER, b"N")
+    check(0 <= n_lp <= 21, "invalid NemoChonk logprobs count")
     if seed == -1:
         check(depth in (0, 1) and (temperature, p, k, min_p) == (1, _float(.95), 64, 0), "invalid greedy request")
     else:
@@ -100,7 +104,7 @@ def decode_nemochonk(body, max_output):
               and _float(.001) <= p <= 1 and 1 <= k <= 64 and 0 <= min_p <= 1, "invalid sampling request")
     ids = Struct(f"<{n}I").unpack_from(body, NEMO_HEADER.size)
     check(max(ids) < 262144, "invalid token ID")
-    return Prompt(ids, limit, depth)
+    return Prompt(ids, limit, depth, n_lp)
 
 
 def _transfer(channel, view, writing, deadline, poll):
@@ -199,10 +203,13 @@ class Progress:
         return min(self.prompt.depth + 1, self.prompt.limit - self.draws)
 
     def accept(self, body):
-        check(not self.done and BLOCK.size <= len(body) <= BLOCK.size + 32 and
-              (len(body) - BLOCK.size) % 4 == 0, "unexpected block size")
+        n_lp = getattr(self.prompt, "n_logprobs", 0)
+        stride = 4 + 8 * n_lp
+        size = len(body) - BLOCK.size
+        check(not self.done and 0 <= size <= 8 * stride and size % stride == 0, "unexpected block size")
+        count = size // stride
         tag, width, ns = BLOCK.unpack_from(body)
-        ids = tuple(i for i, in LENGTH.iter_unpack(body[BLOCK.size:]))
+        ids = tuple(i for i, in LENGTH.iter_unpack(body[BLOCK.size:BLOCK.size + 4 * count]))
         check(0 < ns <= 15_000_000_000 and all(i < self.vocab for i in ids) and
               not any(i in self.stops for i in ids[:-1]), "invalid block timing or draws")
         left = self.prompt.prompt_tokens - self.pos

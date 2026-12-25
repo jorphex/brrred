@@ -285,21 +285,33 @@ class ChatModel:
                 sampling["depth"] = self.depth
         elif nemochonk:
             json_schema = _response_schema(body) if self.production else None
+            continue_final = body.get("continue_final_message", False)
+            check(isinstance(continue_final, bool), "continue_final_message must be a boolean")
+            want_lp = body.get("logprobs", False)
+            check(isinstance(want_lp, bool), "logprobs must be a boolean")
+            top_lp = body.get("top_logprobs")
+            if top_lp is not None:
+                check(want_lp, "top_logprobs requires logprobs=true")
+                check(type(top_lp) is int and 0 <= top_lp <= 20, "top_logprobs must be 0 to 20")
+            n_lp = (1 + (top_lp or 0)) if want_lp else 0
+            render_kw = {"continue_final": True} if continue_final else {}
             if use_tools:
                 tools = body["tools"]
                 messages, schemas = _nemo_tools(messages, tools)
                 if body.get("tool_choice") == "none":
                     tools = schemas = None
-                ids = self.tokenizer.render(messages, effort, tools=tools, json_schema=json_schema)
+                ids = self.tokenizer.render(messages, effort, tools=tools, json_schema=json_schema, **render_kw)
             else:
-                ids = self.tokenizer.render(messages, effort, json_schema=json_schema) if lenient else (
+                ids = self.tokenizer.render(messages, effort, json_schema=json_schema, **render_kw) if lenient else (
                     self.tokenizer.chat(messages, effort=effort, extended=self.production, json_schema=json_schema))
             if lenient and len(ids) < WIDE_CONTEXT and len(ids) + limit > WIDE_CONTEXT:
                 limit = WIDE_CONTEXT - len(ids)
             check(len(ids) + limit <= WIDE_CONTEXT,
                   f"NemoChonk prompt plus output limit exceeds {WIDE_CONTEXT} tokens")
             if self.production:
-                sampling["depth"] = self.depth
+                sampling["depth"] = 0 if n_lp else self.depth
+                if n_lp:
+                    sampling["n_logprobs"] = n_lp
         else:
             json_schema = _response_schema(body) if self.production else None
             if json_schema is not None:
@@ -467,7 +479,23 @@ class ChatModel:
                     parts.append(self.tokenizer.decode(buf).decode("utf-8", errors="replace"))
                 return Delta(content="".join(parts), stop=stop)
 
-        for count, token in enumerate(ids, start=1):
+        def _fmt_lp(lp_entries):
+            if not lp_entries:
+                return None
+            tok_id, tok_lp = lp_entries[0]
+            raw_b = self.tokenizer.decode([tok_id])
+            top = []
+            for tid, tlp in lp_entries[1:]:
+                tb = self.tokenizer.decode([tid])
+                top.append({"token": tb.decode("utf-8", errors="replace"), "logprob": float(tlp), "bytes": list(tb)})
+            return {"token": raw_b.decode("utf-8", errors="replace"), "logprob": float(tok_lp),
+                    "bytes": list(raw_b), "top_logprobs": top}
+
+        for count, raw_item in enumerate(ids, start=1):
+            if isinstance(raw_item, tuple):
+                token, lp_entries = raw_item
+            else:
+                token, lp_entries = raw_item, None
             if invalid or stopped or count > request.limit or type(token) is not int or not 0 <= token < 262144:
                 invalid = True
                 continue
@@ -505,7 +533,7 @@ class ChatModel:
                 if thinking:
                     yield Delta(reasoning_content=r_dec.decode(raw, final=last), reasoning=True)
                 else:
-                    yield Delta(content=c_dec.decode(raw, final=last))
+                    yield Delta(content=c_dec.decode(raw, final=last), logprob=_fmt_lp(lp_entries))
             else:
                 yield Delta()
         if invalid:

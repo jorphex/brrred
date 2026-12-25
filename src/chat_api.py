@@ -24,6 +24,7 @@ class _Result(NamedTuple):
     usage: dict
     tool_calls: list[dict]
     timings: dict | None = None
+    logprobs: list[dict] | None = None
 
 
 def _error(status, message, code=None):
@@ -73,6 +74,7 @@ def _generate(model, request, job):
     count = reasoning = 0
     reason = None
     calls = []
+    lp_items = [] if getattr(request, "row", {}).get("n_logprobs") else None
     visible = invalid = False
     pending = ""
     production = getattr(model, "production", False)
@@ -87,13 +89,20 @@ def _generate(model, request, job):
             if token.content:
                 text, pending, matched = _split_stop(pending + token.content, request.stop)
                 if text:
-                    job.token({"content": text})
+                    ev = {"content": text}
+                    if token.logprob is not None:
+                        ev["_logprob"] = token.logprob
+                        if lp_items is not None:
+                            lp_items.append(token.logprob)
+                    job.token(ev)
                 if matched:
                     # Closing the token generator cancels and drains the private
                     # worker channel before the next queued request can start.
                     tokens.close()
                     reason = "tool_calls" if calls else "stop"
                     break
+            elif token.logprob is not None and lp_items is not None:
+                lp_items.append(token.logprob)
             if token.reasoning_content:
                 job.token({"reasoning_content": token.reasoning_content})
             if token.call:
@@ -146,15 +155,17 @@ def _generate(model, request, job):
                 "predicted_ms": round(pred_n * 1000 / tg, 2) if tg > 0 else 0.0,
                 "predicted_per_second": round(tg, 2),
             }
-    return _Result(reason or "length", usage, calls, timings)
+    return _Result(reason or "length", usage, calls, timings, lp_items)
 
 
 async def _stream(meta, first, output, include_usage):
     def event(data):
         return f"data: {json.dumps(data)}\n\n"
 
-    def chunk(delta, reason=None, extra=None):
+    def chunk(delta, reason=None, extra=None, logprobs=None):
         choice = {"index": 0, "delta": delta, "finish_reason": reason}
+        if logprobs is not None:
+            choice["logprobs"] = logprobs
         payload = {**meta, "choices": [choice]}
         if extra:
             payload.update(extra)
@@ -168,8 +179,9 @@ async def _stream(meta, first, output, include_usage):
     item = first
     streamed = False
     while isinstance(item, dict):
+        lp = item.pop("_logprob", None)
         streamed |= "tool_calls" in item
-        yield chunk(item)
+        yield chunk(item, logprobs={"content": [lp]} if lp is not None else None)
         item = await output.get()
     if isinstance(item, HTTPException):
         yield event(item.detail)
@@ -420,6 +432,8 @@ def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0
         if item.tool_calls:
             message["tool_calls"] = item.tool_calls
         choice = {"index": 0, "message": message, "finish_reason": item.reason}
+        if item.logprobs is not None:
+            choice["logprobs"] = {"content": item.logprobs}
         payload = {**meta, "object": "chat.completion", "choices": [choice], "usage": item.usage}
         if item.timings:
             payload["timings"] = item.timings

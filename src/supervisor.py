@@ -302,7 +302,7 @@ def serve_production(family, control, binary, model, draft, gpus, maximum, *,
                                     send_frame(parent, end, step_deadline)
                                     break
                                 send_frame(parent, b"G", step_deadline)
-                                block = recv_frame(parent, step_deadline, poll, maximum=45)
+                                block = recv_frame(parent, step_deadline, poll, maximum=2048)
                                 ids = state.accept(block)
                                 if generated is not None:
                                     generated.extend(ids)

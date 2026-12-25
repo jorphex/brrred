@@ -1230,15 +1230,37 @@ public:
     }
 
     int project_row(int row, std::mt19937 *rng = nullptr, float temperature = 1.f,
-                    float top_p = 0.95f, int top_k = 64, float min_p = 0.f) {
+                    float top_p = 0.95f, int top_k = 64, float min_p = 0.f,
+                    int n_logprobs = 0, std::vector<std::pair<uint32_t, float>> *lp_out = nullptr) {
         ScopedDevice d2(2);
+        int chosen = 0;
         if (!rng) {
-            return head->project_argmax(parts[2]->get_stream(), parts[2]->get_scratch().streams, row);
+            chosen = head->project_argmax(parts[2]->get_stream(), parts[2]->get_scratch().streams, row);
+        } else {
+            const int k = std::clamp(top_k > 0 ? top_k : 64, 1, 64);
+            Pick picks[64];
+            head->project_top_k(parts[2]->get_stream(), parts[2]->get_scratch().streams, row, k, picks);
+            chosen = sample_from_picks(picks, k, *rng, temperature, top_p, min_p);
         }
-        const int k = std::clamp(top_k > 0 ? top_k : 64, 1, 64);
-        Pick picks[64];
-        head->project_top_k(parts[2]->get_stream(), parts[2]->get_scratch().streams, row, k, picks);
-        return sample_from_picks(picks, k, *rng, temperature, top_p, min_p);
+        if (n_logprobs > 0 && lp_out) {
+            std::vector<float> logits;
+            read_logits(logits);
+            float max_v = -INFINITY;
+            for (float v : logits) if (v > max_v) max_v = v;
+            double sum_e = 0.0;
+            for (float v : logits) sum_e += std::exp(double(v - max_v));
+            const float logZ = max_v + float(std::log(sum_e));
+            lp_out->push_back({uint32_t(chosen), logits[chosen] - logZ});
+            const int n_top = n_logprobs - 1;
+            if (n_top > 0) {
+                std::vector<int> idx(logits.size());
+                std::iota(idx.begin(), idx.end(), 0);
+                std::partial_sort(idx.begin(), idx.begin() + n_top, idx.end(),
+                                  [&](int a, int b) { return logits[a] > logits[b] || (logits[a] == logits[b] && a < b); });
+                for (int i = 0; i < n_top; ++i) lp_out->push_back({uint32_t(idx[i]), logits[idx[i]] - logZ});
+            }
+        }
+        return chosen;
     }
 
     // Prefill a contiguous slice of count tokens (returns last tile width for project_row).
@@ -1420,9 +1442,10 @@ public:
     }
 
     int decode_one(int token, std::mt19937 *rng = nullptr, float temperature = 1.f,
-                   float top_p = 0.95f, int top_k = 64, float min_p = 0.f) {
+                   float top_p = 0.95f, int top_k = 64, float min_p = 0.f,
+                   int n_logprobs = 0, std::vector<std::pair<uint32_t, float>> *lp_out = nullptr) {
         forward_tile(&token, 1);
-        return project_row(0, rng, temperature, top_p, top_k, min_p);
+        return project_row(0, rng, temperature, top_p, top_k, min_p, n_logprobs, lp_out);
     }
 
     // Speculative 1-step MTP round: proposes draft from (tok0, head->norm_x[last_row]),

@@ -557,6 +557,7 @@ struct TpHead {
     Buffer<Activation> act{3 * (n_embd / 32)};
     Buffer<float> logits;
     Buffer<Pick> partials{256}, best{3}, topk{192}, topk_partials{3 * 16 * 64};
+    Buffer<LsePair> lse_partials{256}, lse_out{1};
 
     struct Graph {
         hipGraphExec_t exec{};
@@ -665,6 +666,13 @@ struct TpHead {
         if (capture) run_graph(g_topk[N - 1], s, streams_src, k, body);
         else body();
     }
+
+    void launch_logsumexp(const Stream &s) {
+        auto st = s.get();
+        tp_logsumexp_pass1<<<256, 256, 0, st>>>(logits.data(), v_cnt, lse_partials.data());
+        tp_logsumexp_pass2<<<1, 256, 0, st>>>(lse_partials.data(), lse_out.data());
+        engine::hip::check(hipGetLastError());
+    }
 };
 
 struct TpRank {
@@ -680,6 +688,7 @@ struct TpRank {
     uint32_t *h_base = nullptr;
     Pick *h_best = nullptr;
     Pick *h_topk = nullptr;
+    LsePair *h_lse = nullptr;
     hipEvent_t ev = nullptr, ev2 = nullptr;
     hipEvent_t ev_cb = nullptr, ev_cf = nullptr, ev_db = nullptr, ev_df = nullptr;
     struct Graph {
@@ -716,6 +725,7 @@ struct TpRank {
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_base), sizeof(uint32_t), hipHostMallocPortable));
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_best), 3 * sizeof(Pick), hipHostMallocPortable));
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_topk), 192 * sizeof(Pick), hipHostMallocPortable));
+        engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_lse), sizeof(LsePair), hipHostMallocPortable));
         engine::hip::check(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
         engine::hip::check(hipEventCreateWithFlags(&ev2, hipEventDisableTiming));
         engine::hip::check(hipEventCreateWithFlags(&ev_cb, hipEventDisableTiming));
@@ -741,6 +751,7 @@ struct TpRank {
         if (ev_cb) engine::hip::cleanup(hipEventDestroy(ev_cb));
         if (ev2) engine::hip::cleanup(hipEventDestroy(ev2));
         if (ev) engine::hip::cleanup(hipEventDestroy(ev));
+        if (h_lse) engine::hip::cleanup(hipHostFree(h_lse));
         if (h_topk) engine::hip::cleanup(hipHostFree(h_topk));
         if (h_best) engine::hip::cleanup(hipHostFree(h_best));
         if (h_pos) engine::hip::cleanup(hipHostFree(h_pos));
@@ -1482,7 +1493,48 @@ public:
     }
 
     int project_row(int row, std::mt19937 *rng = nullptr, float temperature = 1.f,
-                    float top_p = 0.95f, int top_k = 64, float min_p = 0.f) {
+                    float top_p = 0.95f, int top_k = 64, float min_p = 0.f,
+                    int n_logprobs = 0, std::vector<std::pair<uint32_t, float>> *lp_out = nullptr) {
+        if (n_logprobs > 0 && lp_out) {
+            const int k_samp = rng ? std::clamp(top_k > 0 ? top_k : 64, 1, 64) : 1;
+            const int k = std::clamp(std::max(k_samp, n_logprobs), 1, 64);
+            for (int r = 0; r < 3; ++r) {
+                ScopedDevice d(r);
+                const float *src = ranks[r]->scratch.streams.data() + size_t(row) * n_streams * n_embd;
+                ranks[r]->head->launch_topk<1>(ranks[r]->stream, src, k, row == 0);
+                ranks[r]->head->launch_logsumexp(ranks[r]->stream);
+                engine::hip::check(hipMemcpyAsync(ranks[r]->h_topk, ranks[r]->head->topk.data(),
+                                                  size_t(k) * sizeof(Pick), hipMemcpyDeviceToHost, ranks[r]->stream.get()));
+                engine::hip::check(hipMemcpyAsync(ranks[r]->h_lse, ranks[r]->head->lse_out.data(),
+                                                  sizeof(LsePair), hipMemcpyDeviceToHost, ranks[r]->stream.get()));
+            }
+            for (int r = 0; r < 3; ++r) { ScopedDevice d(r); ranks[r]->stream.sync(); }
+            const float m = std::max({ranks[0]->h_lse->max_v, ranks[1]->h_lse->max_v, ranks[2]->h_lse->max_v});
+            double sum_e = 0.0;
+            for (int r = 0; r < 3; ++r) sum_e += double(ranks[r]->h_lse->sum_e) * std::exp(double(ranks[r]->h_lse->max_v - m));
+            const float logZ = m + float(std::log(sum_e));
+            Pick all[192];
+            std::memcpy(all, ranks[0]->h_topk, size_t(k) * sizeof(Pick));
+            std::memcpy(all + k, ranks[1]->h_topk, size_t(k) * sizeof(Pick));
+            std::memcpy(all + 2 * k, ranks[2]->h_topk, size_t(k) * sizeof(Pick));
+            std::partial_sort(all, all + k, all + 3 * k, [](const Pick &a, const Pick &b) {
+                return a.value > b.value || (a.value == b.value && a.id < b.id);
+            });
+            int chosen = all[0].id;
+            float chosen_v = all[0].value;
+            if (rng) {
+                Pick samp_copy[64];
+                std::memcpy(samp_copy, all, size_t(k_samp) * sizeof(Pick));
+                chosen = NemoChonkEngine::sample_from_picks(samp_copy, k_samp, *rng, temperature, top_p, min_p);
+                for (int i = 0; i < k; ++i) {
+                    if (all[i].id == chosen) { chosen_v = all[i].value; break; }
+                }
+            }
+            lp_out->push_back({uint32_t(chosen), chosen_v - logZ});
+            const int n_top = n_logprobs - 1;
+            for (int i = 0; i < n_top; ++i) lp_out->push_back({uint32_t(all[i].id), all[i].value - logZ});
+            return chosen;
+        }
         int out[1]{};
         if (!rng) {
             project_argmax_n<1>(out, row);
@@ -1494,9 +1546,10 @@ public:
     }
 
     int decode_one(int token, std::mt19937 *rng = nullptr, float temperature = 1.f,
-                   float top_p = 0.95f, int top_k = 64, float min_p = 0.f) {
+                   float top_p = 0.95f, int top_k = 64, float min_p = 0.f,
+                   int n_logprobs = 0, std::vector<std::pair<uint32_t, float>> *lp_out = nullptr) {
         forward_tile(&token, 1);
-        return project_row(0, rng, temperature, top_p, top_k, min_p);
+        return project_row(0, rng, temperature, top_p, top_k, min_p, n_logprobs, lp_out);
     }
 
     // Copy GPU 2's TpHead::norm_x into mtp_head_scratch->norm_x for MtpHead::propose.

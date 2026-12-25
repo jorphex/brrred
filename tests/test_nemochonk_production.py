@@ -381,6 +381,58 @@ class NemoChonkProductionTest(unittest.TestCase):
         model.prepare({"messages": msg})
         self.assertEqual(seen, ["low", "max", "low", "high"])
 
+    def test_continue_final_message_and_logprobs_wire_and_deltas(self):
+        from src.models.glimmer.frames import LP_ENTRY
+        from src.models.nemochonk.chat import END_INST, INST, NemoChonkTokenizer
+
+        # Test NemoChonkTokenizer.render continue_final without full GGUF
+        tok = object.__new__(NemoChonkTokenizer)
+        tok.encode = lambda text, special=False: [1000] if text else []
+        ids_empty = tok.render(
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "content": ""}],
+            effort="low", continue_final=True,
+        )
+        self.assertEqual(ids_empty[-3:], [END_INST, THINK, END_THINK])
+        self.assertNotIn(EOS, ids_empty)
+        ids_prefill = tok.render(
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "{"}],
+            effort="low", continue_final=True,
+        )
+        self.assertEqual(ids_prefill[-4:], [END_INST, THINK, END_THINK, 1000])
+        with self.assertRaises(ValueError):
+            tok.render([{"role": "user", "content": "hi"}], effort="low", continue_final=True)
+
+        # Test logprobs frame round-trip + NemoChonkProgress + OpenAI delta formatting
+        model = ChatModel("nemochonk", _FakeNemoTokenizer(), depth=1)
+        model.production = True
+        req = model.prepare({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0, "logprobs": True, "top_logprobs": 2, "max_completion_tokens": 4,
+        })
+        self.assertEqual(req.row["n_logprobs"], 3)
+        self.assertEqual(req.row["depth"], 0)
+        wire = encode(req, "nemochonk")
+        prompt = decode_nemochonk(wire, 16384)
+        self.assertEqual(prompt.n_logprobs, 3)
+
+        prog = NemoChonkProgress(prompt)
+        lp_bytes = LP_ENTRY.pack(1002, -0.1) + LP_ENTRY.pack(1002, -0.1) + LP_ENTRY.pack(1000, -2.5)
+        block = BLOCK.pack(b"P", prompt.prompt_tokens, 500_000) + LENGTH.pack(1002) + lp_bytes
+        self.assertEqual(prog.accept(block), (1002,))
+
+        deltas = list(model.pieces(req, [(1002, ((1002, -0.1), (1002, -0.1), (1000, -2.5))), EOS]))
+        self.assertEqual(deltas[0].content, "42")
+        self.assertEqual(deltas[0].logprob["token"], "42")
+        self.assertAlmostEqual(deltas[0].logprob["logprob"], -0.1, places=5)
+        self.assertEqual(len(deltas[0].logprob["top_logprobs"]), 2)
+        self.assertEqual(deltas[0].logprob["top_logprobs"][1]["token"], "plan")
+
+        with self.assertRaises(ValueError):
+            model.prepare({"messages": [{"role": "user", "content": "hi"}], "top_logprobs": 5})
+        with self.assertRaises(ValueError):
+            model.prepare({"messages": [{"role": "user", "content": "hi"}], "logprobs": True, "top_logprobs": 25})
+        _ = INST
+
 
 if __name__ == "__main__":
     unittest.main()

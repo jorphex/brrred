@@ -21,6 +21,7 @@ class Delta:
     reasoning: bool = False
     call: tuple[str, str] | None = None
     stop: bool = False
+    logprob: dict | None = None
 
 
 def _draws(stream, limit):
