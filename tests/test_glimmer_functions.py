@@ -148,11 +148,15 @@ class FunctionTest(unittest.TestCase):
                      ARGS | {"scale": float("nan")}, ARGS | {"extra": None}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 validate_arguments(SCHEMA, args)
-        for args in (ARGS, "{", '{"city":"a","city":"b"}', '{"city":"x","scale":1e999}', '["city"]', "{}",
+        for args in (ARGS, "{", '{"city":"a","city":"b"}', '{"city":"x","scale":1e999}', '["city"]',
                      '{"city":"</atem:parameter>"}'):
             bad = CALL | {"function": {"name": "weather", "arguments": args}}
             with self.subTest(args=args), self.assertRaises(ValueError):
                 prepare_tools([USER, ASSISTANT | {"tool_calls": [bad]}, WEATHER_RESULT], TOOLS)
+        # Historical tool calls with schema mismatches (e.g. failed prior attempts) remain replayable.
+        for args in ("{}", '{"city":42,"extra":true}'):
+            prior = CALL | {"function": {"name": "weather", "arguments": args}}
+            prepare_tools([USER, ASSISTANT | {"tool_calls": [prior]}, WEATHER_RESULT], TOOLS)
 
     def test_repeated_function(self):
         other = CALL | {"id": "call_b", "function": {"name": "weather", "arguments": '{"city":"Oslo"}'}}

@@ -180,9 +180,10 @@ def _call(call, schemas):
           and fn["name"] in schemas and isinstance(fn["arguments"], str), "invalid or unknown function call")
     try:
         args = json.loads(fn["arguments"], object_pairs_hook=_unique)
+        _check_json(args)
+        check(isinstance(args, dict) and all(map(_named, args)), "expected JSON object function arguments")
     except (ValueError, RecursionError):
         raise ValueError("expected JSON function arguments with unique keys") from None
-    validate_arguments(schemas[fn["name"]], args)
     return call | {"function": fn | {"arguments": args}}
 
 
