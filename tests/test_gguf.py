@@ -6,7 +6,6 @@ import unittest
 import numpy as np
 from tiny import metadata, pack, tiny
 
-from benchmarks.headers import inspect
 from src.core.gguf import GGUF, MAX_BYTES, Reader, read_shards
 from src.models.qwen4.layout import Layout
 
@@ -28,19 +27,20 @@ class FixtureTests(unittest.TestCase):
         with self.path.open("wb") as f:
             f.write(header)
             f.truncate(len(header)+size)
-        report = inspect(self.path)
-        self.assertEqual(report["architecture"], "qwen4exp")
-        self.assertEqual(report["parameters"]["ple.layers"], (0,))
-        self.assertEqual(report["tensors"]["x"]["size"], size)
+        meta, tensors = read_shards(self.path, headers_only=True)
+        self.assertEqual(meta["general.architecture"], "qwen4exp")
+        self.assertEqual(meta["qwen4exp.ple.layers"], (0,))
+        self.assertEqual(tensors["x"].size, size)
         with self.assertRaisesRegex(ValueError, "small regular"):
             GGUF(self.path)
         self.path.write_bytes(header)
         with self.assertRaisesRegex(ValueError, "truncated tensor"):
-            inspect(self.path)
+            read_shards(self.path, headers_only=True)
 
     def test_bf16_is_directory_only(self):
         self.path.write_bytes(pack(metadata(), {"k": ((2, 3), 30, bytes(12))}))
-        self.assertEqual(inspect(self.path)["tensors"]["k"]["size"], 12)
+        _, tensors = read_shards(self.path, headers_only=True)
+        self.assertEqual(tensors["k"].size, 12)
         with self.assertRaisesRegex(ValueError, "unsupported type 30"):
             GGUF(self.path)
 

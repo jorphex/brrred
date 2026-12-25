@@ -25,8 +25,7 @@ def field(value, key):
         return 7, struct.pack("<?", value)
     if isinstance(value, float):
         return 6, struct.pack("<f", value)
-    if key in ("tokenizer.ggml.token_type", "split.tensors.count",
-               "deepseek41.attention.indexer.candidate_source_layer"):
+    if key in ("tokenizer.ggml.token_type", "split.tensors.count"):
         return 5, struct.pack("<i", value)
     if key.endswith(("head_offsets", "head_vocab_sizes", "layer_multipliers")):
         return 10, struct.pack("<Q", value)

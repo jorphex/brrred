@@ -1,9 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
 project(brrred LANGUAGES CXX)
 
-add_library(engine STATIC src/core/gguf.cpp src/core/cpu.cpp src/kernels/iq.cpp
-    src/models/qwen4/layout.cpp src/models/qwen4/cpu.cpp src/models/qwen4/dflash.cpp
-    src/models/deepseek/layout.cpp src/models/deepseek/cpu.cpp)
+add_library(engine STATIC src/core/gguf.cpp src/core/cpu.cpp
+    src/models/qwen4/layout.cpp src/models/qwen4/cpu.cpp src/models/qwen4/dflash.cpp)
 target_compile_features(engine PUBLIC cxx_std_20)
 target_include_directories(engine PUBLIC src)
 target_compile_options(engine PRIVATE -Wall -Wextra -ffp-contract=off)
@@ -22,10 +21,6 @@ if(BUILD_TESTING)
         -s "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     set_tests_properties(reference PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         ENVIRONMENT "OPENBLAS_NUM_THREADS=1;OMP_NUM_THREADS=1" TIMEOUT 60)
-    add_executable(test-iq tests/test_iq.cpp)
-    target_link_libraries(test-iq PRIVATE engine)
-    target_compile_options(test-iq PRIVATE -Wall -Wextra)
-    add_test(NAME iq COMMAND test-iq)
     add_executable(test-glimmer tests/test_glimmer.cpp)
     add_executable(test-glimmer-long tests/test_glimmer_long.cpp)
     foreach(test IN ITEMS test-glimmer test-glimmer-long)
@@ -89,9 +84,6 @@ if(ENGINE_BUILD_HIP)
     # Pin the arithmetic used by the Swift HIP reference. Keep the reduction order.
     set_source_files_properties(src/hip/moe.hip src/hip/layers.hip src/hip/indexer.hip PROPERTIES COMPILE_OPTIONS
         "-funsafe-math-optimizations;-fno-associative-math;-fno-math-errno;-fno-rounding-math;-fsigned-zeros;-fgpu-approx-transcendentals")
-    add_executable(engine-swift-replay benchmarks/swift-replay.hip)
-    target_link_libraries(engine-swift-replay PRIVATE engine-swift)
-    target_compile_options(engine-swift-replay PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
     add_executable(engine-swift-target benchmarks/swift-target.hip)
     target_link_libraries(engine-swift-target PRIVATE engine-swift)
     target_compile_options(engine-swift-target PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
@@ -101,7 +93,7 @@ if(ENGINE_BUILD_HIP)
     add_executable(engine-qwen3-embed benchmarks/qwen3-embed-target.hip)
     target_include_directories(engine-qwen3-embed PRIVATE src)
     target_compile_options(engine-qwen3-embed PRIVATE -Wall -Wextra -Werror -ffp-contract=off)
-    set_target_properties(engine-swift engine-swift-replay engine-swift-target engine-nemochonk-target engine-qwen3-embed PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED YES)
+    set_target_properties(engine-swift engine-swift-target engine-nemochonk-target engine-qwen3-embed PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED YES)
     # Preserve the paired kernel ISA without changing the other kernels.
     set_source_files_properties(benchmarks/glimmer-pair.hip PROPERTIES COMPILE_OPTIONS "-fno-offload-lto")
     foreach(model IN ITEMS engine-glimmer-target engine-glimmer-serve engine-glimmer-long)

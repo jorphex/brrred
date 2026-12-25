@@ -225,23 +225,14 @@ DEFAULT_SUPERVISOR = Path(__file__).resolve().parent / "supervisor.py"
 _BDF_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
 
 
-def _check_gpus(gpus, resident, mirror, mirror_three, swift_production, nemochonk_production=False, *, portable=False):
+def _check_gpus(gpus, resident, mirror, mirror_three, swift_production, nemochonk_production=False):
     if gpus is not None:
         check(resident or swift_production or nemochonk_production,
               "--gpus requires --resident or production Swift/NemoChonk")
-        if portable:
-            names = [n.strip().lower() for n in gpus.split(",") if n.strip()]
-            want = 3 if (mirror_three or nemochonk_production) else 2 if (mirror or swift_production) else 1
-            check(len(names) == want and len(set(names)) == want and all(_BDF_RE.fullmatch(n) for n in names),
-                  f"--gpus: expected {want} distinct PCI BDF(s)")
-            return
-        try:
-            from src.hip.guard import selection
-
-            selection(gpus, mirror=mirror or mirror_three or swift_production or nemochonk_production,
-                      triple=mirror_three or nemochonk_production)
-        except RuntimeError as exc:
-            raise ValueError(f"--gpus: {exc}") from exc
+        names = [n.strip().lower() for n in gpus.split(",") if n.strip()]
+        want = 3 if (mirror_three or nemochonk_production) else 2 if (mirror or swift_production) else 1
+        check(len(names) == want and len(set(names)) == want and all(_BDF_RE.fullmatch(n) for n in names),
+              f"--gpus: expected {want} distinct PCI BDF(s)")
 
 
 class SupervisedModel(ChatModel):
@@ -294,8 +285,7 @@ class SupervisedModel(ChatModel):
               "mirror requires cached 32- or 128-row Glimmer with draft")
         check(not mirror_three or (reuse_prefix and prefill_chunk == 32 and draft),
               "three-card mirror requires cached 32-row Glimmer with draft")
-        _check_gpus(gpus, resident, mirror, mirror_three, swift_production, nemochonk_production,
-                    portable=supervisor.name == "supervisor.py")
+        _check_gpus(gpus, resident, mirror, mirror_three, swift_production, nemochonk_production)
         self.prefill_chunk = 14 if family == "swift" and prefill_chunk is None else prefill_chunk
         for exe in (supervisor, binary):
             check(exe.is_file() and os.access(exe, os.X_OK), "expected executable supervisor and binary")
@@ -565,8 +555,7 @@ def main(argv=None):
     if args.mirror_three and not (args.reuse_prefix and args.prefill_chunk == 32 and args.draft):
         parser.error("--mirror-three requires --reuse-prefix, --prefill-chunk 32 and --draft")
     try:
-        _check_gpus(gpus, args.resident, args.mirror, args.mirror_three, swift_production, nemochonk_production,
-                    portable=args.supervisor.name == "supervisor.py")
+        _check_gpus(gpus, args.resident, args.mirror, args.mirror_three, swift_production, nemochonk_production)
     except ValueError as exc:
         parser.error(str(exc))
     key = os.environ.pop("ENGINE_API_KEY", "")

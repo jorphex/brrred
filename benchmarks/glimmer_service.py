@@ -5,7 +5,6 @@ from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import socket
 import threading
@@ -15,8 +14,8 @@ import httpx
 import uvicorn
 
 from src.chat_api import create_app
-from src.hip.guard import require
 from src.serve import SupervisedModel
+from src.supervisor import require
 
 
 ENGINE = Path(__file__).resolve().parents[1]
@@ -170,10 +169,8 @@ def main():
     parser.add_argument("--gpus", required=True)
     parser.add_argument("--soak", action="store_true", help="add six idle intervals totaling over 15 minutes")
     args = parser.parse_args()
-    if not re.fullmatch("[0-9a-f]{64}", os.getenv("ENGINE_GLIMMER_SHA256", "")):
-        parser.error("set ENGINE_GLIMMER_SHA256 to the approved binary digest")
     os.environ.pop("ENGINE_API_KEY", None)
-    model = SupervisedModel("glimmer", ENGINE / "src/glimmer_supervisor.py", args.binary.absolute(),
+    model = SupervisedModel("glimmer", ENGINE / "src/supervisor.py", args.binary.absolute(),
                             TARGET, TARGET.with_name("dflash-" + TARGET.name), production=True, gpus=args.gpus)
     with closing(model), loopback(model) as client:
         exercise(client, model, args.soak)

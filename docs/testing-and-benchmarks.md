@@ -11,7 +11,7 @@ This script does not require GPUs or model weight files.
 python3 -B benchmarks/check.py
 ```
 
-The script runs `ruff` on all Python sources, builds the CPU CMake targets in a temporary directory, and executes all 14 CTest targets.
+The script runs `ruff` on all Python sources, builds the CPU CMake targets in a temporary directory, and executes all 13 CTest targets.
 
 To run the Python unit test suite with `pytest`, run the following command.
 
@@ -59,7 +59,7 @@ cmake --build build-cpu -j8
 ctest --test-dir build-cpu --output-on-failure -R nemochonk-mxfp4
 ```
 
-Replace `nemochonk-mxfp4` with any CTest name: `reference`, `iq`, `glimmer-q4`, `glimmer-long`, `glimmer-frames`, `q8-indexing`, `q8-verify`, `swift-moe`, `swift-index`, `swift-ple`, `swift-selection`, `probe-options`, or `native`.
+Replace `nemochonk-mxfp4` with any CTest name: `reference`, `glimmer-q4`, `glimmer-long`, `glimmer-frames`, `q8-indexing`, `q8-verify`, `swift-moe`, `swift-index`, `swift-ple`, `swift-selection`, `probe-options`, or `native`.
 
 ## Inspect compiled GPU assembly without running on a GPU
 

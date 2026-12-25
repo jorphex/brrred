@@ -1,5 +1,4 @@
 #include "models/qwen4/dflash.hpp"
-#include "models/deepseek/cpu.hpp"
 
 #include <type_traits>
 
@@ -271,12 +270,6 @@ int main(int argc, char **argv) {
             std::cout << "\neos " << (size_t(output.back()) == tokenizer.eos) << '\n';
             return std::cout ? 0 : 1;
         };
-        if (file.get<std::string>("general.architecture") == "deepseek41") {
-            require(!draft_path, "DeepSeek does not support a Qwen4 drafter");
-            const deepseek::Model model(std::move(file));
-            deepseek::Session session(model, sink);
-            return generate(session, model.context);
-        }
         const qwen4::Model model(std::move(file));
         std::optional<qwen4::Draft> draft;
         if (draft_path) draft.emplace(model, *draft_path);

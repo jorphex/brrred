@@ -1,6 +1,5 @@
 """Independent malformed-file tests for the C++ reader."""
 
-import json
 from pathlib import Path
 import struct
 import subprocess
@@ -8,7 +7,6 @@ import sys
 import tempfile
 
 from tiny import draft_parts, pack, tiny_parts
-from tiny_deepseek import parts as deepseek_parts
 from src.core.gguf import GGUF
 from src.models.qwen4.layout import Layout
 
@@ -57,123 +55,8 @@ def assisted(path, draft, q8):
             raise AssertionError(run)
 
 
-def deepseek(path):
-    def reject(error, *args):
-        run = subprocess.run([sys.argv[2], path, "[", *args], capture_output=True)
-        if run.returncode != 1 or error not in run.stderr or run.stdout:
-            raise AssertionError(run)
-
-    for q8 in (False, True):
-        meta, tensors = deepseek_parts(q8)
-        path.write_bytes(pack(meta, tensors))
-        subprocess.run([sys.argv[1], path, "deepseek"], check=True)
-        prompt, ids = ("[", "217 142 119 150 262") if q8 else ("'", "146 63 179 7 19 169 14 199 108 261 165 262")
-        output = subprocess.check_output([sys.argv[2], path, prompt, "--seed", "42"], text=True)
-        if output.splitlines()[1] != "output " + ids or output.splitlines()[-1] != "eos 1":
-            raise AssertionError(output)
-        report = json.loads(subprocess.check_output([
-            sys.executable, "-B", "-m", "benchmarks.deepseek", sys.argv[2], path, "0123456789",
-            "--profile", "3", "--slots", "4", "--batch", "4", "--costs", "1", "4", "3"]))
-        if report["budget_bytes"] != 20*(3264 if q8 else 12288) or report["prefill_positions"] != 7:
-            raise AssertionError(report)
-        for phase, stats in report["phases"].items():
-            for totals in stats.values():
-                picks = totals["resident"] + totals["staged"] + totals["cpu"]
-                if picks != 30*report[phase+"_positions"]:
-                    raise AssertionError(report)
-        long_run = json.loads(subprocess.check_output([
-            sys.executable, "-B", "-m", "benchmarks.deepseek", sys.argv[2], path, "café 東京 🎹",
-            "--tokens", "40", "--profile", "8", "--slots", "4", "--batch", "8", "--costs", "1", "4", "3"]))
-        if (long_run["prefill_positions"], long_run["decode_positions"]) != (9, 39):
-            raise AssertionError(long_run)
-        multi = json.loads(subprocess.check_output([
-            sys.executable, "-B", "-m", "benchmarks.deepseek", sys.argv[2], path, "0123456789",
-            "--buffers", "1", "1", "0", "--joint", "--profile", "3",
-            "--budgets", "30000", "20000", "10000", "--pcie", "512", "2",
-            "--batch", "4", "--costs", "1", "4", "3"]))
-        size = report["expert_bytes"]
-        for policy in ("fixed", "pcie"):
-            joint = multi["joint"][policy]
-            if joint["used_bytes"] != [b//size*size for b in multi["budgets"]]:
-                raise AssertionError(joint)
-            if joint["ticks"] != sum(t["ticks"] for t in joint["phases"].values()):
-                raise AssertionError(joint)
-            for phase, totals in joint["phases"].items():
-                if sum(totals["device_picks"])+totals["cpu"] != 30*multi[phase+"_positions"]:
-                    raise AssertionError(totals)
-                if policy == "fixed" and totals["fill_bytes"]:
-                    raise AssertionError(totals)
-        picks = 30*multi["decode_positions"]
-        for method in ("recent", "frequency", "transition"):
-            if not 0 <= multi["forecast_hits"][method] <= picks:
-                raise AssertionError(multi["forecast_hits"])
-        for method in ("frequency", "transition"):
-            stats = multi["prediction"][method]
-            if sum(stats["device_picks"])+stats["cpu"] != picks:
-                raise AssertionError(stats)
-            overlap = multi["overlap"][method]
-            if (sum(overlap["device_picks"])+overlap["cpu"] != picks or
-                    overlap["weight_bytes"] != overlap["fill_bytes"]+size*overlap["prefetches"] or
-                    overlap["serialized_ticks"] != overlap["ticks"]+multi["costs"]["load"]*overlap["prefetches"]):
-                raise AssertionError(overlap)
-        buffered = multi["buffered"]
-        if (buffered["buffer_bytes"] != [size, size, 0] or
-                buffered["used_bytes"] != [b//size*size for b in multi["budgets"]]):
-            raise AssertionError(buffered)
-        for method in ("frequency", "transition"):
-            stats = buffered["overlap"][method]
-            if stats["victim_hits"] or sum(stats["device_picks"])+stats["cpu"] != picks:
-                raise AssertionError(stats)
-        switched = multi["balanced_to_local"]["pcie"]
-        local = multi["placements"]["local"]["phases"]
-        balanced = multi["placements"]["balanced"]["phases"]
-        reloads = sum(switched["reloads"])
-        move = reloads*max(3, (size+511)//512) + (2 if reloads else 0)
-        expected = balanced["prefill"]["pcie"]["ticks"]+move+local["decode"]["pcie"]["ticks"]
-        if switched["ticks"] != expected or switched["reload_bytes"] != reloads*size:
-            raise AssertionError(switched)
-        for layout in multi["placements"].values():
-            if layout["used_bytes"] != [b//size*size for b in (30000, 20000, 10000)]:
-                raise AssertionError(layout)
-            for phase, stats in layout["phases"].items():
-                for totals in stats.values():
-                    if sum(totals["device_picks"])+totals["cpu"] != 30*report[phase+"_positions"]:
-                        raise AssertionError(totals)
-        reject(b"drafter", "--drafter", path)
-        reject(b"context", "--tokens", "64")
-
-    for changes in ({"attention.kv_source_layers": (1, 4)}, {"expert_weights_norm": 1}, {"unknown": 1}):
-        path.write_bytes(pack(meta | {"deepseek41."+k: v for k, v in changes.items()}, tensors))
-        reject(b"DeepSeek")
-    for changes in ({"blk.1.engram_gate.weight": ((4, 32), 8, bytes(4*34))},
-                    {"output_norm.weight": ((32,), 1, bytes(64))},
-                    {"blk.3.indexer.attn_k.weight": ((16, 64), 8, bytes(32*34))},
-                    {"extra": tensors["output.weight"]}):
-        path.write_bytes(pack(meta, tensors | changes))
-        reject(b"tensor" if "output_norm.weight" not in changes else b"type")
-
-    meta, tensors = deepseek_parts(mixed=True)
-    path.write_bytes(pack(meta, tensors))
-    subprocess.run([sys.argv[1], path, "deepseek"], check=True)
-    out = subprocess.check_output([sys.argv[2], path, "B", "--seed", "42"], text=True)
-    if out.splitlines()[1] != "output 25 150 89 86 15 82 155 262" or out.splitlines()[-1] != "eos 1":
-        raise AssertionError(out)
-    name = "blk.1.ffn_down_exps.weight"
-    path.write_bytes(pack(meta, tensors | {name: tensors["blk.0.ffn_down_exps.weight"]}))
-    reject(b"invalid tensor")
-    for kind, size, scale in ((19, 50, 0), (16, 66, 0), (14, 210, 208)):
-        path.write_bytes(pack(meta, {name: ((1, 255), kind, bytes(size))}))
-        reject(b"unsupported tensor format")
-        path.write_bytes(pack(meta, {name: ((1, 256), kind, bytes(size-1))}))
-        reject(b"truncated tensor")
-        data = bytes(scale)+struct.pack("<e", float("nan"))+bytes(size-scale-2)
-        path.write_bytes(pack(meta, {name: ((1, 256), kind, data)}))
-        reject(b"bad expert scale")
-
-
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
-    deepseek(root / "deepseek.gguf")
     first = root / "fixture-00001-of-00002.gguf"
     second = root / "fixture-00002-of-00002.gguf"
     meta = {"split.no": 0, "split.count": 2, "split.tensors.count": 3}

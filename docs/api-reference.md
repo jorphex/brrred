@@ -104,7 +104,7 @@ Run `python3 -B -m src.serve <family> <model> [flags]`.
 | `--mirror-three` | Glimmer | Mirrors 18 layers per peer across two peer GPUs. |
 | `--prefill-chunk INT` | Glimmer, Swift | Prefill tile size (`14` or `28` for Swift, `32` or `128` for Glimmer). |
 | `--swift-context INT` | Swift | Non-production total context size (`4096`, `8192`, `16384`, or `32768`). |
-| `--resident` | Glimmer | Legacy resident mode using `src/glimmer_supervisor.py`. |
+| `--resident` | Glimmer | Legacy resident mode (requires a custom `--supervisor`). |
 | `--reuse-prefix` | Glimmer | Reuses complete prompt blocks in legacy resident mode. |
 
 ## Embeddings server (`src.embed_serve`)

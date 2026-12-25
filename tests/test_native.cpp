@@ -1,11 +1,9 @@
 #include "core/cpu.hpp"
-#include "models/deepseek/cpu.hpp"
-
-#include <cstring>
 #include "models/qwen4/dflash.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <sstream>
@@ -17,8 +15,6 @@ static_assert(!std::is_constructible_v<qwen4::Session, qwen4::Model &&>);
 
 static_assert(!std::is_constructible_v<qwen4::Session, qwen4::Draft &&>);
 static_assert(!std::is_constructible_v<qwen4::Draft, qwen4::Model &&, const char *>);
-
-static_assert(!std::is_constructible_v<deepseek::Session, deepseek::Model &&>);
 
 static void check_quantize() {
     float row[32]{};
@@ -89,35 +85,6 @@ static void check_dots() {
         project_batch(t, std::span(packed).first(5), batch);
         throw std::runtime_error("accepted partial Q8_0 input");
     } catch (const std::invalid_argument &) {}
-}
-
-static void check_deepseek(const char *path) {
-    const deepseek::Model model{File(path)};
-    deepseek::Session full(model), split(model);
-    const int prompt[] = {261, 259, 220, 64, 65, 66, 172, 253, 236, 117, 262, 4, 5, 6};
-    full.prefill(prompt);
-    split.prefill(std::span(prompt).first(9));
-    auto retry = split.snapshot();
-    auto branch = split.snapshot();
-    branch.prefill(std::span(prompt).first(3));
-    split.prefill(std::span(prompt).subspan(9));
-    const int invalid[] = {7, -1};
-    try {
-        retry.prefill(invalid);
-        throw std::runtime_error("invalid DeepSeek input accepted");
-    } catch (const std::invalid_argument &) {}
-    require(retry.position() == 9, "invalid prefill advanced DeepSeek");
-    retry.prefill(std::span(prompt).subspan(9));
-    for (const auto *session : {&split, &retry})
-        require(!std::memcmp(full.logits().data(), session->logits().data(), full.logits().size_bytes()),
-                "DeepSeek replay differs");
-    branch.prefill(std::vector<int>(model.context-branch.position(), 1));
-    try {
-        branch.prefill(std::span(prompt).first(1));
-        throw std::runtime_error("DeepSeek overflow accepted");
-    } catch (const std::invalid_argument &) {}
-    require(branch.position() == model.context && split.position() == std::size(prompt),
-            "wrong DeepSeek history");
 }
 
 static void check_draft(const char *target, const char *path) {
@@ -253,10 +220,6 @@ int main(int argc, char **argv) {
     try {
         if (argc == 4 && std::string_view(argv[2]) == "draft") {
             check_draft(argv[1], argv[3]);
-            return 0;
-        }
-        if (argc == 3 && std::string_view(argv[2]) == "deepseek") {
-            check_deepseek(argv[1]);
             return 0;
         }
         if (argc == 3 && std::string_view(argv[2]) == "model") {

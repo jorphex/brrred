@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock
 
 from src.chat_model import ChatRequest
-from src.glimmer_supervisor import operation
+from src.supervisor import _receive_op as operation
 from src.hip.chat import END
 from src.models.glimmer import frames
 from src.models.glimmer.client import Production

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "../kernels/q8.hpp"
-#include "../kernels/iq_blocks.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -28,7 +27,6 @@ struct Tensor {
     Numbers dims; // GGUF order, fastest dimension first
     std::vector<float> values;
     std::vector<Q8Block> blocks;
-    std::variant<std::monostate, std::vector<iq::Q6K>, std::vector<iq::IQ2XXS>, std::vector<iq::IQ1S>> expert;
 
     const float *data() const {
         require(kind <= 1, "expected floating point tensor");

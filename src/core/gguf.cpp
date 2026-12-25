@@ -94,19 +94,9 @@ struct Record {
     Numbers dims;
 };
 
-template<class Block>
-void load_expert(Tensor &t, const Record &r, const char *data) {
-    auto &blocks = t.expert.emplace<std::vector<Block>>(r.elements/256);
-    std::memcpy(blocks.data(), data, blocks.size()*sizeof(Block));
-    for (const auto &block : blocks) require(std::isfinite(float(block.scale)), "bad expert scale");
-}
-
 void load(Tensor &t, const Record &r, const char *data) {
     t.kind = r.kind;
     t.dims = r.dims;
-    if (r.kind == 14) return load_expert<iq::Q6K>(t, r, data);
-    if (r.kind == 16) return load_expert<iq::IQ2XXS>(t, r, data);
-    if (r.kind == 19) return load_expert<iq::IQ1S>(t, r, data);
     if (r.kind == 8) {
         t.blocks.resize(r.elements / 32);
         std::memcpy(t.blocks.data(), data, t.blocks.size() * sizeof(Q8Block));
@@ -193,8 +183,7 @@ File::File(const std::filesystem::path &first) {
             elements -= entry.elements;
             entry.kind = r.read<uint32_t>();
             require(entry.kind == 0 || entry.kind == 1 ||
-                    (entry.kind == 8 && entry.dims[0] % 32 == 0) ||
-                    ((entry.kind == 14 || entry.kind == 16 || entry.kind == 19) && entry.dims[0] % 256 == 0), "unsupported tensor format");
+                    (entry.kind == 8 && entry.dims[0] % 32 == 0), "unsupported tensor format");
             entry.offset = r.read<uint64_t>();
         }
         auto base = (r.pos + align - 1) & ~(align - 1);
@@ -203,9 +192,6 @@ File::File(const std::filesystem::path &first) {
         for (auto &entry : records) {
             uint64_t length = entry.elements*(entry.kind == 0 ? 4 : 2);
             if (entry.kind == 8) length = (entry.elements/32)*sizeof(Q8Block);
-            if (entry.kind == 14) length = (entry.elements/256)*sizeof(iq::Q6K);
-            if (entry.kind == 16) length = (entry.elements/256)*sizeof(iq::IQ2XXS);
-            if (entry.kind == 19) length = (entry.elements/256)*sizeof(iq::IQ1S);
             require(entry.offset % align == 0 && entry.offset >= end && base <= size &&
                     entry.offset <= size - base && length <= size - base - entry.offset,
                     "misaligned, overlapping or truncated tensor");

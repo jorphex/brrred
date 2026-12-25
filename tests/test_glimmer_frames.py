@@ -129,48 +129,88 @@ class NativeTest(unittest.TestCase):
 
     def worker(self, suffix, slots=1, depth=None):
         from concurrent.futures import CancelledError, ThreadPoolExecutor
+        import json
+        import select
         from threading import Event
-        from unittest.mock import Mock
-        from src.glimmer_supervisor import ProductionSession, operation
         from src.models.glimmer.client import Production
+        from src.models.glimmer.frames import Progress, Prompt
+        from src.supervisor import _receive_op as operation
 
         client = Production([], {"layout.txt": "", "draft.txt": ""}, cache_generated=suffix)
         ctrl, client.control = socket.socketpair()
         native, child = socket.socketpair()
-        guard = Mock(current_free=12345, ram=32768)
-        guard.sweeps.check.return_value = (50000, 45600)
-        session = ProductionSession(guard, Mock(), Mock(), ctrl, Mock())
-        session.native = native
-        session.cache_generated = suffix
-        session.cache_slots = slots
-        session.checkpoint_step = 4096 if slots > 1 else 0
+        checkpoint_step = 4096 if slots > 1 else 0
         warmed = Event()
-        warm = session.warm
-
-        def finish_warming(*args):
-            result = warm(*args)
-            warmed.set()
-            return result
-
-        session.warm = finish_warming
-        session.pid = 42
-        session.health = Mock()
-        session.read = Mock(return_value=b"")
 
         def serve():
-            _, channel = operation(ctrl)
-            body = recv_frame(channel, time.monotonic() + 5)
-            with session.serve(channel, body, decode(body, 16384), 16384) as shutdown:
-                send_frame(shutdown, b"Q", time.monotonic() + 1)
+            previous = None
+            inactive = ()
+            floor = 0
+            while True:
+                cmd, reply = operation(ctrl)
+                if cmd == b"Q":
+                    send_frame(native, b"Q", time.monotonic() + 1)
+                    with reply:
+                        send_frame(reply, b"Q", time.monotonic() + 1)
+                    return
+                wire = recv_frame(reply, time.monotonic() + 5)
+                prompt = decode(wire, 16384)
+                generated = [] if suffix else None
+                with reply:
+                    state = Progress(prompt, previous, checkpoint_step, slots, inactive, floor)
+                    deadline = time.monotonic() + 5
+                    send_frame(native, wire, deadline)
+                    header = recv_frame(native, deadline, maximum=5)
+                    self.assertEqual(header, b"K" + LENGTH.pack(state.cached))
+                    send_frame(reply, header, deadline)
+                    end = b"F"
+                    while not state.done:
+                        if select.select([reply], [], [], 0)[0]:
+                            self.assertEqual(recv_frame(reply, deadline, maximum=1), b"C")
+                            end = b"C"
+                            send_frame(native, end, deadline)
+                            break
+                        send_frame(native, b"G", deadline)
+                        block = recv_frame(native, deadline, maximum=2048)
+                        ids = state.accept(block)
+                        if generated is not None:
+                            generated.extend(ids)
+                        send_frame(reply, block, deadline)
+                    self.assertEqual(recv_frame(native, deadline, maximum=1), end)
+                    if state.prompt_ns:
+                        inactive = state.inactive
+                    floor = state.floor if state.draws else 0
+                    stats = state.metrics()
+                    stats.update(worker_pid=42, gpu_temp_c=50.0, free_vram_mib=12345)
+                    send_frame(reply, b"M" + json.dumps(stats).encode(), deadline)
+                    send_frame(reply, end, deadline)
+                    if generated is not None:
+                        decision = end if end == b"C" else recv_frame(reply, deadline, maximum=1)
+                        self.assertIn(decision, (b"W", b"C"))
+                        if decision == b"C":
+                            generated.clear()
+                    previous = prompt if state.draws else None
+                if generated and previous is not None:
+                    n = previous.prompt_tokens
+                    used = 0
+                    for tile_end in range((n + 127) // 128 * 128, n + len(generated), 128):
+                        if select.select([ctrl], [], [], 0)[0]:
+                            break
+                        command = b"A" + LENGTH.pack(tile_end)
+                        send_frame(native, command, time.monotonic() + 5)
+                        self.assertEqual(recv_frame(native, time.monotonic() + 5, maximum=5), command)
+                        used = tile_end + 1 - n
+                    if used:
+                        previous = Prompt(previous.ids + tuple(generated[:used]), previous.limit, previous.depth)
+                    warmed.set()
 
         env = dict(os.environ, ENGINE_GLIMMER_CACHE_SLOTS=str(slots),
-                   ENGINE_GLIMMER_CHECKPOINT_STEP=str(session.checkpoint_step))
+                   ENGINE_GLIMMER_CHECKPOINT_STEP=str(checkpoint_step))
         if suffix:
             env["ENGINE_GLIMMER_CACHE_GENERATED"] = "1"
         with subprocess.Popen([os.environ["ENGINE_TEST_GLIMMER_LONG"], "--production"], stdin=child, env=env) as proc, \
                 ThreadPoolExecutor(1) as pool, ctrl, client.control, native, child:
             child.close()
-            session.await_exit = lambda: self.assertEqual(proc.wait(timeout=5), 0)
             client.child = proc
             future = pool.submit(serve)
             if slots > 1:
@@ -199,7 +239,7 @@ class NativeTest(unittest.TestCase):
             with client._channel(b"Q") as channel:
                 self.assertEqual(recv_frame(channel, time.monotonic() + 5), b"Q")
             future.result(5)
-            self.assertEqual(guard.safety.call_count, 5)
+            self.assertEqual(proc.wait(timeout=5), 0)
 
 
 class ProgressTest(unittest.TestCase):

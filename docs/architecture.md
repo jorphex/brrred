@@ -43,17 +43,13 @@ The engine lives in `src/hip/` and `benchmarks/swift-target.hip`.
 - **Host-RAM PLE tables.** Keeping PLE tables in pinned host memory preserves GPU VRAM for Q8_0 weights and the 262K KV cache across two R9700 cards.
 - **4-tile WMMA prefill and 1-read DFlash2 routing.** Prefill uses 4-tile (64-token) weight reuse in both `dense_wmma_i8` and `grouped_wide` MoE (up to 3,472 tok/s), while DFlash2 depth-6 decode reads the FP32 router matrix once across all 7 candidate tokens (`gates_n`).
 
-## Portable supervisor compared with the legacy bringup guard
+## Portable supervisor
 
-Early bringup used `src/hip/guard.py` and `src/glimmer_supervisor.py`, which enforced exclusive host-wide GPU ownership, polled `fuser` on `/dev/kfd`, watched `dmesg`, and waited 31 seconds before launch.
-Those checks were useful during first-silicon debugging, but they broke GPU coexistence with embedding servers, tripped on unrelated kernel AppArmor messages, and added 45 seconds of restart overhead.
-
-Production serving now defaults to `src/supervisor.py`.
+Production serving defaults to `src/supervisor.py`.
 
 - Auto-discovers GPUs and `hwmon` sensors from `/sys/bus/pci/devices` with no host-specific constants.
 - Runs a background thread that checks GPU temperature every 250 ms without stalling inference. It logs a warning at 105 C and aborts the worker at 108 C.
 - Allows shared GPU coexistence, such as running `Qwen3-Embedding-8B` on GPU 1 alongside 3-GPU NemoChonk.
-- Keeps legacy `src/hip/guard.py` and `src/glimmer_supervisor.py` in the tree for hardware bringup probes and existing unit tests.
 
 ## Repository layout
 
@@ -62,12 +58,11 @@ Regenerate the top-level directory listing with `find src tests benchmarks syste
 | Path | Role |
 | --- | --- |
 | `src/core/` | GGUF parser, CPU reference math, and standalone CPU generator (`engine-cpu`). |
-| `src/kernels/` | Shared quantization and reference kernels (`IQ`, `Q4_K`, `Q8_0`). |
+| `src/kernels/` | Shared quantization and reference kernels (`Q4_K`, `Q8_0`). |
 | `src/models/nemochonk/` | NemoChonk chat template, tool-call parser, CPU reference, and 3-GPU HIP engine (`hip/`). |
 | `src/models/glimmer/` | Glimmer chat template, ATEM tool-call parser, channels, cache frames, and CPU reference. |
 | `src/models/qwen4/` | Swift Qwen4 layout, CPU reference, and DFlash2 reference. |
-| `src/models/deepseek/` | DeepSeek V4.1 offline CPU reference and virtual-GPU residency simulators. |
-| `src/hip/` | Swift 2-GPU HIP engine, DFlash2 drafter, and legacy bringup guard (`guard.py`). |
+| `src/hip/` | Swift 2-GPU HIP engine and DFlash2 drafter. |
 | `src/serve.py`, `src/chat_api.py`, `src/chat_model.py` | FastAPI OpenAI-compatible HTTP server, streaming SSE, and request validation. |
 | `src/supervisor.py` | Portable ROCm worker supervisor with non-blocking thermal monitoring. |
 | `benchmarks/` | HIP executables, offline test runner (`check.py`), and live service smoke suites. |
