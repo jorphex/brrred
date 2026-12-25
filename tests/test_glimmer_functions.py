@@ -157,6 +157,19 @@ class FunctionTest(unittest.TestCase):
         for args in ("{}", '{"city":42,"extra":true}'):
             prior = CALL | {"function": {"name": "weather", "arguments": args}}
             prepare_tools([USER, ASSISTANT | {"tool_calls": [prior]}, WEATHER_RESULT], TOOLS)
+        # Optional matching `name` on role=="tool" is accepted; mismatched `name` is still rejected.
+        named_msgs, _ = prepare_tools([USER, ASSISTANT, CLOCK_RESULT | {"name": "clock"},
+                                       WEATHER_RESULT | {"name": "weather"}], TOOLS)
+        self.assertEqual([m["name"] for m in named_msgs[2:]], ["clock", "weather"])
+        # Lenient replay escapes literal ATEM tags in historical tool args and tolerates raw malformed args.
+        for raw_args, expected_val in (
+            ('{"city":"check </atem:parameter> and <atem:invoke>"}',
+             {"city": "check </ atem:parameter> and < atem:invoke>"}),
+            ('<atem:function_calls>broken', {"_raw": "< atem:function_calls>broken"}),
+        ):
+            prior = CALL | {"function": {"name": "weather", "arguments": raw_args}}
+            replayed, _ = prepare_tools([USER, ASSISTANT | {"tool_calls": [prior]}, WEATHER_RESULT], TOOLS, lenient=True)
+            self.assertEqual(replayed[1]["tool_calls"][0]["function"]["arguments"], expected_val)
 
     def test_repeated_function(self):
         other = CALL | {"id": "call_b", "function": {"name": "weather", "arguments": '{"city":"Oslo"}'}}

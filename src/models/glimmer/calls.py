@@ -1,33 +1,39 @@
 """Decode complete ATEM tool turns only from explicit assistant recipients."""
 
 import json
+import logging
 import re
 
 from src.core.gguf import check
 from src.models.glimmer.chat import BOS, END
 from src.models.glimmer.functions import parameter_value, validate_arguments
 
-
+_LOG = logging.getLogger(__name__)
 PARAMETER = re.compile(r'<atem:parameter name="([A-Za-z0-9_-]+)">(.*?)</atem:parameter>\s*', re.S)
+PARAMETER_LENIENT = re.compile(
+    r'<atem:parameter name="([A-Za-z0-9_-]+)">(.*?)</atem:parameter>\s*(?=<atem:parameter name="[A-Za-z0-9_-]+">|$)',
+    re.S,
+)
 
 
-def _arguments(name, schema, text):
+def _arguments(name, schema, text, *, allow_atem=False):
     start = f'<atem:function_calls>\n<atem:invoke name="{name}">\n'
     end = '</atem:invoke>\n</atem:function_calls>'
     text = text.strip()
     check(text.startswith(start) and text.endswith(end), "malformed tool call")
     params = text[len(start):-len(end)]
     props = schema.get("properties", {})
+    pattern = PARAMETER_LENIENT if allow_atem else PARAMETER
     args = {}
     pos = 0
     while pos < len(params):
-        match = PARAMETER.match(params, pos)
+        match = pattern.match(params, pos)
         check(match is not None, "malformed tool parameter")
         key, value = match.groups()
         check(key not in args, "duplicate tool parameter")
-        args[key] = parameter_value(props.get(key, {}), value)
+        args[key] = parameter_value(props.get(key, {}), value, allow_atem=allow_atem)
         pos = match.end()
-    validate_arguments(schema, args)
+    validate_arguments(schema, args, allow_atem=allow_atem)
     return json.dumps(args, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -51,15 +57,30 @@ def _frame(tokenizer, ids, first):
     return name, ids[split+1:-1]
 
 
-def _tool_call(tokenizer, name, body, schemas):
+def _tool_call(tokenizer, name, body, schemas, *, lenient=False):
     check(name in schemas, "unknown tool recipient")
-    return name, _arguments(name, schemas[name], tokenizer.decode(body).decode())
+    raw = tokenizer.decode(body).decode("utf-8", errors="replace" if lenient else "strict")
+    try:
+        return name, _arguments(name, schemas[name], raw)
+    except ValueError as exc:
+        if not lenient:
+            raise
+        # First retry allowing literal <atem: text inside otherwise valid parameters (e.g. code edits).
+        try:
+            parsed = _arguments(name, schemas[name], raw, allow_atem=True)
+            _LOG.warning("Glimmer tool call %s contained literal ATEM text; recovered valid JSON arguments", name)
+            return name, parsed
+        except ValueError:
+            pass
+        _LOG.warning("Glimmer malformed tool call %s (%s); passing raw arguments to client (preview=%r)",
+                     name, exc, raw[:200])
+        return name, raw
 
 
-def parse_frame(tokenizer, ids, schemas, *, first):
+def parse_frame(tokenizer, ids, schemas, *, first, lenient=False):
     """Parse exactly one complete tool message, including its native end token."""
     name, body = _frame(tokenizer, ids, first)
-    return _tool_call(tokenizer, name, body, schemas)
+    return _tool_call(tokenizer, name, body, schemas, lenient=lenient)
 
 
 def parse_calls(tokenizer, ids, schemas):

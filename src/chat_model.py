@@ -326,7 +326,7 @@ class ChatModel:
                 messages = [{"role": "system", "content": note}, *messages]
             if use_tools:
                 tools = body["tools"]
-                messages, schemas = prepare_tools(messages, tools)
+                messages, schemas = prepare_tools(messages, tools, lenient=True)
                 if body.get("tool_choice") == "none":
                     tools = schemas = None
                 ids = self.tokenizer.render(messages, effort, tools=tools)

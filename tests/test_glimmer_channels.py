@@ -60,6 +60,17 @@ class ChannelsTest(unittest.TestCase):
         self.assertEqual(list(deltas(Bytes(), ids, SCHEMAS, len(ids)))[-1], Delta(call=("find", "{}"), stop=True))
         with self.assertRaises(ValueError):
             list(deltas(Bytes(), [*TOOL, *CALL[:-1], EOT], SCHEMAS, len(ids)))
+        # Lenient production streaming recovers literal ATEM tags in parameter values and passes malformed calls safely.
+        code_schemas = {"find": {"properties": {"code": {"type": "string"}}}}
+        atem_call = (b'<atem:function_calls>\n<atem:invoke name="find">\n'
+                     b'<atem:parameter name="code">check("<atem:" not in s and "</atem:parameter>" not in s)</atem:parameter>\n'
+                     b'</atem:invoke>\n</atem:function_calls>')
+        recovered = list(deltas(Bytes(), [*TOOL, *atem_call, EOT], code_schemas, len(TOOL) + len(atem_call) + 1, lenient=True))
+        self.assertEqual(recovered[-1].call,
+                         ("find", '{"code":"check(\\"<atem:\\" not in s and \\"</atem:parameter>\\" not in s)"}'))
+        malformed = list(deltas(Bytes(), [*TOOL, *CALL[:-1], EOT], SCHEMAS, len(ids), lenient=True))
+        self.assertEqual(malformed[-1].call, ("find", CALL[:-1].decode()))
+        self.assertTrue(malformed[-1].stop)
 
     def test_invalid_frames(self):
         for ids in ([START], [MESSAGE], [EOM], [*b" to=", EOT], [*b" to=unknown", MESSAGE],

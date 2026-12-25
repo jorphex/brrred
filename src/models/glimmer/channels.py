@@ -39,7 +39,7 @@ def _draws(stream, limit):
     raise RuntimeError("incomplete generated token stream")
 
 
-def deltas(tokenizer, ids, schemas, limit):
+def deltas(tokenizer, ids, schemas, limit, *, lenient=False):
     first = True
     frame = []
     target = None
@@ -75,7 +75,7 @@ def deltas(tokenizer, ids, schemas, limit):
             else:
                 check(end or token < BOS, "unexpected tool control marker")
                 frame.append(token)
-                call = parse_frame(tokenizer, frame, schemas, first=first) if end else None
+                call = parse_frame(tokenizer, frame, schemas, first=first, lenient=lenient) if end else None
                 delta = Delta(call=call, stop=stop)
             if end:
                 first = False

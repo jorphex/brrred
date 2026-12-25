@@ -384,7 +384,7 @@ class SupervisedModel(ChatModel):
                     yield from self.pieces(request, tokens)
             else:
                 from src.models.glimmer.channels import deltas
-                yield from deltas(self.tokenizer, tokens, request.schemas, request.limit)
+                yield from deltas(self.tokenizer, tokens, request.schemas, request.limit, lenient=True)
             return
         # create_app serializes requests. Only a fully verified run can reopen admission.
         if self.blocked:

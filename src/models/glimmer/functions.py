@@ -29,21 +29,32 @@ def _named(name):
     return isinstance(name, str) and NAME.fullmatch(name)
 
 
-def _check_json(value):
+def _check_json(value, *, allow_atem=False):
     if isinstance(value, str):
         value.encode()
-        check("<atem:" not in value and "</atem:" not in value, "ATEM tags in function data")
+        if not allow_atem:
+            check("<atem:" not in value and "</atem:" not in value, "ATEM tags in function data")
     elif isinstance(value, list):
         for item in value:
-            _check_json(item)
+            _check_json(item, allow_atem=allow_atem)
     elif isinstance(value, dict):
         for key, item in value.items():
             check(isinstance(key, str), "expected string object key")
-            _check_json(key)
-            _check_json(item)
+            _check_json(key, allow_atem=allow_atem)
+            _check_json(item, allow_atem=allow_atem)
     else:
         check(value is None or type(value) in (int, bool) or type(value) is float and math.isfinite(value),
               "expected finite JSON value")
+
+
+def _escape_atem(value):
+    if isinstance(value, str):
+        return value.replace("<atem:", "< atem:").replace("</atem:", "</ atem:")
+    if isinstance(value, list):
+        return [_escape_atem(item) for item in value]
+    if isinstance(value, dict):
+        return {_escape_atem(k): _escape_atem(v) for k, v in value.items()}
+    return value
 
 
 def _enum_key(value):
@@ -142,9 +153,9 @@ def _matches(spec, value, *, root=False):
     return True
 
 
-def validate_arguments(schema, args):
+def validate_arguments(schema, args, *, allow_atem=False):
     try:
-        _check_json(args)
+        _check_json(args, allow_atem=allow_atem)
         check(isinstance(args, dict) and all(map(_named, args)) and _matches(schema, args, root=True),
               "function arguments do not match schema")
     except RecursionError:
@@ -157,14 +168,14 @@ def _unique(pairs):
     return args
 
 
-def parameter_value(spec, text):
+def parameter_value(spec, text, *, allow_atem=False):
     # ATEM strings are literal. For a union, prefer a matching typed JSON
     # value (e.g. null) and keep quotes and whitespace on the string branch.
     if spec.get("type") == "string":
         return text
     try:
         value = json.loads(text, object_pairs_hook=_unique)
-        _check_json(value)
+        _check_json(value, allow_atem=allow_atem)
         return text if isinstance(value, str) or not _matches(spec, value) else value
     except json.JSONDecodeError:
         return text
@@ -172,7 +183,7 @@ def parameter_value(spec, text):
         raise ValueError("function parameter nested too deeply") from None
 
 
-def _call(call, schemas):
+def _call(call, schemas, *, lenient=False):
     check(isinstance(call, dict) and call.keys() == {"id", "type", "function"} and call["type"] == "function"
           and isinstance(call["id"], str) and call["id"].strip(), "expected a function call with an id")
     fn = call["function"]
@@ -180,10 +191,14 @@ def _call(call, schemas):
           and fn["name"] in schemas and isinstance(fn["arguments"], str), "invalid or unknown function call")
     try:
         args = json.loads(fn["arguments"], object_pairs_hook=_unique)
-        _check_json(args)
+        _check_json(args, allow_atem=lenient)
         check(isinstance(args, dict) and all(map(_named, args)), "expected JSON object function arguments")
     except (ValueError, RecursionError):
-        raise ValueError("expected JSON function arguments with unique keys") from None
+        if not lenient:
+            raise ValueError("expected JSON function arguments with unique keys") from None
+        args = {"_raw": fn["arguments"]}
+    if lenient:
+        args = _escape_atem(args)
     return call | {"function": fn | {"arguments": args}}
 
 
@@ -197,7 +212,7 @@ def normalize_content(value):
     return value
 
 
-def prepare_tools(messages, tools):
+def prepare_tools(messages, tools, *, lenient=False):
     try:
         schemas = _schemas(tools)
     except RecursionError:
@@ -211,9 +226,14 @@ def prepare_tools(messages, tools):
         role, content = msg.get("role"), msg.get("content")
         if role == "tool":
             key = msg.get("tool_call_id")
-            check(msg.keys() == {"role", "tool_call_id", "content"} and isinstance(key, str) and key in pending,
+            check(msg.keys() <= {"role", "tool_call_id", "content", "name"} and
+                  {"role", "tool_call_id", "content"} <= msg.keys() and
+                  isinstance(key, str) and key in pending,
                   "expected a result for a pending tool call")
             name = pending.pop(key)
+            if "name" in msg:
+                check(isinstance(msg["name"], str) and msg["name"] == name,
+                      "tool result name does not match pending tool call")
             replies[key] = msg | {"name": name, "content": normalize_content(content)}
             slots.append(name)
             # Jinja labels results by name only. Preserve interleaving across
@@ -234,7 +254,7 @@ def prepare_tools(messages, tools):
             calls = msg["tool_calls"]
             check(fields <= {"role", "tool_calls", "content"} and isinstance(calls, list) and calls,
                   "expected assistant tool calls")
-            calls = [_call(call, schemas) for call in calls]
+            calls = [_call(call, schemas, lenient=lenient) for call in calls]
             for call in calls:
                 check(call["id"] not in seen, "duplicate tool call id")
                 seen.add(call["id"])
