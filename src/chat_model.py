@@ -54,7 +54,7 @@ class ChatRequest:
         return len(self.ids)
 
 
-def _messages(messages, *, extended=False):
+def _messages(messages, *, extended=False, continue_final=False):
     check(isinstance(messages, list) and messages and (extended or len(messages) <= 16),
           "expected messages" if extended else "expected 1 to 16 messages")
     result = []
@@ -69,7 +69,10 @@ def _messages(messages, *, extended=False):
         check(fields == {"role", "content"} and msg["role"] in ("system", "developer", "user", "assistant"),
               "expected text chat role and content")
         result.append(msg | {"content": normalize_content(msg["content"])})
-    check(result[-1]["role"] == "user", "last message must be from the user")
+    if continue_final:
+        check(result[-1]["role"] == "assistant", "continue_final_message requires last message to be assistant")
+    else:
+        check(result[-1]["role"] == "user", "last message must be from the user")
     return result
 
 
@@ -188,7 +191,7 @@ def _nemo_sampling(body):
             "seed": secrets.randbelow(bound) if seed is None else seed}
 
 
-def _options(body, *, lenient=False):
+def _options(body, *, lenient=False, allow_logprobs=False):
     check(lenient or body.get("store", False) is False, "storing completions is unsupported")
     stops = body.get("stop")
     if stops is None:
@@ -201,10 +204,11 @@ def _options(body, *, lenient=False):
         for field in ("frequency_penalty", "min_p"):
             value = body.get(field, 0)
             check(type(value) in (int, float) and value == 0, f"only zero {field} is supported")
-        for field in ("continue_final_message", "logprobs"):
-            value = body.get(field, False)
-            check(value is False or value is None, f"{field} is only supported on NemoChonk")
-        check(body.get("top_logprobs") is None, "top_logprobs is only supported on NemoChonk")
+        if not allow_logprobs:
+            for field in ("continue_final_message", "logprobs"):
+                value = body.get(field, False)
+                check(value is False or value is None, f"{field} is only supported on NemoChonk and Glimmer")
+            check(body.get("top_logprobs") is None, "top_logprobs is only supported on NemoChonk and Glimmer")
         check(type(body.get("parallel_tool_calls", True)) is bool, "expected boolean parallel_tool_calls")
         check(body.get("tool_choice", "auto") in ("none", "auto"), "only automatic or disabled tools are supported")
     return tuple(stops)
@@ -234,7 +238,7 @@ class ChatModel:
         use_tools = self.family in ("glimmer", "nemochonk") and bool(body.get("tools"))
         stops = ()
         if self.production:
-            stops = _options(body, lenient=lenient)
+            stops = _options(body, lenient=lenient, allow_logprobs=self.family != "swift")
             extra -= {"stop", "parallel_tool_calls", "tool_choice", "frequency_penalty", "min_p",
                       "continue_final_message", "logprobs", "top_logprobs",
                       "user", "metadata", "store", "response_format"}
@@ -265,7 +269,9 @@ class ChatModel:
         if lenient:
             messages = body.get("messages") if use_tools else _nemo_messages(body.get("messages"))
         else:
-            messages = body.get("messages") if use_tools else _messages(body.get("messages"), extended=self.production)
+            cf = bool(body.get("continue_final_message", False)) if (self.production and not swift) else False
+            messages = body.get("messages") if use_tools else _messages(body.get("messages"), extended=self.production,
+                                                                        continue_final=cf)
         schemas = None
         effort = body.get("reasoning_effort")
         if effort is None and lenient:
@@ -319,6 +325,15 @@ class ChatModel:
                     sampling["n_logprobs"] = n_lp
         else:
             json_schema = _response_schema(body) if self.production else None
+            continue_final = body.get("continue_final_message", False) if self.production else False
+            check(isinstance(continue_final, bool), "continue_final_message must be a boolean")
+            want_lp = body.get("logprobs", False) if self.production else False
+            check(isinstance(want_lp, bool), "logprobs must be a boolean")
+            top_lp = body.get("top_logprobs") if self.production else None
+            if top_lp is not None:
+                check(want_lp, "top_logprobs requires logprobs=true")
+                check(type(top_lp) is int and 0 <= top_lp <= 20, "top_logprobs must be 0 to 20")
+            n_lp = (1 + (top_lp or 0)) if want_lp else 0
             if json_schema is not None:
                 check(isinstance(messages, list), "expected messages")
                 import json as _json
@@ -326,18 +341,23 @@ class ChatModel:
                 messages = [{"role": "system", "content": note}, *messages]
             if use_tools:
                 tools = body["tools"]
-                messages, schemas = prepare_tools(messages, tools, lenient=True)
+                messages, schemas = prepare_tools(messages, tools, lenient=True, continue_final=continue_final)
                 if body.get("tool_choice") == "none":
                     tools = schemas = None
-                ids = self.tokenizer.render(messages, effort, tools=tools)
-            elif self.production and any("reasoning_content" in msg for msg in messages):
-                ids = self.tokenizer.render(messages, effort)
+                ids = self.tokenizer.render(messages, effort, tools=tools, continue_final=continue_final)
+            elif continue_final or (self.production and any("reasoning_content" in msg for msg in messages)):
+                ids = self.tokenizer.render(messages, effort, continue_final=continue_final)
             else:
                 ids = self.tokenizer.chat(messages, effort=effort)
             check(len(ids) + limit <= self.glimmer_context,
                   f"Glimmer prompt plus output limit exceeds {self.glimmer_context} tokens")
             if self.depth:
-                sampling["depth"] = 7 if self.glimmer_context == WIDE_CONTEXT and "seed" not in sampling else self.depth
+                sampling["depth"] = 0 if n_lp else (
+                    7 if self.glimmer_context == WIDE_CONTEXT and "seed" not in sampling else self.depth)
+            if n_lp:
+                sampling["n_logprobs"] = n_lp
+            if continue_final:
+                sampling["continue_final"] = True
         return ChatRequest(ids, limit, {"ids": ids, "limit": limit, **sampling}, effort != "off", schemas,
                            stops, body.get("parallel_tool_calls", True))
 

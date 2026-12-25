@@ -82,6 +82,12 @@ class FrameTest(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):
                     decode(wire, 10)
+        # Logprobs requests encode n_logprobs in upper 16 bits of depth and require depth == 0.
+        lp_wire = encode(ChatRequest([1, 2], 10, dict(depth=0, n_logprobs=6), True))
+        prompt = decode(lp_wire, 10)
+        self.assertEqual((prompt.depth, prompt.n_logprobs), (0, 6))
+        with self.assertRaises(ValueError):
+            encode(ChatRequest([1], 10, dict(depth=4, n_logprobs=2), True))
 
     def test_top_k(self):
         def frame(k, seed=0, depth=4):

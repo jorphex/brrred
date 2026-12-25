@@ -212,7 +212,7 @@ def normalize_content(value):
     return value
 
 
-def prepare_tools(messages, tools, *, lenient=False):
+def prepare_tools(messages, tools, *, lenient=False, continue_final=False):
     try:
         schemas = _schemas(tools)
     except RecursionError:
@@ -268,5 +268,9 @@ def prepare_tools(messages, tools, *, lenient=False):
             check(fields == {"role", "content"} and role in ("system", "developer", "user", "assistant"),
                   "expected text chat role and content")
         result.append(msg | {"content": normalize_content(content)})
-    check(not pending and result[-1]["role"] in ("user", "tool"), "expected user message or complete tool results")
+    if continue_final:
+        check(not pending and result[-1]["role"] == "assistant" and "tool_calls" not in result[-1],
+              "continue_final_message requires last message to be assistant text")
+    else:
+        check(not pending and result[-1]["role"] in ("user", "tool"), "expected user message or complete tool results")
     return result, schemas

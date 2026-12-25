@@ -47,6 +47,42 @@ inline int checkpoint(const Request &r) {
     return (int(r.tokens.size())-1)/prefill_rows*prefill_rows;
 }
 
+struct LpEntry {
+    uint32_t id;
+    float logprob;
+};
+static_assert(sizeof(LpEntry)==8);
+
+inline void compute_logprobs(const float *capped,int chosen,int n_lp,std::vector<LpEntry> &out) {
+    float max_v=-INFINITY;
+    for(int i=0;i<vocab;++i) if(capped[i]>max_v) max_v=capped[i];
+    double sum_exp=0.0;
+    for(int i=0;i<vocab;++i) sum_exp+=std::exp(double(capped[i])-double(max_v));
+    const double lse=double(max_v)+std::log(sum_exp);
+    out.push_back({uint32_t(chosen),float(double(capped[chosen])-lse)});
+    const int top_k=n_lp-1;
+    if(top_k<=0) return;
+    struct Cand { float v; int id; };
+    Cand top[20];
+    int cnt=0;
+    auto better=[](const Cand &a,const Cand &b) {
+        return a.v!=b.v ? a.v>b.v : a.id<b.id;
+    };
+    for(int i=0;i<vocab;++i) {
+        const float v=capped[i];
+        if(cnt<top_k) {
+            top[cnt++]={v,i};
+            if(cnt==top_k) std::sort(top,top+cnt,better);
+        } else if(better({v,i},top[top_k-1])) {
+            int p=top_k-1;
+            while(p>0 && better({v,i},top[p-1])) { top[p]=top[p-1]; --p; }
+            top[p]={v,i};
+        }
+    }
+    if(cnt<top_k) std::sort(top,top+cnt,better);
+    for(int i=0;i<cnt;++i) out.push_back({uint32_t(top[i].id),float(double(top[i].v)-lse)});
+}
+
 template<class Target,class Draft,class Check>
 void serve(int fd,int max_reply,Target &target,Draft &draft,Check check,int step=0,bool cache_generated=false,int slots=1) {
     using Clock=std::chrono::steady_clock;
@@ -172,6 +208,7 @@ void serve(int fd,int max_reply,Target &target,Draft &draft,Check check,int step
             const bool prefill=pos<prompt;
             const int width=prefill?prompt_width(prompt-pos,true):round_width(r,emitted,false);
             std::vector<int> ids;
+            std::vector<LpEntry> lp_out;
             if(prefill) {
                 if(pos==keep && hit<0 && keep>live) {
                     if(keep==saved) draft.restore_rings();
@@ -188,13 +225,22 @@ void serve(int fd,int max_reply,Target &target,Draft &draft,Check check,int step
                 target.commit(width);
                 if(final) {
                     cap(scores.data());
-                    ids.push_back(draw(scores.data(),r.seed<0?nullptr:&rng,r.sampling,r.top_k));
+                    const int tok=draw(scores.data(),r.seed<0?nullptr:&rng,r.sampling,r.top_k);
+                    ids.push_back(tok);
+                    if(r.n_logprobs>0) compute_logprobs(scores.data(),tok,r.n_logprobs,lp_out);
                 } else if(saving || draft_block_needed(prompt-end)) draft.prefill();
                 else draft.skip_prefill();
             } else {
                 auto input=width==1?std::vector<int>{anchor}:draft.propose(anchor,width);
                 const int remaining=r.limit-emitted;
-                if(r.seed<0) {
+                if(r.n_logprobs>0) {
+                    require(width==1,"Glimmer logprobs requires depth 0");
+                    auto scores=target.project(input,ignore,Projection::last);
+                    cap(scores.data());
+                    const int tok=draw(scores.data(),r.seed<0?nullptr:&rng,r.sampling,r.top_k);
+                    ids.push_back(tok);
+                    compute_logprobs(scores.data(),tok,r.n_logprobs,lp_out);
+                } else if(r.seed<0) {
                     auto winners=target.greedy(input,ignore);
                     ids=accept(input,remaining,[&](int i){return winners[i];},chat_stop);
                 } else {
@@ -216,6 +262,8 @@ void serve(int fd,int max_reply,Target &target,Draft &draft,Check check,int step
                 emitted+=ids.size();
                 if(cache_generated) generated.insert(generated.end(),ids.begin(),ids.end());
                 reply.append(reinterpret_cast<const char *>(ids.data()),4*ids.size());
+                if(!lp_out.empty())
+                    reply.append(reinterpret_cast<const char *>(lp_out.data()),sizeof(LpEntry)*lp_out.size());
             }
             respond(reply);
         }

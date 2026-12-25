@@ -58,7 +58,7 @@ class GlimmerTokenizer(Tokenizer):
             "{%- endgeneration %}", "{%- endif %}")
         return ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True).from_string(source)
 
-    def render(self, messages, effort, today=None, *, tools=None):
+    def render(self, messages, effort, today=None, *, tools=None, continue_final=False):
         check(effort in ("low", "medium", "high", "xhigh"), "Glimmer reasoning effort")
 
         def reject(message):
@@ -66,7 +66,11 @@ class GlimmerTokenizer(Tokenizer):
 
         text = self._compiled_template.render(
             messages=messages, reasoning_effort=effort, current_date=(today or date.today()).isoformat(),
-            tools=tools, add_generation_prompt=True, bos_token="<|begin_of_text|>", raise_exception=reject)
+            tools=tools, add_generation_prompt=not continue_final, bos_token="<|begin_of_text|>",
+            raise_exception=reject)
+        if continue_final:
+            check(text.endswith("<|eot|>"), "Glimmer continue_final_message suffix")
+            text = text[:-len("<|eot|>")]
         ids = self.encode(text)
         check(ids[0] == BOS, "Glimmer chat BOS")
         return ids

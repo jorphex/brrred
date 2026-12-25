@@ -56,7 +56,10 @@ def encode(request, family="glimmer"):
         header = NEMO_HEADER.pack(b"N", *fields, depth, n_lp, row.get("top_k", 64), row.get("min_p", 0.0))
     else:
         check(family == "glimmer", "invalid production family")
-        header = HEADER.pack(b"R", *fields, row["depth"], row.get("top_k", 20))
+        n_lp = row.get("n_logprobs", 0)
+        depth = row["depth"]
+        check(0 <= n_lp <= 21 and (not n_lp or depth == 0), "invalid Glimmer logprobs or depth")
+        header = HEADER.pack(b"R", *fields, depth | (n_lp << 16), row.get("top_k", 20))
     return header + Struct(f"<{request.prompt_tokens}I").pack(*request.ids)
 
 
@@ -70,15 +73,19 @@ def _unpack(body, max_output, header, expected):
 
 
 def decode(body, max_output):
-    n, limit, seed, temperature, p, depth, k = _unpack(body, max_output, HEADER, b"R")
+    n, limit, seed, temperature, p, depth_word, k = _unpack(body, max_output, HEADER, b"R")
+    depth, n_lp = depth_word & 0xFFFF, depth_word >> 16
+    check(0 <= n_lp <= 21, "invalid Glimmer logprobs count")
     if seed == -1:
-        check((temperature, p, depth, k) == (1, _float(.95), 7, 20), "invalid greedy request")
+        expected_depth = 0 if n_lp else 7
+        check((temperature, p, depth, k) == (1, _float(.95), expected_depth, 20), "invalid greedy request")
     else:
+        valid_depth = (depth == 0) if n_lp else (depth in SAMPLE_DEPTHS)
         check(0 <= seed < 2**32 - 1 and _float(.01) <= temperature <= 2 and _float(.001) <= p <= 1
-              and depth in SAMPLE_DEPTHS and 1 <= k <= 64, "invalid sampling request")
+              and valid_depth and 1 <= k <= 64, "invalid sampling request")
     ids = Struct(f"<{n}I").unpack_from(body, HEADER.size)
     check(max(ids) < 202048, "invalid token ID")
-    return Prompt(ids, limit, depth)
+    return Prompt(ids, limit, depth, n_lp)
 
 
 def decode_swift(body, max_output):

@@ -26,26 +26,44 @@ class Delta:
 
 def _draws(stream, limit):
     check(type(limit) is int and 0 < limit < WIDE_CONTEXT, "invalid generation limit")
-    for count, token in enumerate(stream, 1):
+    for count, raw_item in enumerate(stream, 1):
+        if isinstance(raw_item, tuple):
+            token, lps = raw_item
+        else:
+            token, lps = raw_item, None
         if type(token) is not int or not 0 <= token < 202048:
             raise RuntimeError("invalid generated token")
         last = count == limit or token in (EOS, EOT)
         # The native iterator checks the terminal reply after its last draw.
         if last and any(True for _ in stream):
             raise RuntimeError("trailing generated tokens")
-        yield token, last
+        yield token, lps, last
         if last:
             return
     raise RuntimeError("incomplete generated token stream")
 
 
-def deltas(tokenizer, ids, schemas, limit, *, lenient=False):
-    first = True
+def _format_logprob(tokenizer, token, lps):
+    if lps is None:
+        return None
+    tok_id, tok_lp = lps[0]
+    raw_b = tokenizer.decode([tok_id])
+    top = []
+    for tid, tlp in lps[1:]:
+        tb = tokenizer.decode([tid])
+        top.append({"token": tb.decode("utf-8", errors="replace"), "logprob": float(tlp), "bytes": list(tb)})
+    return {"token": raw_b.decode("utf-8", errors="replace"), "logprob": float(tok_lp),
+            "bytes": list(raw_b), "top_logprobs": top}
+
+
+def deltas(tokenizer, ids, schemas, limit, *, lenient=False, continue_final=False):
+    first = not continue_final
     frame = []
-    target = None
+    target = "user" if continue_final else None
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace") if continue_final else None
     stream = iter(ids)
     with closing(stream) if hasattr(stream, "close") else nullcontext():
-        for token, last in _draws(stream, limit):
+        for token, lps, last in _draws(stream, limit):
             end = token in END
             stop = token in (EOS, EOT)
             if target is None:
@@ -70,7 +88,8 @@ def deltas(tokenizer, ids, schemas, limit, *, lenient=False):
             elif target in TEXT:
                 check(end or token < BOS, "unexpected text control marker")
                 text = decoder.decode(b"" if end else tokenizer.decode([token]), final=end or last)
-                delta = (Delta(content=text, stop=stop) if target == "user" else
+                lp = _format_logprob(tokenizer, token, lps) if (target == "user" and not end) else None
+                delta = (Delta(content=text, stop=stop, logprob=lp) if target == "user" else
                          Delta(reasoning_content=text, reasoning=not end, stop=stop))
             else:
                 check(end or token < BOS, "unexpected tool control marker")

@@ -172,7 +172,7 @@ class Production:
                 self._start()
             try:
                 with self._channel(b"R") as channel:
-                    n_lp = request.row.get("n_logprobs", 0) if self.family == "nemochonk" else 0
+                    n_lp = request.row.get("n_logprobs", 0) if self.family in ("nemochonk", "glimmer") else 0
                     cancelled = yield from self._reply(channel, wire, cancel, n_lp)
             except GeneratorExit:
                 # yield from propagated close() after _reply cancelled and drained.

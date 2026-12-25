@@ -32,16 +32,19 @@ inline Request parse_request(std::string_view body,int max_reply=16384) {
     body.remove_prefix(1+sizeof(h));
     require(max_reply>0 && max_reply<target_capacity && h.limit && h.limit<=uint32_t(max_reply) &&
             h.count && h.count<=target_capacity-h.limit && body.size()==4*h.count,"Glimmer request size");
-    require(h.seed>=-1 && h.seed<UINT32_MAX &&
+    const uint32_t depth=h.depth&0xFFFFu, n_lp=h.depth>>16;
+    const bool valid_depth=n_lp ? depth==0 : (h.seed<0 ? depth==7 : depth>=4 && depth<=7);
+    require(h.seed>=-1 && h.seed<UINT32_MAX && n_lp<=21 && valid_depth &&
             h.temperature>=.01f && h.temperature<=2 && h.top_p>=.001f && h.top_p<=1 &&
-            (h.seed<0 ? h.temperature==1 && h.top_p==.95f && h.top_k==20 && h.depth==7 :
-                        h.depth>=4 && h.depth<=7 && h.top_k>=1 && h.top_k<=max_top_k),"Glimmer sampling");
+            (h.seed<0 ? h.temperature==1 && h.top_p==.95f && h.top_k==20 :
+                        h.top_k>=1 && h.top_k<=max_top_k),"Glimmer sampling");
     Request r;
     r.limit=h.limit;
     r.seed=h.seed;
     r.sampling={h.temperature,h.top_p};
-    r.depth=h.depth;
+    r.depth=int(depth);
     r.top_k=h.top_k;
+    r.n_logprobs=int(n_lp);
     r.tokens.resize(h.count);
     std::memcpy(r.tokens.data(),body.data(),body.size());
     for(int id:r.tokens) require(id>=0 && id<vocab,"Glimmer token ID");

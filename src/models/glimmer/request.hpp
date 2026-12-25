@@ -8,7 +8,7 @@ struct Request {
     int limit=0;
     int64_t seed=-1;
     swift::Sampling sampling;
-    int depth=0,top_k=20;
+    int depth=0,top_k=20,n_logprobs=0;
 };
 
 constexpr int chat_prompt=target_capacity-1, chat_draws=8;

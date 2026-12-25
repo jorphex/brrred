@@ -51,8 +51,8 @@ The HTTP server exposes nine routes.
 | `seed` | integer | Random | Unsigned 32-bit integer (`0` to `4294967295` on Swift, `0` to `4294967294` on Glimmer and NemoChonk). |
 | `presence_penalty` | number | `0` | Supported on Swift sampled decode (`0` to `2`). Ignored on NemoChonk; must be `0` on Glimmer. |
 | `reasoning_effort` | string | Model default | `off`/`none`, `minimal`, `low`, `medium`, `high`, `xhigh`/`max`. On NemoChonk, native levels are `low`, `high`, and `max` (`none`/`off`/`minimal` map to `low`, `medium` to `high`, `xhigh` to `max`). Also accepts `reasoning.effort` and `chat_template_kwargs.reasoning_effort` as fallbacks on NemoChonk. |
-| `continue_final_message` | boolean | `false` | NemoChonk production mode: when the last message has `role: "assistant"`, omits trailing `</s>` (and emits `[THINK][/THINK]` if no `reasoning_content` is provided) so generation continues directly from the assistant prefix. |
-| `logprobs` | boolean | `false` | NemoChonk production mode: returns exact vocab-wide log-probabilities in `choices[0].logprobs.content`. |
+| `continue_final_message` | boolean | `false` | NemoChonk and Glimmer production modes: when the last message has `role: "assistant"`, omits the trailing turn-end token (and skips the reasoning block) so generation continues directly from the assistant prefix. |
+| `logprobs` | boolean | `false` | NemoChonk and Glimmer production modes: returns exact vocab-wide log-probabilities in `choices[0].logprobs.content`. |
 | `top_logprobs` | integer | Omitted | `0` to `20` (requires `logprobs: true`). Number of top alternative tokens and log-probabilities returned per generated content token. |
 | `stream` | boolean | `false` | Streams OpenAI-compatible SSE chunks ending with `data: [DONE]`. |
 | `stream_options` | object | Omitted | Set `{"include_usage": true}` to emit a final usage and timings chunk before `[DONE]`. |
@@ -69,7 +69,7 @@ When `--any-model` is enabled, common client fields such as `cache_prompt`, `rep
 Each completion response includes standard OpenAI fields plus two extensions.
 
 - `choices[0].message.reasoning_content`: Separate reasoning text when thinking is enabled. In streaming mode, reasoning arrives in `choices[0].delta.reasoning_content`.
-- `choices[0].logprobs.content`: Exact token log-probabilities and `top_logprobs` when `logprobs: true` is requested on NemoChonk.
+- `choices[0].logprobs.content`: Exact token log-probabilities and `top_logprobs` when `logprobs: true` is requested on NemoChonk or Glimmer.
 - `usage.prompt_tokens_details.cached_tokens`: Number of prompt tokens served from the KV and SSM prefix cache.
 - `timings`: `llama.cpp`-compatible timing block with `prompt_n`, `prompt_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`, `predicted_per_second`, and `cache_n`.
 

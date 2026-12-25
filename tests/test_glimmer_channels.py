@@ -71,6 +71,15 @@ class ChannelsTest(unittest.TestCase):
         malformed = list(deltas(Bytes(), [*TOOL, *CALL[:-1], EOT], SCHEMAS, len(ids), lenient=True))
         self.assertEqual(malformed[-1].call, ("find", CALL[:-1].decode()))
         self.assertTrue(malformed[-1].stop)
+        # continue_final starts directly in user channel and attaches OpenAI logprobs per content token.
+        cf_stream = [(65, ((65, -0.1), (65, -0.1), (66, -2.3))), (EOT, ((EOT, -0.01), (EOT, -0.01), (65, -4.0)))]
+        cf_out = list(deltas(Bytes(), cf_stream, None, 10, continue_final=True))
+        self.assertEqual(cf_out[0].content, "A")
+        self.assertEqual(cf_out[0].logprob, {"token": "A", "logprob": -0.1, "bytes": [65],
+                                             "top_logprobs": [{"token": "A", "logprob": -0.1, "bytes": [65]},
+                                                              {"token": "B", "logprob": -2.3, "bytes": [66]}]})
+        self.assertIsNone(cf_out[1].logprob)
+        self.assertTrue(cf_out[1].stop)
 
     def test_invalid_frames(self):
         for ids in ([START], [MESSAGE], [EOM], [*b" to=", EOT], [*b" to=unknown", MESSAGE],
