@@ -1,5 +1,9 @@
 <div align="center">
-  <img src="assets/brrred-final-horizontal.svg" alt="brrred" width="320">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brrred-final-horizontal.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brrred-final-horizontal-light.svg">
+    <img src="assets/brrred-final-horizontal-light.svg" alt="brrred" width="320">
+  </picture>
   <p><strong>Making AMD GPUs go brrr.</strong> High-performance native HIP LLM inference for AMD RDNA4 (<code>gfx1201</code>) GPUs.</p>
 </div>
 
