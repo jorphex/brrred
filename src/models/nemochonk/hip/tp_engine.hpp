@@ -111,12 +111,14 @@ struct TpMoeWeights {
     Buffer<float> routed_norm{moe_latent};
     Buffer<MXFP4> up_exps;
     Buffer<MXFP4> down_exps;
-    Buffer<Weight> up_shexp{size_t(moe_inner) * (n_embd / 32)};
-    Buffer<Weight> down_shexp{size_t(n_embd) * (moe_inner / 32)};
+    Buffer<Weight> up_shexp{size_t(moe_inner) * (n_embd / 32)};     // full for zero-AR prefill; decode reads TP=3 row slice
+    Buffer<Weight> down_shexp{size_t(n_embd) * (moe_inner / 32)};   // full for zero-AR prefill
+    Buffer<Weight> down_shexp_tp;                                   // TP=3 col shard (1408/1344/1344) for fast decode
 
     explicit TpMoeWeights(int rank)
         : up_exps(size_t(ep_count[rank]) * moe_inner * (moe_latent / 32)),
-          down_exps(size_t(ep_count[rank]) * moe_latent * (moe_inner / 32)) {}
+          down_exps(size_t(ep_count[rank]) * moe_latent * (moe_inner / 32)),
+          down_shexp_tp(size_t(n_embd) * (tp_shexp_cnt[rank] / 32)) {}
 };
 
 struct TpBlock {
@@ -135,7 +137,8 @@ struct TpBlock {
     std::unique_ptr<TpDenseWeights> dense;
     std::unique_ptr<TpMoeWeights> moe;
     std::unique_ptr<LoraPair> lora_wq, lora_wk, lora_wv, lora_wo;
-    std::unique_ptr<LoraPair> lora_up, lora_down, lora_latent_down, lora_latent_up, lora_up_shexp, lora_down_shexp;
+    std::unique_ptr<LoraPair> lora_up, lora_down, lora_latent_down, lora_latent_up;
+    std::unique_ptr<LoraPair> lora_up_shexp, lora_down_shexp, lora_up_shexp_tp, lora_down_shexp_tp;
 
     void load(const Stream &s, Weights &w, int r, int il, LoraAdapter *lora = nullptr) {
         rank = r;
@@ -263,13 +266,22 @@ struct TpBlock {
                            size_t(ep_start[rank]) * up_exp_bytes, size_t(ep_count[rank]) * up_exp_bytes);
             w.upload_range(s, moe->down_exps, p + "ffn_down_exps.weight", 39,
                            size_t(ep_start[rank]) * dn_exp_bytes, size_t(ep_count[rank]) * dn_exp_bytes);
+            const int sh_off = tp_shexp_off[rank], sh_cnt = tp_shexp_cnt[rank];
             w.upload(s, moe->up_shexp, p + "ffn_up_shexp.weight", 8);
             w.upload(s, moe->down_shexp, p + "ffn_down_shexp.weight", 8);
+            w.upload_strided(s, moe->down_shexp_tp, p + "ffn_down_shexp.weight", 8, n_embd,
+                             size_t(moe_inner / 32) * sizeof(Weight),
+                             size_t(sh_off / 32) * sizeof(Weight),
+                             size_t(sh_cnt / 32) * sizeof(Weight));
             if (lora) {
                 lora_latent_down = lora->load_pair(s, p + "ffn_latent_down.weight", n_embd, moe_latent);
                 lora_latent_up = lora->load_pair(s, p + "ffn_latent_up.weight", moe_latent, n_embd);
                 lora_up_shexp = lora->load_pair(s, p + "ffn_up_shexp.weight", n_embd, moe_inner);
                 lora_down_shexp = lora->load_pair(s, p + "ffn_down_shexp.weight", moe_inner, n_embd);
+                lora_up_shexp_tp = lora->load_pair(s, p + "ffn_up_shexp.weight", n_embd, moe_inner,
+                                                   0, n_embd, sh_off, sh_cnt);
+                lora_down_shexp_tp = lora->load_pair(s, p + "ffn_down_shexp.weight", moe_inner, n_embd,
+                                                     sh_off, sh_cnt, 0, n_embd);
             }
         }
     }
@@ -446,7 +458,17 @@ struct TpBlock {
                                              es, ee, sc.partial[slot].data());
     }
 
-    // Shared FFN only (depends on branch_src; overlaps with MoE latent all-reduce!).
+    template<int ShCnt>
+    void run_shexp_shard(hipStream_t s, TpScratch &sc, int n, float *dst) const {
+        const Weight *up_ptr = moe->up_shexp.data() + size_t(tp_shexp_off[rank]) * (n_embd / 32);
+        run_q8<n_embd, ShCnt>(s, up_ptr, sc.act_embd.data(), sc.dense_mid.data(), n);
+        apply_lora(s, lora_up_shexp_tp.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n);
+        activate_and_pack_q8<<<n * ShCnt / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
+        run_q8<ShCnt, n_embd>(s, moe->down_shexp_tp.data(), sc.act_inner.data(), dst, n);
+        apply_lora(s, lora_down_shexp_tp.get(), sc.act_inner.data(), sc.lora_mid.data(), dst, n);
+    }
+
+    // Shared FFN only: TP=3 sharded in decode (n<=3, zero extra barriers), replicated in prefill (n>=4, zero extra AR).
     void forward_shexp_local(hipStream_t s, TpScratch &sc, const float *branch_src, int n) const {
         if (branch_src) {
             tp_hc_write_mix_read_norm<<<n, 256, 0, s>>>(
@@ -457,6 +479,11 @@ struct TpBlock {
                                            sc.norm_x.data(), sc.act_embd.data());
         }
         engine::hip::check(hipGetLastError());
+        if (n <= 3) {
+            if (rank == 0) run_shexp_shard<1408>(s, sc, n, sc.ffn_out.data());
+            else run_shexp_shard<1344>(s, sc, n, sc.ffn_out.data());
+            return;
+        }
         if (n % 128 == 0 && !lora_up_shexp) {
             tp_q8_wmma_i8_8t_pack<n_embd, moe_inner, true><<<dim3(moe_inner / 64, n / 128), dim3(32, 4), 0, s>>>(
                 moe->up_shexp.data(), sc.act_embd.data(), sc.act_inner.data());
@@ -503,25 +530,23 @@ struct TpBlock {
             run_q8<tp_dense_inner, n_embd>(s, dense->down.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
             apply_lora(s, lora_down.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n);
         } else {
-            run_q8<n_embd, moe_inner>(s, moe->up_shexp.data(), sc.act_embd.data(), sc.dense_mid.data(), n);
-            apply_lora(s, lora_up_shexp.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n);
-            activate_and_pack_q8<<<n * moe_inner / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
-            run_q8<moe_inner, n_embd>(s, moe->down_shexp.data(), sc.act_inner.data(), sc.ffn_out.data(), n);
-            apply_lora(s, lora_down_shexp.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.ffn_out.data(), n);
+            if (rank == 0) run_shexp_shard<1408>(s, sc, n, sc.ffn_out.data());
+            else run_shexp_shard<1344>(s, sc, n, sc.ffn_out.data());
             forward_moe_routed_local(s, sc, n, slot);
         }
     }
 
-    // Stage C (decode fused): p2p_sum3 + hc_write_mix (dense) or p2p_moe_sum_norm_pack + latent_up + hc_write_mix_add2 (MoE).
+    // Stage C (decode fused): p2p_sum3 + hc_write_mix (dense) or p2p_moe_sum_norm_pack + latent_up + p2p_sum3_hc_write_mix_add (MoE).
     void forward_ffn_finish_p2p(hipStream_t s, TpScratch &sc, int n,
-                                const float *p0, const float *p1, const float *p2) const {
+                                const float *p0, const float *p1, const float *p2,
+                                const float *s0 = nullptr, const float *s1 = nullptr, const float *s2 = nullptr) const {
         if (!ffn_norm) return;
         if (moe) {
             p2p_moe_sum_norm_pack<<<n, 256, 0, s>>>(p0, p1, p2, moe->routed_norm.data(), sc.moe_latent_q.data());
             run_q8<moe_latent, n_embd>(s, moe->latent_up.data(), sc.moe_latent_q.data(), sc.moe_routed_out.data(), n);
             apply_lora(s, lora_latent_up.get(), sc.moe_latent_q.data(), sc.lora_mid.data(), sc.moe_routed_out.data(), n);
-            tp_hc_write_mix_add2<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
-                sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), sc.ffn_out.data(), sc.moe_routed_out.data());
+            p2p_sum3_hc_write_mix_add<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
+                sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), s0, s1, s2, sc.moe_routed_out.data());
         } else {
             p2p_sum3_hc_write_mix<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
                 sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), p0, p1, p2);
@@ -960,7 +985,10 @@ class NemoChonkTpEngine {
                     st, sc, n,
                     ranks[0]->scratch.partial[f_slot].data(),
                     ranks[1]->scratch.partial[f_slot].data(),
-                    ranks[2]->scratch.partial[f_slot].data());
+                    ranks[2]->scratch.partial[f_slot].data(),
+                    ranks[0]->scratch.ffn_out.data(),
+                    ranks[1]->scratch.ffn_out.data(),
+                    ranks[2]->scratch.ffn_out.data());
             }
         }
     }

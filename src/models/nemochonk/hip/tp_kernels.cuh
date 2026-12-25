@@ -18,6 +18,9 @@ constexpr int tp_max_batch = 1024;                // 2x MoE tokens/expert & half
 constexpr int ep_start[3] = {0, 171, 342};
 constexpr int ep_count[3] = {171, 171, 170};
 
+constexpr int tp_shexp_off[3] = {0, 1408, 2752};
+constexpr int tp_shexp_cnt[3] = {1408, 1344, 1344}; // 1408 + 1344 + 1344 = 4096 (all multiples of 64)
+
 constexpr int tp_vocab_off[3] = {0, 87392, 174784};
 constexpr int tp_vocab_cnt[3] = {87392, 87392, 87360};
 
@@ -297,6 +300,42 @@ static __global__ void tp_hc_write_mix_add2(float *__restrict__ streams, const u
         m[6] * v0.z + m[7] * v1.z + m[8] * v2.z + w2 * uz,
         m[6] * v0.w + m[7] * v1.w + m[8] * v2.w + w2 * uw,
     };
+}
+
+// Fused direct-BAR-read 3-GPU shexp partial sum + local moe_routed_out + hc_write_mix (float4 vectorized).
+static __global__ void p2p_sum3_hc_write_mix_add(float *__restrict__ streams, const uint16_t *__restrict__ mix_bf16,
+                                                 const float *__restrict__ w,
+                                                 const float *__restrict__ s_a, const float *__restrict__ s_b,
+                                                 const float *__restrict__ s_c, const float *__restrict__ u_routed) {
+    const int t = blockIdx.y;
+    const int d4 = blockIdx.x * 256 + threadIdx.x;
+    constexpr int n4 = n_embd / 4;
+    if (d4 >= n4) return;
+    float4 *s0 = reinterpret_cast<float4 *>(streams + size_t(t) * n_streams * n_embd) + d4;
+    const float4 v0 = s0[0], v1 = s0[n4], v2 = s0[2 * n4];
+    const size_t idx4 = size_t(t) * n4 + d4;
+    const float4 pa = reinterpret_cast<const float4 *>(s_a)[idx4];
+    const float4 pb = reinterpret_cast<const float4 *>(s_b)[idx4];
+    const float4 pc = reinterpret_cast<const float4 *>(s_c)[idx4];
+    const float4 pr = reinterpret_cast<const float4 *>(u_routed)[idx4];
+    const float ux = pa.x + pb.x + pc.x + pr.x, uy = pa.y + pb.y + pc.y + pr.y;
+    const float uz = pa.z + pb.z + pc.z + pr.z, uw = pa.w + pb.w + pc.w + pr.w;
+    float m[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i) m[i] = bf16_to_f32(mix_bf16[i]);
+    const float w0 = w[0], w1 = w[1], w2 = w[2];
+    s0[0] = {m[0] * v0.x + m[1] * v1.x + m[2] * v2.x + w0 * ux,
+             m[0] * v0.y + m[1] * v1.y + m[2] * v2.y + w0 * uy,
+             m[0] * v0.z + m[1] * v1.z + m[2] * v2.z + w0 * uz,
+             m[0] * v0.w + m[1] * v1.w + m[2] * v2.w + w0 * uw};
+    s0[n4] = {m[3] * v0.x + m[4] * v1.x + m[5] * v2.x + w1 * ux,
+              m[3] * v0.y + m[4] * v1.y + m[5] * v2.y + w1 * uy,
+              m[3] * v0.z + m[4] * v1.z + m[5] * v2.z + w1 * uz,
+              m[3] * v0.w + m[4] * v1.w + m[5] * v2.w + w1 * uw};
+    s0[2 * n4] = {m[6] * v0.x + m[7] * v1.x + m[8] * v2.x + w2 * ux,
+                  m[6] * v0.y + m[7] * v1.y + m[8] * v2.y + w2 * uy,
+                  m[6] * v0.z + m[7] * v1.z + m[8] * v2.z + w2 * uz,
+                  m[6] * v0.w + m[7] * v1.w + m[8] * v2.w + w2 * uw};
 }
 
 // Fused direct-BAR-read (float4 vectorized) 3-GPU all-reduce + hc_write_mix + hc_read_norm.
