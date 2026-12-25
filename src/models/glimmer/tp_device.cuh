@@ -58,7 +58,20 @@ struct TileUploader {
     template<class T> std::unique_ptr<Buffer<T>> upload_raw(const T *src, size_t count) {
         check(hipSetDevice(ordinal));
         auto m = std::make_unique<Buffer<T>>(count);
-        check(hipMemcpyAsync(m->data(), src, count * sizeof(T), hipMemcpyHostToDevice, stream));
+        // Stage through pinned double-buffer so ROCr never tries KFD init_user_pages on PROT_READ mmap.
+        const size_t total_bytes = count * sizeof(T);
+        const size_t max_bytes = max_tiles * sizeof(Tile);
+        const auto *src_b = reinterpret_cast<const uint8_t *>(src);
+        auto *dst_b = reinterpret_cast<uint8_t *>(m->data());
+        for (size_t off = 0; off < total_bytes; off += max_bytes) {
+            const size_t n = std::min(max_bytes, total_bytes - off);
+            const int slot = cur;
+            cur ^= 1;
+            check(hipEventSynchronize(ev[slot]));
+            std::memcpy(buf[slot], src_b + off, n);
+            check(hipMemcpyAsync(dst_b + off, buf[slot], n, hipMemcpyHostToDevice, stream));
+            check(hipEventRecord(ev[slot], stream));
+        }
         return m;
     }
 
