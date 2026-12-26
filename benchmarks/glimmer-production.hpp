@@ -574,6 +574,9 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
                 const int tok=draw(scores.data(),sl.r.seed<0?nullptr:&sl.rng,sl.r.sampling,sl.r.top_k);
                 ids.push_back(tok);
                 if(sl.r.n_logprobs>0) compute_logprobs(scores.data(),tok,sl.r.n_logprobs,lp_out);
+                // Immediately inject final prompt tile taps into this slot's draft KV before another slot overwrites d.taps.
+                if(sl.draft_valid) draft.prefill();
+                else draft.skip_prefill();
                 sl.anchor=tok;
                 sl.emitted+=1;
                 sl.prefilling=false;
@@ -589,9 +592,40 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         } else if(!dec_slots.empty()) {
             if(decode_budget>0) --decode_budget;
             const auto start=Clock::now();
-            if(dec_slots.size()==1 && slots[dec_slots[0]].draft_valid && slots[dec_slots[0]].r.n_logprobs==0) {
+            std::vector<int> dflash_slots, plain_slots;
+            for(int s:dec_slots) {
+                if(slots[s].draft_valid && slots[s].r.n_logprobs==0) dflash_slots.push_back(s);
+                else plain_slots.push_back(s);
+            }
+            if(!plain_slots.empty() && (dflash_slots.empty() || decode_budget==0)) {
+                // Plain multi-slot decode (e.g., logprobs requests).
+                std::vector<typename Target::BatchItem> items;
+                items.reserve(plain_slots.size());
+                for(int s:plain_slots) items.push_back({s,slots[s].pos,slots[s].anchor});
+                auto logits=target.project_batch(items);
+                const uint64_t ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+                for(size_t bi=0;bi<plain_slots.size();++bi) {
+                    const int s=plain_slots[bi];
+                    auto &sl=slots[s];
+                    float *row=logits.data()+bi*vocab;
+                    cap(row);
+                    const int tok=draw(row,sl.r.seed<0?nullptr:&sl.rng,sl.r.sampling,sl.r.top_k);
+                    std::vector<int> ids{tok};
+                    std::vector<LpEntry> lp_out;
+                    if(sl.r.n_logprobs>0) compute_logprobs(row,tok,sl.r.n_logprobs,lp_out);
+                    target.select_slot(s);
+                    target.prefix.begin(1,target_capacity);
+                    target.commit(1);
+                    sl.pos+=1;
+                    sl.anchor=tok;
+                    sl.emitted+=1;
+                    sl.draft_valid=false;
+                    send_block('D',sl.req_id,1,ns,ids,lp_out);
+                    if(sl.emitted>=sl.r.limit || chat_stop(sl.anchor)) finish_slot(s,false);
+                }
+            } else if(dflash_slots.size()==1) {
                 // Solo fast path: full HIP-graphed TP=2 DecodeGraph + TP=2 DFlash2 (175-186 TG)!
-                const int s=dec_slots[0];
+                const int s=dflash_slots[0];
                 auto &sl=slots[s];
                 target.select_slot(s);
                 draft.select_slot(s);
@@ -609,6 +643,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
                     },chat_stop);
                 }
                 target.commit(int(ids.size()));
+                draft.inject_batch_rows(0,int(ids.size()));
                 sl.pos+=int(ids.size());
                 sl.anchor=ids.back();
                 sl.emitted+=int(ids.size());
@@ -616,29 +651,63 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
                 send_block('D',sl.req_id,uint32_t(width),ns,ids,{});
                 if(sl.emitted>=sl.r.limit || chat_stop(sl.anchor)) finish_slot(s,false);
             } else {
-                // True batched multi-slot decode: 1 TP=2 forward pass for all B active decoding slots!
+                // HIP-graphed Batched Multi-Slot DFlash2!
+                // Proposes W draft tokens per slot (W <= 16/B -> 8 for B=2, 5 for B=3, 4 for B=4),
+                // verifies all B*W tokens in ONE HIP-graphed TP=2 forward pass, and injects accepted taps per slot!
+                // Empirically optimal draft width per batch size:
+                // B=2 -> W=4 (N=8, 1 weight read), B=3 -> W=5 (N=15), B=4 -> W=2 (N=8, 1 weight read).
+                const int B_act=int(dflash_slots.size());
+                int W=(B_act==3)?5:(8/B_act);
+                bool all_greedy=true;
+                for(int s:dflash_slots) {
+                    const auto &sl=slots[s];
+                    const int max_s=std::min({sl.r.depth+1,sl.r.limit-sl.emitted,target_capacity-sl.pos});
+                    W=std::min(W,max_s);
+                    if(sl.r.seed>=0) all_greedy=false;
+                }
+                W=std::max(1,W);
+                std::vector<std::vector<int>> props(B_act);
                 std::vector<typename Target::BatchItem> items;
-                items.reserve(dec_slots.size());
-                for(int s:dec_slots) items.push_back({s,slots[s].pos,slots[s].anchor});
-                auto logits=target.project_batch(items);
-                const uint64_t ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
-                for(size_t bi=0;bi<dec_slots.size();++bi) {
-                    const int s=dec_slots[bi];
+                items.reserve(B_act*W);
+                for(int bi=0;bi<B_act;++bi) {
+                    const int s=dflash_slots[bi];
                     auto &sl=slots[s];
-                    float *row=logits.data()+bi*vocab;
-                    cap(row);
-                    const int tok=draw(row,sl.r.seed<0?nullptr:&sl.rng,sl.r.sampling,sl.r.top_k);
-                    std::vector<int> ids{tok};
-                    std::vector<LpEntry> lp_out;
-                    if(sl.r.n_logprobs>0) compute_logprobs(row,tok,sl.r.n_logprobs,lp_out);
                     target.select_slot(s);
-                    target.prefix.begin(1,target_capacity);
-                    target.commit(1);
-                    sl.pos+=1;
-                    sl.anchor=tok;
-                    sl.emitted+=1;
-                    sl.draft_valid=false;
-                    send_block('D',sl.req_id,1,ns,ids,lp_out);
+                    draft.select_slot(s);
+                    props[bi]=(W==1)?std::vector<int>{sl.anchor}:draft.propose(sl.anchor,W);
+                    for(int j=0;j<W;++j) items.push_back({s,sl.pos+j,props[bi][j]});
+                }
+                const Projection proj=all_greedy?Projection::leaders:Projection::shortlist;
+                auto scores=target.project_dflash_batch(items,proj);
+                const uint64_t ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+                for(int bi=0;bi<B_act;++bi) {
+                    const int s=dflash_slots[bi];
+                    auto &sl=slots[s];
+                    const int remaining=sl.r.limit-sl.emitted;
+                    const int base_row=bi*W;
+                    std::vector<int> ids;
+                    if(all_greedy) {
+                        ids=accept(props[bi],remaining,[&](int i){
+                            return target.greedy_from_leaders(scores,base_row+i);
+                        },chat_stop);
+                    } else if(sl.r.seed<0) {
+                        ids=accept(props[bi],remaining,[&](int i){
+                            return target.greedy_from_shortlist(scores,base_row+i);
+                        },chat_stop);
+                    } else {
+                        ids=accept(props[bi],remaining,[&](int i){
+                            return target.sample_row(scores,base_row+i,sl.rng,sl.r.sampling,sl.r.top_k);
+                        },chat_stop);
+                    }
+                    target.select_slot(s);
+                    draft.select_slot(s);
+                    target.prefix.begin(W,target_capacity);
+                    target.commit(int(ids.size()));
+                    draft.inject_batch_rows(base_row,int(ids.size()));
+                    sl.pos+=int(ids.size());
+                    sl.anchor=ids.back();
+                    sl.emitted+=int(ids.size());
+                    send_block('D',sl.req_id,uint32_t(W),ns,ids,{});
                     if(sl.emitted>=sl.r.limit || chat_stop(sl.anchor)) finish_slot(s,false);
                 }
             }

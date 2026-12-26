@@ -1307,7 +1307,10 @@ struct TpRank {
             width = g_chunks = s_chunks = 0;
         }
     };
+    static constexpr int max_batch_decode = 16;
     DecodeGraph graph[3]; // 0: width=1, 1: width=5, 2: width=8
+    DecodeGraph batch_graph[4];
+    int batch_graph_next = 0;
 
     TpRank(int ord, const float *shared_rot, int n_slots = 1)
         : ordinal(ord),
@@ -1321,13 +1324,13 @@ struct TpRank {
           q(B * tp_heads * dim), k(B * tp_kv), v(B * tp_kv), gate(B * tp_heads * dim),
           context(B * tp_heads * dim),
           attention(B * tp_heads * flash_stride(target_capacity, B)),
-          g(B * tp_ff), up(B * tp_ff), output(output_rows * v_cnt),
-          branch_a_h(block_size * hidden), branch_b_h(block_size * hidden),
+          g(B * tp_ff), up(B * tp_ff), output(max_batch_decode * v_cnt),
+          branch_a_h(max_batch_decode * hidden), branch_b_h(max_batch_decode * hidden),
           rotation(size_t(target_capacity) * dim),
           half_strips(ord == 0 ? B * features : B * tp_ff),
           comm_send_a(B * (hidden / 32)), comm_send_b(B * (hidden / 32)), comm_recv(B * (hidden / 32)),
           packed(B * tp_ff / 256),
-          error(1), d_pos(2), d_tokens(block_size), d_batch_pos(block_size), d_batch_slot(block_size),
+          error(1), d_pos(2), d_tokens(max_batch_decode), d_batch_pos(max_batch_decode), d_batch_slot(max_batch_decode),
           d_bar_base(1), powers(32),
           taps(ord == 0 ? B * tap_count * hidden : 1) {
         check(hipSetDevice(ordinal));
@@ -1345,6 +1348,7 @@ struct TpRank {
 
     ~TpRank() {
         for (auto &dg : graph) dg.clear();
+        for (auto &bg : batch_graph) bg.clear();
         if (ev_ready) hip::cleanup(hipEventDestroy(ev_ready));
         if (ev_done_a) hip::cleanup(hipEventDestroy(ev_done_a));
         if (ev_done_b) hip::cleanup(hipEventDestroy(ev_done_b));
@@ -1439,9 +1443,9 @@ public:
     struct PinnedCtrl {
         int pos_slot[2];
         uint32_t base;
-        int tokens[block_size];
-        int batch_pos[block_size];
-        int batch_slot[block_size];
+        int tokens[TpRank::max_batch_decode];
+        int batch_pos[TpRank::max_batch_decode];
+        int batch_slot[TpRank::max_batch_decode];
         int failed[2];
     };
     PinnedCtrl *h_ctrl = nullptr;
@@ -1589,6 +1593,206 @@ public:
         int pos;
         int token;
     };
+
+    // HIP-graphed batched multi-slot DFlash2 verification: runs 1 TP=2 forward pass for N = items.size() (1..16)
+    // tokens across any mix of slots, captures rank-0 taps for all N tokens, and returns shortlisted rows.
+    Row project_dflash_batch(const std::vector<BatchItem> &items, Projection projection) {
+        const int width = int(items.size());
+        require(width >= 1 && width <= TpRank::max_batch_decode, "Glimmer TP dflash batch width");
+        require(projection == Projection::leaders || projection == Projection::shortlist,
+                "Glimmer TP dflash batch projection");
+        last_width = width;
+        int max_pos = 0;
+        for (int i = 0; i < width; ++i) {
+            require(items[i].slot >= 0 && items[i].slot < num_slots, "Glimmer TP dflash batch slot");
+            require(items[i].pos >= 0 && items[i].pos < target_capacity, "Glimmer TP dflash batch pos");
+            if (items[i].pos > max_pos) max_pos = items[i].pos;
+            h_ctrl->tokens[i] = items[i].token;
+            h_ctrl->batch_pos[i] = items[i].pos;
+            h_ctrl->batch_slot[i] = items[i].slot;
+        }
+        const int g_chunks = (std::min(max_pos + 1, target_capacity) + flash_chunk - 1) / flash_chunk;
+        const int s_chunks = (std::min(max_pos + 1, window + 15) + flash_chunk - 1) / flash_chunk;
+        const int attn_stride = flash_stride(target_capacity, width);
+
+        int bslot = -1;
+        for (int i = 0; i < 4; ++i) {
+            const auto &bg = r[0]->batch_graph[i];
+            if (bg.exec && bg.width == width && bg.g_chunks == g_chunks &&
+                bg.s_chunks == s_chunks && bg.proj == projection) {
+                bslot = i;
+                break;
+            }
+        }
+        if (bslot < 0) {
+            bslot = r[0]->batch_graph_next++ & 3;
+            for (int k = 0; k < 2; ++k) {
+                const int peer = 1 - k;
+                check(hipSetDevice(k));
+                auto &bg = r[k]->batch_graph[bslot];
+                bg.clear();
+                auto s = r[k]->stream.get();
+                hipGraph_t g_cap = nullptr;
+                check(hipStreamBeginCapture(s, hipStreamCaptureModeRelaxed));
+                uint32_t bk = 0;
+                check(hipMemsetAsync(r[k]->error.data(), 0, sizeof(int), s));
+                lookup_rows_dev<<<dim3(hidden / 256, width), 256, 0, s>>>(
+                    r[k]->lookup->data(), r[k]->x.data(), r[k]->d_tokens.data());
+                norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, r[k]->x.data(), hidden, 1e-5f, false);
+                norm_pack_hidden<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, nullptr,
+                                                       r[k]->layers[0].pre->data(), r[k]->packed.data(), r[k]->error.data());
+                for (int i = 0; i < 52; ++i) {
+                    const bool sliding = i % 4 != 3;
+                    const size_t kv_base = size_t(cache_rows(i, target_capacity)) * tp_kv;
+                    const auto &l = r[k]->layers[i];
+                    if (k == 0) {
+                        for (int j = 0; j < tap_count; ++j)
+                            if (i == tap_layers[j])
+                                check(hipMemcpy2DAsync(r[0]->taps.data() + j * hidden, tap_count * hidden * 4,
+                                                       r[0]->x.data(), hidden * 4, hidden * 4, width,
+                                                       hipMemcpyDeviceToDevice, s));
+                    }
+                    if (width == 8) {
+                        qkvg_tp<8><<<dim3(1, 2 * (tp_q_tiles + tp_kv_tiles)), 128, 0, s>>>(
+                            {l.q->data(), r[k]->q.data()}, {l.k->data(), r[k]->k.data()},
+                            {l.v->data(), r[k]->v.data()}, {l.gate->data(), r[k]->gate.data()}, r[k]->packed.data());
+                    } else {
+                        r[k]->mul_decode(l.q, r[k]->q, hidden, width, tp_heads * dim);
+                        r[k]->mul_decode(l.k, r[k]->k, hidden, width, tp_kv);
+                        r[k]->mul_decode(l.v, r[k]->v, hidden, width, tp_kv);
+                        r[k]->mul_decode(l.gate, r[k]->gate, hidden, width, tp_heads * dim);
+                    }
+                    qk_norm_rope_store_kv_tp_batch<<<dim3(tp_heads + 1, width), dim, 0, s>>>(
+                        r[k]->q.data(), r[k]->k.data(), r[k]->v.data(), l.qnorm->data(), l.knorm->data(),
+                        r[k]->rotation.data(), r[k]->keys.data() + kv_base, r[k]->vals.data() + kv_base,
+                        r[k]->d_batch_pos.data(), r[k]->d_batch_slot.data(), sliding, r[k]->error.data());
+                    const int chunks = sliding ? s_chunks : g_chunks;
+                    flash_tiles_tp_batch<<<dim3(width, chunks, 1), 32, 0, s>>>(
+                        r[k]->q.data(), r[k]->keys.data() + kv_base, r[k]->vals.data() + kv_base,
+                        r[k]->attention.data(), r[k]->d_batch_pos.data(), r[k]->d_batch_slot.data(),
+                        attn_stride, sliding);
+                    if (!sliding && g_chunks > dim) {
+                        flash_merge_long_tp_batch<<<dim3(tp_heads, width), flash_threads, 0, s>>>(
+                            r[k]->attention.data(), r[k]->context.data(), r[k]->d_batch_pos.data(), attn_stride);
+                    } else {
+                        flash_merge_tp_batch<<<dim3(tp_heads, width), dim, 0, s>>>(
+                            r[k]->attention.data(), r[k]->context.data(), r[k]->d_batch_pos.data(), attn_stride, sliding);
+                    }
+                    apply_gate_quantize<<<width * (tp_heads * dim / 256), 32, 0, s>>>(
+                        r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data());
+                    r[k]->mul_decode<_Float16>(l.o, r[k]->branch_a_h, tp_heads * dim, width, hidden);
+                    p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
+                    p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
+                        r[k]->x.data(), r[k]->branch_a_h.data(), r[peer]->branch_a_h.data(),
+                        l.post->data(), l.pre_ff->data(), r[k]->packed.data(), r[k]->error.data());
+                    if (width == 8) {
+                        ff_gate_up_tp<8><<<dim3(1, 2 * tp_ff_tiles), 128, 0, s>>>(
+                            {l.ff_gate->data(), r[k]->g.data()}, {l.up->data(), r[k]->up.data()}, r[k]->packed.data());
+                    } else {
+                        r[k]->mul_decode(l.ff_gate, r[k]->g, hidden, width, tp_ff);
+                        r[k]->mul_decode(l.up, r[k]->up, hidden, width, tp_ff);
+                    }
+                    activate_quantize<<<width * (tp_ff / 256), 32, 0, s>>>(
+                        r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data());
+                    r[k]->mul_decode<_Float16>(l.down, r[k]->branch_b_h, tp_ff, width, hidden);
+                    p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
+                    if (i + 1 < 52) {
+                        p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
+                            r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(),
+                            l.post_ff->data(), r[k]->layers[i + 1].pre->data(), r[k]->packed.data(), r[k]->error.data());
+                    } else {
+                        p2p_sum2_post_norm_res<_Float16><<<width, 256, 0, s>>>(
+                            r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(), l.post_ff->data());
+                    }
+                }
+                p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
+                norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), r[k]->final_norm->data(),
+                                                r[k]->work.data(), hidden, 1e-5f, false);
+                quantize<<<width * (hidden / 256), 32, 0, s>>>(r[k]->work.data(), r[k]->packed.data(), r[k]->error.data());
+                r[k]->mul_decode(r[k]->output_shard, r[k]->output, hidden, width, r[k]->v_cnt);
+                if (projection == Projection::leaders)
+                    leader_tiles_tp<<<dim3(r[k]->t_cnt, width), 32, 0, s>>>(
+                        r[k]->output.data(), r[k]->work.data(), r[k]->error.data(),
+                        r[k]->v_cnt, r[k]->v_off, r[k]->t_cnt);
+                else
+                    sample_tiles_tp<<<dim3(r[k]->t_cnt, width), 32, 0, s>>>(
+                        r[k]->output.data(), r[k]->work.data(), r[k]->error.data(),
+                        r[k]->v_cnt, r[k]->v_off, r[k]->t_cnt);
+                check(hipStreamEndCapture(s, &g_cap));
+                check(hipGraphInstantiate(&bg.exec, g_cap, nullptr, nullptr, 0));
+                check(hipGraphDestroy(g_cap));
+                bg.width = width;
+                bg.g_chunks = g_chunks;
+                bg.s_chunks = s_chunks;
+                bg.proj = projection;
+            }
+        }
+        h_ctrl->base = barrier_seq;
+        h_ctrl->failed[0] = h_ctrl->failed[1] = 0;
+        barrier_seq += 105;
+        for (int k = 0; k < 2; ++k) {
+            check(hipSetDevice(k));
+            auto s = r[k]->stream.get();
+            check(hipMemcpyAsync(r[k]->d_tokens.data(), h_ctrl->tokens, size_t(width) * sizeof(int), hipMemcpyHostToDevice, s));
+            check(hipMemcpyAsync(r[k]->d_batch_pos.data(), h_ctrl->batch_pos, size_t(width) * sizeof(int), hipMemcpyHostToDevice, s));
+            check(hipMemcpyAsync(r[k]->d_batch_slot.data(), h_ctrl->batch_slot, size_t(width) * sizeof(int), hipMemcpyHostToDevice, s));
+            check(hipMemcpyAsync(r[k]->d_bar_base.data(), &h_ctrl->base, sizeof(uint32_t), hipMemcpyHostToDevice, s));
+            check(hipGraphLaunch(r[k]->batch_graph[bslot].exec, s));
+        }
+        for (int k = 0; k < 2; ++k) {
+            check(hipSetDevice(k));
+            auto s = r[k]->stream.get();
+            if (projection == Projection::leaders) {
+                const int per_row = r[k]->t_cnt * 3;
+                for (int t = 0; t < width; ++t) {
+                    const int dst_off = t * leader_count * 3 + (k == 0 ? 0 : tp_leaders0 * 3);
+                    check(hipMemcpyAsync(staging.get() + dst_off, r[k]->work.data() + t * per_row,
+                                         per_row * sizeof(float), hipMemcpyDeviceToHost, s));
+                }
+            } else {
+                const int per_row = r[k]->t_cnt * 7;
+                for (int t = 0; t < width; ++t) {
+                    const int dst_off = t * sample_stride + (k == 0 ? 0 : tp_leaders0 * 7);
+                    check(hipMemcpyAsync(staging.get() + dst_off, r[k]->work.data() + t * per_row,
+                                         per_row * sizeof(float), hipMemcpyDeviceToHost, s));
+                }
+            }
+            check(hipMemcpyAsync(&h_ctrl->failed[k], r[k]->error.data(), sizeof(int), hipMemcpyDeviceToHost, s));
+        }
+        for (int k = 0; k < 2; ++k) {
+            check(hipSetDevice(k));
+            r[k]->stream.sync();
+        }
+        check(hipSetDevice(0));
+        require(!h_ctrl->failed[0] && !h_ctrl->failed[1], "nonfinite Glimmer TP dflash batch graph");
+        const size_t total = (projection == Projection::leaders) ? size_t(width) * leader_count * 3
+                                                                 : size_t(width) * sample_stride;
+        return Row(staging.get(), staging.get() + total);
+    }
+
+    int greedy_from_leaders(const Row &scores, int row_idx) const {
+        const float *rec = scores.data() + size_t(row_idx) * leader_count * 3;
+        float best = -INFINITY;
+        int best_id = 0;
+        for (int t = 0; t < leader_count; ++t) {
+            const float v = rec[3 * t];
+            const int id = int(rec[3 * t + 2]);
+            if (v > best || (v == best && id < best_id)) { best = v; best_id = id; }
+        }
+        return best_id;
+    }
+
+    int greedy_from_shortlist(const Row &scores, int row_idx) const {
+        const float *rec = scores.data() + size_t(row_idx) * sample_stride;
+        float best = -INFINITY;
+        int best_id = 0;
+        for (int t = 0; t < leader_count; ++t) {
+            const float v = rec[7 * t];
+            const int id = int(rec[7 * t + 1]);
+            if (v > best || (v == best && id < best_id)) { best = v; best_id = id; }
+        }
+        return best_id;
+    }
 
     // Multi-slot batched decode (B = 1..4 concurrent requests in one TP=2 forward pass).
     // Returns B * vocab raw logits on host (ready for cap() + draw() + optional compute_logprobs()).
@@ -1944,10 +2148,16 @@ public:
                 } else {
                     norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), l.pre->data(), r[k]->work.data(), hidden, 1e-5f, false);
                     quantize<<<width * (hidden / 256), 32, 0, s>>>(r[k]->work.data(), r[k]->packed.data(), r[k]->error.data());
-                    r[k]->mul_decode(l.q, r[k]->q, hidden, width, tp_heads * dim);
-                    r[k]->mul_decode(l.k, r[k]->k, hidden, width, tp_kv);
-                    r[k]->mul_decode(l.v, r[k]->v, hidden, width, tp_kv);
-                    r[k]->mul_decode(l.gate, r[k]->gate, hidden, width, tp_heads * dim);
+                    if (width == 8) {
+                        qkvg_tp<8><<<dim3(1, 2 * (tp_q_tiles + tp_kv_tiles)), 128, 0, s>>>(
+                            {l.q->data(), r[k]->q.data()}, {l.k->data(), r[k]->k.data()},
+                            {l.v->data(), r[k]->v.data()}, {l.gate->data(), r[k]->gate.data()}, r[k]->packed.data());
+                    } else {
+                        r[k]->mul_decode(l.q, r[k]->q, hidden, width, tp_heads * dim);
+                        r[k]->mul_decode(l.k, r[k]->k, hidden, width, tp_kv);
+                        r[k]->mul_decode(l.v, r[k]->v, hidden, width, tp_kv);
+                        r[k]->mul_decode(l.gate, r[k]->gate, hidden, width, tp_heads * dim);
+                    }
                 }
                 qk_norm_rope_store_kv_tp<<<dim3(tp_heads + 1, width), dim, 0, s>>>(
                     r[k]->q.data(), r[k]->k.data(), r[k]->v.data(), l.qnorm->data(), l.knorm->data(),
@@ -2698,27 +2908,32 @@ class TpDraft {
                                                pos, true, d.error.data());
     }
 
-    void inject() {
+    void inject_from(int tap_row_offset, int keep) {
         check(hipSetDevice(0));
-        const int keep = target.size() - encoded;
         require(keep > 0 && keep <= prefill_rows, "Glimmer TP draft prefix");
         auto s = d.stream.get();
         check(hipMemsetAsync(d.error.data(), 0, 4, s));
+        const float *taps_ptr = d.taps.data() + size_t(tap_row_offset) * features;
         const bool use_half = (keep == 4 * block_size || keep == prefill_rows);
         if (use_half) {
-            muse::pack_half(s, d.taps.data(), d.half_strips.data(), features / 256, keep, d.error.data());
+            muse::pack_half(s, taps_ptr, d.half_strips.data(), features / 256, keep, d.error.data());
             muse::project_half(s, hidden / 16, fc->data(), d.half_strips.data(), d.work.data(), features / 256, keep);
             norm_rows<<<keep, 256, 0, s>>>(d.work.data(), enc->data(), d.work.data(), hidden, 1e-5f, false);
             muse::pack_half(s, d.work.data(), d.half_strips.data(), hidden / 256, keep, d.error.data());
             for (int i = 0; i < 5; ++i) store(i, encoded, keep, true);
         } else {
-            quantize<<<keep * (features / 256), 32, 0, s>>>(d.taps.data(), draft_packed.data(), d.error.data());
+            quantize<<<keep * (features / 256), 32, 0, s>>>(taps_ptr, draft_packed.data(), d.error.data());
             draft_mul(fc, d.work, features, keep, hidden);
             norm_rows<<<keep, 256, 0, s>>>(d.work.data(), enc->data(), d.work.data(), hidden, 1e-5f, false);
             quantize<<<keep * (hidden / 256), 32, 0, s>>>(d.work.data(), draft_packed.data(), d.error.data());
             for (int i = 0; i < 5; ++i) store(i, encoded, keep, false);
         }
-        encoded = target.size();
+        encoded += keep;
+    }
+
+    void inject() {
+        const int keep = target.size() - encoded;
+        inject_from(0, keep);
     }
 
 public:
@@ -2916,9 +3131,13 @@ public:
         require(!failed, "Glimmer TP draft prefill");
     }
 
+    void inject_batch_rows(int tap_row_offset, int keep) {
+        inject_from(tap_row_offset, keep);
+    }
+
     std::vector<int> propose(int anchor, int n) {
         require(n >= 2 && n <= block_size && target.size() <= target_capacity - n, "Glimmer TP draft width");
-        inject();
+        if (encoded < target.size()) inject();
         check(hipSetDevice(0));
         auto s = d.stream.get();
         auto s1 = target.r[1]->stream.get();
