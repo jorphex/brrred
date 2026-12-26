@@ -244,11 +244,16 @@ class SupervisedModel(ChatModel):
                  prefill_chunk=None, swift_context=None, resident=False, reuse_prefix=False,
                  mirror=False, mirror_three=False, gpus=None, production=False, max_output_tokens=None,
                  checkpoint_step=0, cache_slots=1, cache_generated=False, sample_depth=None,
-                 cache_ram_gb=0, lora=None, lora_scale=1.0):
+                 cache_ram_gb=0, lora=None, lora_scale=1.0, max_concurrent=1):
         self.production = production
+        self.total_slots = max_concurrent
         swift_production = production and family == "swift"
         nemochonk_production = production and family == "nemochonk"
         check(family != "nemochonk" or production, "NemoChonk requires production mode")
+        check(type(max_concurrent) is int and 1 <= max_concurrent <= 4,
+              "max_concurrent must be an integer in 1..4")
+        check(max_concurrent == 1 or (production and family == "glimmer"),
+              "--max-concurrent > 1 requires Glimmer production mode")
         check(type(cache_ram_gb) is int and 0 <= cache_ram_gb <= 64 and (not cache_ram_gb or nemochonk_production),
               "cache RAM budget requires NemoChonk production mode (0..64 GiB)")
         check(lora is None or nemochonk_production, "--lora requires NemoChonk production mode")
@@ -355,7 +360,10 @@ class SupervisedModel(ChatModel):
                 self.command.extend(["--lora", str(lora)])
                 if lora_scale != 1.0:
                     self.command.extend(["--lora-scale", str(lora_scale)])
-            self.session = Production(self.command, self.files, family=family, cache_generated=cache_generated)
+            if max_concurrent > 1:
+                self.command.extend(["--max-concurrent", str(max_concurrent)])
+            self.session = Production(self.command, self.files, family=family, cache_generated=cache_generated,
+                                      max_concurrent=max_concurrent)
             return
         if prefill_chunk == 128:
             self.files["trial.txt"] = (MIRROR_TRIAL if mirror else WIDE_TRIAL).decode()
@@ -375,6 +383,11 @@ class SupervisedModel(ChatModel):
         if self.production:
             return self.session.status()
         return {"ready": not self.blocked and (self.session is None or not self.session.closed)}
+
+    def request_status(self):
+        if self.production:
+            return self.session.request_status()
+        return self.status()
 
     def generate(self, request, *, cancel=None):
         if self.production:
@@ -450,7 +463,9 @@ def main(argv=None):
     server_group.add_argument("--any-model", action="store_true",
                               help="accept omitted or arbitrary model IDs and lenient client fields")
     server_group.add_argument("--queue-size", type=int, default=0,
-                              help="maximum waiting requests beyond the active request (default 0)")
+                              help="maximum waiting requests beyond active slots (default 0)")
+    server_group.add_argument("--max-concurrent", type=int, choices=(1, 2, 3, 4), default=1,
+                              help="maximum concurrent active requests (Glimmer production, 1..4, default 1)")
     server_group.add_argument("--max-output-tokens", type=int,
                               help="production reply ceiling (default 16384)")
     server_group.add_argument("--warm", action="store_true",
@@ -547,6 +562,8 @@ def main(argv=None):
         parser.error(f"--lora file not found: {args.lora}")
     if args.queue_size < 0:
         parser.error("--queue-size must be nonnegative")
+    if args.max_concurrent > 1 and not (args.serve_production and args.family == "glimmer"):
+        parser.error("--max-concurrent > 1 requires Glimmer --serve-production")
     if not _valid_prefill(args.family, args.prefill_chunk, args.swift_context):
         parser.error("--prefill-chunk accepts 14 or 28 for Swift and 32 or 128 for Glimmer. "
                      "--swift-context requires Swift and contexts above 4096 require --prefill-chunk 14")
@@ -580,7 +597,8 @@ def main(argv=None):
                             cache_generated=args.cache_generated, sample_depth=args.sample_depth,
                             cache_ram_gb=args.cache_ram_gb,
                             lora=args.lora.absolute() if args.lora else None,
-                            lora_scale=args.lora_scale)
+                            lora_scale=args.lora_scale,
+                            max_concurrent=args.max_concurrent)
 
     shutdown_error = None
 
@@ -617,7 +635,8 @@ def main(argv=None):
     try:
         app = create_app(model, api_key=key,
                          lifespan=lifespan if args.resident or swift_production or nemochonk_production else None,
-                         queue_size=args.queue_size, any_model=args.any_model)
+                         queue_size=args.queue_size, any_model=args.any_model,
+                         max_concurrent=args.max_concurrent)
         uvicorn.run(app, host=args.host, port=args.port, workers=1, proxy_headers=False, ws="none", access_log=False)
     finally:
         model.close()

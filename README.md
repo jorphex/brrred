@@ -23,7 +23,7 @@ All GPU chat models keep weights and a 262,144-token context window resident in 
 | Swift Qwen4 35B A3B | 2 (2×32 GiB + host RAM PLE) | Q8_0 + DFlash2 | 2,864 to 3,472 tok/s | 4,347 tok/s (210K) | 121 to 534 tok/s | 81 to 128 tok/s |
 | Qwen3-Embedding-8B | 1 (~9 GiB, 16+ GiB card) | Q8_0 | 22 ms short / 2,904 tok/s batch (cosine >= 0.9998 vs `llama.cpp`) | — | Not applicable | Not applicable |
 
-Production features across chat models include OpenAI `/v1/chat/completions`, SSE streaming, `reasoning_content`, tool calls (NemoChonk and Glimmer), `json_schema`, runtime GGUF v3 LoRA (`--lora` on NemoChonk), RAM LRU prefix cache with per-slot checkpoints, and automatic PP=3 fallback when P2P is unavailable. Embeddings serve OpenAI `/v1/embeddings` (4,096-dim L2-normalized vectors).
+Production features across chat models include OpenAI `/v1/chat/completions`, SSE streaming, `reasoning_content`, tool calls (NemoChonk and Glimmer), `json_schema`, exact `logprobs`/`top_logprobs` and `continue_final_message`, continuous batching (`--max-concurrent 1..4` with chunked-prefill interleaving on Glimmer TP=2), runtime GGUF v3 LoRA (`--lora` on NemoChonk), RAM LRU prefix cache with per-slot checkpoints, and automatic PP=3 fallback when P2P is unavailable. Embeddings serve OpenAI `/v1/embeddings` (4,096-dim L2-normalized vectors).
 
 ## Documentation
 

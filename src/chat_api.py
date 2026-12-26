@@ -137,7 +137,8 @@ def _generate(model, request, job):
              "total_tokens": request.prompt_tokens + count}
     timings = None
     if production:
-        status = model.status() if hasattr(model, "status") else {}
+        status = (model.request_status() if hasattr(model, "request_status")
+                  else model.status() if hasattr(model, "status") else {})
         cached = status.get("cached_tokens", 0)
         usage.update(prompt_tokens_details={"cached_tokens": cached},
                      completion_tokens_details={"reasoning_tokens": reasoning})
@@ -198,12 +199,15 @@ async def _stream(meta, first, output, include_usage):
     yield "data: [DONE]\n\n"
 
 
-def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0, any_model: bool = False):
+def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0, any_model: bool = False,
+               max_concurrent: int = 1):
     """Serve one model per process. The adapter supplies public text deltas or completed tool calls."""
     if api_key is not None and (not api_key or not api_key.isascii() or any(c.isspace() for c in api_key)):
         raise ValueError("Expected a nonempty ASCII bearer token without whitespace")
     if type(queue_size) is not int or queue_size < 0:
         raise ValueError("Expected a nonnegative integer queue size")
+    if type(max_concurrent) is not int or max_concurrent < 1:
+        raise ValueError("Expected a positive integer max_concurrent")
 
     async def authorize(request: Request):
         headers = request.headers.getlist("authorization")
@@ -215,7 +219,8 @@ def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0
     auth = [] if api_key is None else [Depends(authorize)]
     info = {"id": model.id, "object": "model", "created": int(time.time()), "owned_by": "local"}
     lock = threading.Lock()
-    jobs = deque()  # The head owns the model through postchecks.
+    active_jobs = set()
+    waiting = deque()  # Queued jobs waiting for a free execution slot.
 
     @app.exception_handler(HTTPException)
     async def error_response(request, exc):
@@ -238,7 +243,8 @@ def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0
         public = {"ready", "gpu_temp_c", "free_vram_mib", "pp", "tg", "cached_tokens"}
         result = {key: value for key, value in status().items() if key in public}
         with lock:
-            return {**result, "active": bool(jobs), "queued": max(0, len(jobs) - 1), "queue_size": queue_size}
+            extra = {"active_slots": len(active_jobs), "max_concurrent": max_concurrent} if max_concurrent > 1 else {}
+            return {**result, "active": bool(active_jobs), "queued": len(waiting), "queue_size": queue_size, **extra}
 
     @app.get("/v1/models", dependencies=auth)
     async def models():
@@ -286,7 +292,7 @@ def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0
     async def props():
         if hasattr(model, "props"):
             return model.props()
-        return {"model_alias": model.id, "default_generation_settings": {}, "total_slots": 1}
+        return {"model_alias": model.id, "default_generation_settings": {}, "total_slots": max_concurrent}
 
     class Job:
         def __init__(self, body):
@@ -305,10 +311,10 @@ def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0
 
         def withdraw(self):
             with lock:
-                if jobs and jobs[0] is self:
+                if self in active_jobs:
                     self.cancel.set()
-                elif self in jobs:
-                    jobs.remove(self)
+                elif self in waiting:
+                    waiting.remove(self)
 
     def run(job):
         try:
@@ -327,23 +333,26 @@ def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0
         while True:
             result = run(job)
             with lock:
-                jobs.popleft()
+                active_jobs.discard(job)
                 job.publish(result)
-                if not jobs:
+                if not waiting:
                     return
-                job = jobs[0]
+                job = waiting.popleft()
+                active_jobs.add(job)
 
     def submit(job):
         with lock:
-            if len(jobs) > queue_size:
+            if len(active_jobs) + len(waiting) >= max_concurrent + queue_size:
                 raise _error(429, "Model is busy.")
-            jobs.append(job)
-            if len(jobs) == 1:
+            if len(active_jobs) < max_concurrent:
+                active_jobs.add(job)
                 try:
                     threading.Thread(target=drain, args=(job,), daemon=False).start()
                 except RuntimeError:
-                    jobs.pop()
+                    active_jobs.discard(job)
                     raise _error(500, "Model execution failed.")
+            else:
+                waiting.append(job)
 
     class Completion(Response):
         def __init__(self, body, meta, stream, include_usage):

@@ -436,3 +436,37 @@ class TestDisconnect(unittest.TestCase):
         res = client.get("/props")
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["default_generation_settings"]["n_ctx"], 262144)
+
+    def test_max_concurrent_parallel(self):
+        barrier = threading.Barrier(2, timeout=5)
+
+        class ParallelModel:
+            id = "test-model"
+
+            def prepare(self, body):
+                return SimpleNamespace(prompt_tokens=1, limit=4, stop=(), parallel=False, row={})
+
+            def generate(self, request):
+                barrier.wait()
+                yield "ok"
+                yield None
+
+        app = create_app(ParallelModel(), api_key=None, queue_size=0, max_concurrent=2)
+
+        async def _run():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                self.assertEqual((await client.get("/props")).json()["total_slots"], 2)
+                req = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
+                r1, r2 = await asyncio.gather(
+                    client.post("/v1/chat/completions", json=req),
+                    client.post("/v1/chat/completions", json=req),
+                )
+                for r in (r1, r2):
+                    self.assertEqual(r.status_code, 200)
+                    self.assertEqual(r.json()["choices"][0]["message"]["content"], "ok")
+                m = (await client.get("/metrics")).json()
+                self.assertEqual(m["max_concurrent"], 2)
+                self.assertEqual(m["active_slots"], 0)
+
+        asyncio.run(_run())

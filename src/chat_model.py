@@ -396,7 +396,7 @@ class ChatModel:
                 "n_ctx": n_ctx,
                 "params": {"n_predict": self.max_output_tokens},
             },
-            "total_slots": 1,
+            "total_slots": getattr(self, "total_slots", 1),
         }
 
     def pieces(self, request: ChatRequest, ids: Iterable[int]) -> Iterator[str | ToolCalls | Delta | None]:

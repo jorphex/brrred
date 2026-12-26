@@ -91,7 +91,8 @@ Run `python3 -B -m src.serve <family> <model> [flags]`.
 | `--host ADDR` | All | TCP bind address. Default is `127.0.0.1`. |
 | `--port INT` | All | TCP listen port. Default is `8000`. |
 | `--warm` | Production | Pre-loads GPU weights on startup so `/ready` returns HTTP 200 automatically. |
-| `--queue-size INT` | All | Maximum queued requests beyond the active request. Default is `0`. |
+| `--queue-size INT` | All | Maximum queued requests beyond active slots. Default is `0`. |
+| `--max-concurrent INT` | Glimmer (TP=2) | Maximum concurrent active requests (`1` to `4`, default `1`). Enables multi-slot KV pool, batched multi-slot decode, and chunked-prefill interleaving. |
 | `--max-output-tokens INT` | Production | Ceiling for generated tokens per request. Default is `16384`. |
 | `--checkpoint-step INT` | Glimmer, NemoChonk | Prompt checkpoint interval in tokens (`4096` or `8192`). Default is `0` (last anchor only). |
 | `--cache-slots INT` | Glimmer, NemoChonk | Number of cached conversation slots including the active slot. Default is `1`. |

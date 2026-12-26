@@ -29,6 +29,12 @@ inline int cache_slots(const char *value) {
     return value[0]-'0';
 }
 
+inline int max_concurrent(const char *value) {
+    if(!value) return 1;
+    require(value[0]>='1' && value[0]<='4' && !value[1],"Glimmer max concurrent slots");
+    return value[0]-'0';
+}
+
 inline bool cache_generated(const char *value) {
     if(!value) return false;
     require(std::string_view(value)=="1","Glimmer generated cache option");
@@ -277,6 +283,245 @@ void serve(int fd,int max_reply,Target &target,Draft &draft,Check check,int step
             draft.reset();
         }
         respond(cancelled?"C":"F");
+    }
+}
+
+// Multiplexed continuous-batching scheduler for TP=2 (max_concurrent = 2..4).
+// Wire protocol (Host <-> Native, length-prefixed frames):
+//   Host -> Native:  'R' + u32(req_id) + RequestBody  |  'C' + u32(req_id)  |  'Q'
+//   Native -> Host:  'K' + u32(req_id) + u32(cached)
+//                    'P'/'D' + u32(req_id) + u32(width) + u64(ns) + u32[ids] + LpEntry[lps]
+//                    'F' + u32(req_id) + u8(cancelled)
+template<class Target,class Draft,class Check>
+void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check check,int n_slots) {
+    using Clock=std::chrono::steady_clock;
+    auto ignore=[](const char*,int,const Row &){};
+    auto send_tagged=[&](char tag,uint32_t req_id,const void *extra=nullptr,size_t extra_len=0) {
+        std::string body;
+        body.reserve(5+extra_len);
+        body.push_back(tag);
+        body.append(reinterpret_cast<const char *>(&req_id),4);
+        if(extra_len) body.append(reinterpret_cast<const char *>(extra),extra_len);
+        send_frame(fd,body);
+    };
+    auto send_block=[&](char tag,uint32_t req_id,uint32_t width,uint64_t ns,
+                        const std::vector<int> &ids,const std::vector<LpEntry> &lps) {
+        std::string body;
+        body.reserve(1+4+4+8+4*ids.size()+sizeof(LpEntry)*lps.size());
+        body.push_back(tag);
+        body.append(reinterpret_cast<const char *>(&req_id),4);
+        body.append(reinterpret_cast<const char *>(&width),4);
+        body.append(reinterpret_cast<const char *>(&ns),8);
+        if(!ids.empty()) body.append(reinterpret_cast<const char *>(ids.data()),4*ids.size());
+        if(!lps.empty()) body.append(reinterpret_cast<const char *>(lps.data()),sizeof(LpEntry)*lps.size());
+        send_frame(fd,body);
+    };
+
+    struct Slot {
+        bool active=false;
+        bool prefilling=false;
+        bool draft_valid=true;
+        uint32_t req_id=0;
+        Request r;
+        int pos=0;
+        int emitted=0;
+        int anchor=-1;
+        std::mt19937 rng;
+        std::vector<int> last_tokens;
+    };
+    std::vector<Slot> slots(n_slots);
+    int prefill_rr=0, decode_budget=0;
+
+    auto finish_slot=[&](int idx,bool cancelled) {
+        auto &sl=slots[idx];
+        const uint32_t rid=sl.req_id;
+        if(cancelled) {
+            sl.last_tokens.clear();
+            target.select_slot(idx);
+            draft.select_slot(idx);
+            target.reset();
+            draft.reset();
+        } else if(sl.emitted) {
+            sl.last_tokens=sl.r.tokens;
+        }
+        sl.active=false;
+        sl.prefilling=false;
+        uint8_t flag=cancelled?1:0;
+        send_tagged('F',rid,&flag,1);
+    };
+
+    auto handle_cmd=[&](const std::string &body) -> bool {
+        if(body=="Q") return false;
+        require(body.size()>=5,"Glimmer concurrent command size");
+        const char tag=body[0];
+        uint32_t rid=0;
+        std::memcpy(&rid,body.data()+1,4);
+        if(tag=='C') {
+            for(int i=0;i<n_slots;++i) {
+                if(slots[i].active && slots[i].req_id==rid) {
+                    finish_slot(i,true);
+                    break;
+                }
+            }
+            return true;
+        }
+        require(tag=='R',"Glimmer concurrent command tag");
+        Request req=parse_request(std::string_view(body).substr(5),max_reply);
+        // Pick an idle slot, preferring the one with the longest safe reusable prefix (<= window).
+        int best=-1, best_keep=-1;
+        for(int i=0;i<n_slots;++i) {
+            if(slots[i].active) continue;
+            int keep=0;
+            const auto &prev=slots[i].last_tokens;
+            if(!prev.empty() && int(prev.size())<=window) {
+                const int bound=std::min(int(prev.size()),int(req.tokens.size())-1);
+                int m=0;
+                while(m<bound && prev[m]==req.tokens[m]) ++m;
+                keep=(m/prefill_rows)*prefill_rows;
+            }
+            if(keep>best_keep) { best_keep=keep; best=i; }
+        }
+        require(best>=0,"Glimmer concurrent no free slot");
+        auto &sl=slots[best];
+        target.select_slot(best);
+        draft.select_slot(best);
+        if(best_keep>0) {
+            target.rewind(best_keep);
+            draft.rewind(best_keep);
+        } else {
+            target.reset();
+            draft.reset();
+        }
+        sl.active=true;
+        sl.prefilling=true;
+        sl.draft_valid=(req.n_logprobs==0);
+        sl.req_id=rid;
+        sl.r=std::move(req);
+        sl.pos=best_keep;
+        sl.emitted=0;
+        sl.anchor=-1;
+        if(sl.r.seed>=0) sl.rng.seed(uint32_t(sl.r.seed));
+        uint32_t cached_u32=uint32_t(best_keep);
+        send_tagged('K',rid,&cached_u32,4);
+        return true;
+    };
+
+    while(true) {
+        check();
+        int active_cnt=0;
+        for(const auto &sl:slots) active_cnt+=sl.active;
+        // Drain all queued incoming commands (block up to 50ms when completely idle).
+        while(true) {
+            pollfd in{fd,POLLIN,0};
+            const int timeout=(active_cnt==0)?50:0;
+            const int n=poll(&in,1,timeout);
+            check();
+            if(n<=0) break;
+            require(in.revents&POLLIN,"Glimmer concurrent poll");
+            if(!handle_cmd(recv_frame(fd))) return;
+            active_cnt=0;
+            for(const auto &sl:slots) active_cnt+=sl.active;
+        }
+        if(active_cnt==0) continue;
+
+        std::vector<int> pre_slots, dec_slots;
+        for(int i=0;i<n_slots;++i) {
+            if(!slots[i].active) continue;
+            if(slots[i].prefilling) pre_slots.push_back(i);
+            else dec_slots.push_back(i);
+        }
+
+        if(!pre_slots.empty() && (dec_slots.empty() || decode_budget<=0)) {
+            // Run 1 prefill tile (<= 128 tokens) on the next prefilling slot.
+            const int s=pre_slots[prefill_rr++ % int(pre_slots.size())];
+            auto &sl=slots[s];
+            const auto start=Clock::now();
+            target.select_slot(s);
+            draft.select_slot(s);
+            const int prompt=int(sl.r.tokens.size());
+            const int width=prompt_width(prompt-sl.pos,true);
+            const int end=sl.pos+width;
+            const bool final=(end==prompt);
+            auto scores=target.project({sl.r.tokens.begin()+sl.pos,sl.r.tokens.begin()+end},ignore,
+                                       final?Projection::last:Projection::none);
+            target.commit(width);
+            sl.pos=end;
+            std::vector<int> ids;
+            std::vector<LpEntry> lp_out;
+            if(final) {
+                cap(scores.data());
+                const int tok=draw(scores.data(),sl.r.seed<0?nullptr:&sl.rng,sl.r.sampling,sl.r.top_k);
+                ids.push_back(tok);
+                if(sl.r.n_logprobs>0) compute_logprobs(scores.data(),tok,sl.r.n_logprobs,lp_out);
+                sl.anchor=tok;
+                sl.emitted+=1;
+                sl.prefilling=false;
+            } else if(sl.draft_valid && draft_block_needed(prompt-end)) {
+                draft.prefill();
+            } else {
+                draft.skip_prefill();
+            }
+            const uint64_t ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+            send_block('P',sl.req_id,uint32_t(width),ns,ids,lp_out);
+            if(final && (sl.emitted>=sl.r.limit || chat_stop(sl.anchor))) finish_slot(s,false);
+            decode_budget=2; // interleave 2 decode steps before next prefill chunk
+        } else if(!dec_slots.empty()) {
+            if(decode_budget>0) --decode_budget;
+            const auto start=Clock::now();
+            if(dec_slots.size()==1 && slots[dec_slots[0]].draft_valid && slots[dec_slots[0]].r.n_logprobs==0) {
+                // Solo fast path: full HIP-graphed TP=2 DecodeGraph + TP=2 DFlash2 (175-186 TG)!
+                const int s=dec_slots[0];
+                auto &sl=slots[s];
+                target.select_slot(s);
+                draft.select_slot(s);
+                const int width=round_width(sl.r,sl.emitted,false);
+                auto input=width==1?std::vector<int>{sl.anchor}:draft.propose(sl.anchor,width);
+                const int remaining=sl.r.limit-sl.emitted;
+                std::vector<int> ids;
+                if(sl.r.seed<0) {
+                    auto winners=target.greedy(input,ignore);
+                    ids=accept(input,remaining,[&](int i){return winners[i];},chat_stop);
+                } else {
+                    auto scores=target.project(input,ignore,Projection::shortlist);
+                    ids=accept(input,remaining,[&](int i){
+                        return target.sample_row(scores,i,sl.rng,sl.r.sampling,sl.r.top_k);
+                    },chat_stop);
+                }
+                target.commit(int(ids.size()));
+                sl.pos+=int(ids.size());
+                sl.anchor=ids.back();
+                sl.emitted+=int(ids.size());
+                const uint64_t ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+                send_block('D',sl.req_id,uint32_t(width),ns,ids,{});
+                if(sl.emitted>=sl.r.limit || chat_stop(sl.anchor)) finish_slot(s,false);
+            } else {
+                // True batched multi-slot decode: 1 TP=2 forward pass for all B active decoding slots!
+                std::vector<typename Target::BatchItem> items;
+                items.reserve(dec_slots.size());
+                for(int s:dec_slots) items.push_back({s,slots[s].pos,slots[s].anchor});
+                auto logits=target.project_batch(items);
+                const uint64_t ns=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count();
+                for(size_t bi=0;bi<dec_slots.size();++bi) {
+                    const int s=dec_slots[bi];
+                    auto &sl=slots[s];
+                    float *row=logits.data()+bi*vocab;
+                    cap(row);
+                    const int tok=draw(row,sl.r.seed<0?nullptr:&sl.rng,sl.r.sampling,sl.r.top_k);
+                    std::vector<int> ids{tok};
+                    std::vector<LpEntry> lp_out;
+                    if(sl.r.n_logprobs>0) compute_logprobs(row,tok,sl.r.n_logprobs,lp_out);
+                    target.select_slot(s);
+                    target.prefix.begin(1,target_capacity);
+                    target.commit(1);
+                    sl.pos+=1;
+                    sl.anchor=tok;
+                    sl.emitted+=1;
+                    sl.draft_valid=false;
+                    send_block('D',sl.req_id,1,ns,ids,lp_out);
+                    if(sl.emitted>=sl.r.limit || chat_stop(sl.anchor)) finish_slot(s,false);
+                }
+            }
+        }
     }
 }
 }

@@ -164,7 +164,7 @@ class ThermalMonitor:
 def _receive_op(control):
     cmd, fds, flags, _ = socket.recv_fds(control, 1, 1, socket.MSG_CMSG_CLOEXEC)
     try:
-        require(cmd in (b"R", b"Q") and len(fds) == 1 and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC),
+        require(cmd in (b"R", b"Q", b"M") and len(fds) == 1 and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC),
                 "invalid supervisor command")
         channel = socket.socket(fileno=fds[0])
         fds.clear()
@@ -201,27 +201,95 @@ def _worker(argv, env, log, child_sock):
             proc.wait(timeout=5)
 
 
+def _serve_concurrent(control, channel, args, env, passed, maximum, monitor):
+    interrupted = False
+
+    def _stop(*_):
+        nonlocal interrupted
+        interrupted = True
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, _stop)
+
+    try:
+        with tempfile.TemporaryFile() as log:
+            parent, child = socket.socketpair()
+            with parent, child, channel, _worker(args, env, log, child) as proc:
+                def poll():
+                    require(not interrupted, "interrupted")
+                    monitor.check()
+                    require(proc.poll() is None, "native worker exited unexpectedly")
+
+                deadline = time.monotonic() + 180
+                while not Path("ready").is_file():
+                    poll()
+                    require(time.monotonic() < deadline, "native load deadline")
+                    time.sleep(0.05)
+                print(f"native resident PID {proc.pid}", file=sys.stderr, flush=True)
+                Path("go").touch(exist_ok=False)
+
+                def _telemetry():
+                    return json.dumps({
+                        "worker_pid": proc.pid,
+                        "gpu_temp_c": monitor.temp_c,
+                        "free_vram_mib": monitor.free_vram_mib,
+                    }, allow_nan=False).encode()
+
+                send_frame(channel, b"R" + _telemetry(), time.monotonic() + 5, poll)
+
+                try:
+                    while True:
+                        poll()
+                        readable, _, _ = select.select([channel, parent], [], [], 0.25)
+                        for sock in readable:
+                            poll()
+                            if sock is channel:
+                                body = recv_frame(channel, time.monotonic() + 15, poll)
+                                if body == b"Q":
+                                    send_frame(parent, b"Q", time.monotonic() + 5)
+                                    proc.wait(timeout=15)
+                                    log.seek(0)
+                                    require(proc.returncode == 0 and Path("closed").is_file() and log.read() == passed,
+                                            "native shutdown")
+                                    send_frame(channel, b"Q", time.monotonic() + 5)
+                                    return 0
+                                require(len(body) >= 5 and body[:1] in (b"R", b"C"),
+                                        "invalid concurrent command")
+                                if body[:1] == b"R":
+                                    decode(body[5:], maximum)
+                                send_frame(parent, body, time.monotonic() + 15, poll)
+                            else:
+                                body = recv_frame(parent, time.monotonic() + 15, poll, maximum=4096)
+                                send_frame(channel, body, time.monotonic() + 5, poll)
+                                if body[:1] == b"F":
+                                    send_frame(channel, b"S" + _telemetry(), time.monotonic() + 5, poll)
+                finally:
+                    control.shutdown(socket.SHUT_WR)
+    finally:
+        monitor.close()
+    return 0
+
+
 def serve_production(family, control, binary, model, draft, gpus, maximum, *,
                      second=None, checkpoint_step=0, cache_slots=1, cache_generated=False, cache_ram_gb=0,
-                     lora=None, lora_scale=1.0):
+                     lora=None, lora_scale=1.0, max_concurrent=1):
     require(family in ("glimmer", "swift", "nemochonk"), "unsupported production family")
     require(1 <= maximum < WIDE_CONTEXT, "invalid production reply ceiling")
     require(checkpoint_step in CHECKPOINT_STEPS, "invalid checkpoint step")
     require(cache_slots in CACHE_SLOTS, "invalid conversation slots")
+    require(1 <= max_concurrent <= 4, "invalid max concurrent slots")
+    require(max_concurrent == 1 or family == "glimmer", "max concurrent > 1 requires Glimmer")
     expected_gpus = 3 if family == "nemochonk" else 2 if family == "swift" else (1, 2)
     bdfs, visible, cards = resolve_gpus(gpus, expected_gpus)
 
     cmd, reply = _receive_op(control)
-    require(cmd == b"R", "initial request")
-    decoder = decode_nemochonk if family == "nemochonk" else decode_swift if family == "swift" else decode
-    wire = recv_frame(reply, time.monotonic() + 15)
-    prompt = decoder(wire, maximum)
-
     env = rocm_env(bdfs, visible)
     max_env = {"nemochonk": "ENGINE_NEMOCHONK_MAX_OUTPUT_TOKENS",
                "swift": "ENGINE_SWIFT_MAX_OUTPUT_TOKENS",
                "glimmer": "ENGINE_GLIMMER_MAX_OUTPUT_TOKENS"}[family]
     env[max_env] = str(maximum)
+    if family == "glimmer" and max_concurrent > 1:
+        env["ENGINE_GLIMMER_MAX_CONCURRENT"] = str(max_concurrent)
     if family in ("glimmer", "nemochonk"):
         prefix = "ENGINE_NEMOCHONK" if family == "nemochonk" else "ENGINE_GLIMMER"
         if checkpoint_step:
@@ -244,6 +312,22 @@ def serve_production(family, control, binary, model, draft, gpus, maximum, *,
 
     monitor = ThermalMonitor(cards)
     monitor.start()
+
+    if family == "glimmer" and max_concurrent > 1:
+        if cmd == b"Q":
+            monitor.close()
+            with reply:
+                send_frame(reply, b"Q", time.monotonic() + 1)
+            return 0
+        require(cmd == b"M", "expected multiplexed control channel")
+        rc = _serve_concurrent(control, reply, args, env, passed, maximum, monitor)
+        print(f"Peak {monitor.peak_c:.1f} C, free VRAM {monitor.free_vram_mib} MiB", file=sys.stderr, flush=True)
+        return rc
+
+    require(cmd == b"R", "initial request")
+    decoder = decode_nemochonk if family == "nemochonk" else decode_swift if family == "swift" else decode
+    wire = recv_frame(reply, time.monotonic() + 15)
+    prompt = decoder(wire, maximum)
     interrupted = False
 
     def _stop(*_):
@@ -379,6 +463,7 @@ def main(argv):
     parser.add_argument("--cache-ram-gb", type=int, default=0)
     parser.add_argument("--lora", type=Path)
     parser.add_argument("--lora-scale", type=float, default=1.0)
+    parser.add_argument("--max-concurrent", type=int, default=1)
     args = parser.parse_args(argv)
 
     family = args.mode.removesuffix("-production")
@@ -402,7 +487,7 @@ def main(argv):
             family, channel, binary, model, draft, args.gpus, args.max_output_tokens,
             second=second, checkpoint_step=args.checkpoint_step, cache_slots=args.cache_slots,
             cache_generated=args.cache_generated, cache_ram_gb=args.cache_ram_gb,
-            lora=args.lora, lora_scale=args.lora_scale,
+            lora=args.lora, lora_scale=args.lora_scale, max_concurrent=args.max_concurrent,
         )
 
 

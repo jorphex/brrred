@@ -299,24 +299,27 @@ void run_production(const char *path,const char *draft_path) {
     const int limit=production::reply_limit(std::getenv("ENGINE_GLIMMER_MAX_OUTPUT_TOKENS"));
     const int step=production::checkpoint_step(std::getenv("ENGINE_GLIMMER_CHECKPOINT_STEP"));
     const int slots=production::cache_slots(std::getenv("ENGINE_GLIMMER_CACHE_SLOTS"));
+    const int conc=production::max_concurrent(std::getenv("ENGINE_GLIMMER_MAX_CONCURRENT"));
     const bool cache_generated=production::cache_generated(std::getenv("ENGINE_GLIMMER_CACHE_GENERATED"));
     resident::start_production();
     Source src(path,"layout.txt"),weights(draft_path,"draft.txt",true);
     require(src.count==52,"Glimmer production model");
     verify_devices(visibility);
     if(tp2) {
-        TpTarget target(path,src);
+        TpTarget target(path,src,conc);
         TpDraft draft(target,draft_path,weights);
-        draft.allocate_rings();
+        if(conc==1) draft.allocate_rings();
         resident::synchronize();
         resident::quiet();
         resident::publish("ready");
         resident::admit_production();
-        production::serve(STDIN_FILENO,limit,target,draft,[]{
+        auto check_fn=[]{
             require(resident::regular("ready") && resident::regular("go") && !resident::present("hold"),
                     "Glimmer production release");
             engine::hip::check(engine::hip::cleanup_status);
-        },step,cache_generated,slots);
+        };
+        if(conc>1) production::serve_concurrent(STDIN_FILENO,limit,target,draft,check_fn,conc);
+        else production::serve(STDIN_FILENO,limit,target,draft,check_fn,step,cache_generated,slots);
         return;
     }
     Device device(src.count,false,0);
