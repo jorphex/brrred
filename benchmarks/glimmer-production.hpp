@@ -293,9 +293,15 @@ void serve(int fd,int max_reply,Target &target,Draft &draft,Check check,int step
 //                    'P'/'D' + u32(req_id) + u32(width) + u64(ns) + u32[ids] + LpEntry[lps]
 //                    'F' + u32(req_id) + u8(cancelled)
 template<class Target,class Draft,class Check>
-void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check check,int n_slots) {
+void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check check,int n_slots,
+                      int step=0,int cache_slots_arg=1) {
     using Clock=std::chrono::steady_clock;
     auto ignore=[](const char*,int,const Row &){};
+    // Use 2048-token periodic checkpoints whenever checkpointing is enabled so medium system prompts cache immediately.
+    const int cp_step=step>0?2048:0;
+    // Host-RAM LRU spill pool for inactive conversations (8+ slots on top of the n_slots GPU-resident slots).
+    const int max_inactive=std::max(8,cache_slots_arg*2);
+
     auto send_tagged=[&](char tag,uint32_t req_id,const void *extra=nullptr,size_t extra_len=0) {
         std::string body;
         body.reserve(5+extra_len);
@@ -317,6 +323,12 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         send_frame(fd,body);
     };
 
+    struct SpillEntry {
+        std::vector<int> prefix;
+        typename Draft::Spill data;
+    };
+    std::vector<SpillEntry> inactive;
+
     struct Slot {
         bool active=false;
         bool prefilling=false;
@@ -324,30 +336,60 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         uint32_t req_id=0;
         Request r;
         int pos=0;
+        int boundary=0;
+        int keep=0;
         int emitted=0;
         int anchor=-1;
         std::mt19937 rng;
-        std::vector<int> last_tokens;
+        std::vector<int> cached_tokens; // tokens valid up to anchor_pos / periodic checkpoints
+        int anchor_pos=0;               // ring checkpoint saved in GPU checkpoint[idx]
+        int cp_floor=0;                 // earlier periodic checkpoints below cp_floor are stale
+        int cp_max=0;                   // highest periodic checkpoint saved in host[idx][*]
     };
     std::vector<Slot> slots(n_slots);
     int prefill_rr=0, decode_budget=0;
+
+    auto spill_slot=[&](int idx) {
+        auto &sl=slots[idx];
+        if(sl.anchor_pos<prefill_rows || int(sl.cached_tokens.size())<sl.anchor_pos) return;
+        target.select_slot(idx);
+        draft.select_slot(idx);
+        SpillEntry entry;
+        entry.prefix.assign(sl.cached_tokens.begin(),sl.cached_tokens.begin()+sl.anchor_pos);
+        entry.data=draft.spill(sl.anchor_pos);
+        if(int(inactive.size())>=max_inactive) inactive.pop_back();
+        inactive.insert(inactive.begin(),std::move(entry));
+    };
 
     auto finish_slot=[&](int idx,bool cancelled) {
         auto &sl=slots[idx];
         const uint32_t rid=sl.req_id;
         if(cancelled) {
-            sl.last_tokens.clear();
+            if(sl.anchor_pos==0) {
+                sl.cached_tokens.clear();
+                sl.cp_floor=sl.cp_max=0;
+            }
             target.select_slot(idx);
             draft.select_slot(idx);
-            target.reset();
-            draft.reset();
-        } else if(sl.emitted) {
-            sl.last_tokens=sl.r.tokens;
+            if(sl.anchor_pos>0) {
+                target.rewind(sl.anchor_pos);
+                draft.rewind(sl.anchor_pos);
+            } else {
+                target.reset();
+                draft.reset();
+            }
         }
         sl.active=false;
         sl.prefilling=false;
         uint8_t flag=cancelled?1:0;
         send_tagged('F',rid,&flag,1);
+    };
+
+    auto match_len=[](const std::vector<int> &a,const std::vector<int> &b,int limit) {
+        const int bound=std::min({int(a.size()),int(b.size()),limit});
+        int m=0;
+        while(m<bound && a[m]==b[m]) ++m;
+        return m;
     };
 
     auto handle_cmd=[&](const std::string &body) -> bool {
@@ -367,37 +409,104 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         }
         require(tag=='R',"Glimmer concurrent command tag");
         Request req=parse_request(std::string_view(body).substr(5),max_reply);
-        // Pick an idle slot, preferring the one with the longest safe reusable prefix (<= window).
-        int best=-1, best_keep=-1;
+        const int boundary=checkpoint(req);
+
+        // Candidate match kinds:
+        // 0=cold, 1=idle own anchor, 2=idle own periodic cp, 3=GPU D2D clone from any slot, 4=host-RAM spill
+        int best_dst=-1, best_keep=-1, best_kind=0, best_src=-1, best_cp=-1, best_spill=-1;
+        int fallback_dst=-1, min_anchor=std::numeric_limits<int>::max();
         for(int i=0;i<n_slots;++i) {
             if(slots[i].active) continue;
-            int keep=0;
-            const auto &prev=slots[i].last_tokens;
-            if(!prev.empty() && int(prev.size())<=window) {
-                const int bound=std::min(int(prev.size()),int(req.tokens.size())-1);
-                int m=0;
-                while(m<bound && prev[m]==req.tokens[m]) ++m;
-                keep=(m/prefill_rows)*prefill_rows;
+            if(slots[i].anchor_pos<min_anchor) { min_anchor=slots[i].anchor_pos; fallback_dst=i; }
+            const auto &sl=slots[i];
+            if(sl.cached_tokens.empty()) continue;
+            const int m=match_len(sl.cached_tokens,req.tokens,boundary);
+            if(sl.anchor_pos>0 && m>=sl.anchor_pos && sl.anchor_pos>best_keep) {
+                best_dst=i; best_keep=sl.anchor_pos; best_kind=1; best_src=i; best_cp=-1; best_spill=-1;
             }
-            if(keep>best_keep) { best_keep=keep; best=i; }
+            if(cp_step && sl.cp_max>0) {
+                const int cand=std::min(m,sl.cp_max)/cp_step*cp_step;
+                if(cand>sl.cp_floor && cand>best_keep) {
+                    best_dst=i; best_keep=cand; best_kind=2; best_src=i; best_cp=cand/cp_step-1; best_spill=-1;
+                }
+            }
         }
-        require(best>=0,"Glimmer concurrent no free slot");
-        auto &sl=slots[best];
-        target.select_slot(best);
-        draft.select_slot(best);
-        if(best_keep>0) {
+        require(fallback_dst>=0,"Glimmer concurrent no free slot");
+
+        // Cross-slot GPU D2D prefix clone (checks active slots too so new chats clone shared system prompt in <1ms).
+        for(int s=0;s<n_slots;++s) {
+            const auto &sl=slots[s];
+            if(sl.cached_tokens.empty()) continue;
+            const int m=match_len(sl.cached_tokens,req.tokens,boundary);
+            if(sl.anchor_pos>0 && m>=sl.anchor_pos && sl.anchor_pos>best_keep) {
+                best_dst=fallback_dst; best_keep=sl.anchor_pos; best_kind=3; best_src=s; best_cp=-1; best_spill=-1;
+            }
+            if(cp_step && sl.cp_max>0) {
+                const int cand=std::min(m,sl.cp_max)/cp_step*cp_step;
+                if(cand>sl.cp_floor && cand>best_keep) {
+                    best_dst=fallback_dst; best_keep=cand; best_kind=3; best_src=s; best_cp=cand/cp_step-1; best_spill=-1;
+                }
+            }
+        }
+
+        // Check host-RAM inactive spill pool.
+        for(int i=0;i<int(inactive.size());++i) {
+            const auto &ids=inactive[i].prefix;
+            const int n=int(ids.size());
+            if(n>best_keep && n<=boundary && std::equal(ids.begin(),ids.end(),req.tokens.begin())) {
+                best_dst=fallback_dst; best_keep=n; best_kind=4; best_src=-1; best_cp=-1; best_spill=i;
+            }
+        }
+
+        if(best_dst<0) { best_dst=fallback_dst; best_keep=0; best_kind=0; }
+
+        auto &sl=slots[best_dst];
+        if(best_kind!=1 && sl.anchor_pos>=2048 && best_keep<sl.anchor_pos) {
+            spill_slot(best_dst);
+        }
+
+        target.select_slot(best_dst);
+        draft.select_slot(best_dst);
+        if(best_kind==1) {
             target.rewind(best_keep);
             draft.rewind(best_keep);
+            draft.restore_rings();
+            sl.cp_floor=std::min(sl.cp_floor,best_keep);
+        } else if(best_kind==2) {
+            target.rewind(best_keep);
+            draft.rewind(best_keep);
+            draft.restore_host(best_cp);
+            sl.anchor_pos=best_keep;
+            sl.cp_floor=std::min(sl.cp_floor,best_keep);
+            sl.cp_max=best_keep;
+        } else if(best_kind==3) {
+            draft.clone_prefix_from(best_src,best_keep,best_cp);
+            sl.anchor_pos=best_keep;
+            sl.cp_floor=best_keep;
+            sl.cp_max=best_keep;
+        } else if(best_kind==4) {
+            draft.load_spill(inactive[best_spill].data,best_keep);
+            inactive.erase(inactive.begin()+best_spill);
+            sl.anchor_pos=best_keep;
+            sl.cp_floor=best_keep;
+            sl.cp_max=best_keep;
         } else {
             target.reset();
             draft.reset();
+            sl.anchor_pos=0;
+            sl.cp_floor=0;
+            sl.cp_max=0;
         }
+
+        sl.cached_tokens.assign(req.tokens.begin(),req.tokens.begin()+best_keep);
         sl.active=true;
         sl.prefilling=true;
         sl.draft_valid=(req.n_logprobs==0);
         sl.req_id=rid;
         sl.r=std::move(req);
         sl.pos=best_keep;
+        sl.boundary=boundary;
+        sl.keep=best_keep;
         sl.emitted=0;
         sl.anchor=-1;
         if(sl.r.seed>=0) sl.rng.seed(uint32_t(sl.r.seed));
@@ -439,10 +548,22 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
             target.select_slot(s);
             draft.select_slot(s);
             const int prompt=int(sl.r.tokens.size());
-            const int width=prompt_width(prompt-sl.pos,true);
-            const int end=sl.pos+width;
+            const int pos=sl.pos;
+            if(cp_step && pos>sl.keep && pos%cp_step==0) {
+                draft.save_host(pos/cp_step-1);
+                sl.cp_max=pos;
+                sl.anchor_pos=pos;
+                sl.cached_tokens.assign(sl.r.tokens.begin(),sl.r.tokens.begin()+pos);
+            } else if(pos==sl.boundary && pos>0 && pos>sl.keep) {
+                draft.save_rings();
+                sl.anchor_pos=pos;
+                sl.cached_tokens.assign(sl.r.tokens.begin(),sl.r.tokens.begin()+pos);
+            }
+            const int width=prompt_width(prompt-pos,true);
+            const int end=pos+width;
             const bool final=(end==prompt);
-            auto scores=target.project({sl.r.tokens.begin()+sl.pos,sl.r.tokens.begin()+end},ignore,
+            const bool saving=cp_step && pos/cp_step<sl.boundary/cp_step && pos%cp_step>=cp_step-window;
+            auto scores=target.project({sl.r.tokens.begin()+pos,sl.r.tokens.begin()+end},ignore,
                                        final?Projection::last:Projection::none);
             target.commit(width);
             sl.pos=end;
@@ -456,7 +577,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
                 sl.anchor=tok;
                 sl.emitted+=1;
                 sl.prefilling=false;
-            } else if(sl.draft_valid && draft_block_needed(prompt-end)) {
+            } else if(saving || draft_block_needed(prompt-end)) {
                 draft.prefill();
             } else {
                 draft.skip_prefill();

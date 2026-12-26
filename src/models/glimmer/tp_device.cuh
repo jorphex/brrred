@@ -2580,8 +2580,8 @@ class TpDraft {
     DraftGraph dgraph[4];
     int dgraph_next = 0;
 
-    std::unique_ptr<Buffer<_Float16>> checkpoint;
-    int saved_rows = 0;
+    std::unique_ptr<Buffer<_Float16>> checkpoint[4];
+    int saved_rows[4]{};
     int encoded = 0;
     int active_slot = 0;
     int saved_encoded[4]{};
@@ -2593,14 +2593,15 @@ class TpDraft {
         std::unique_ptr<_Float16[]> data;
         int rows = 0;
     };
-    static constexpr int host_slots = (target_capacity - 1) / 4096;
-    HostCheckpoint host[host_slots];
+    static constexpr int host_step_min = 2048;
+    static constexpr int host_slots = (target_capacity - 1) / host_step_min;
+    HostCheckpoint host[4][host_slots];
 
     void copy_rings(bool restore) {
-        require(checkpoint && target.size() == encoded && encoded > 0 && encoded % prefill_rows == 0,
+        require(checkpoint[active_slot] && target.size() == encoded && encoded > 0 && encoded % prefill_rows == 0,
                 "Glimmer TP ring checkpoint position");
         check(hipSetDevice(0));
-        auto *saved = checkpoint->data();
+        auto *saved = checkpoint[active_slot]->data();
         auto s0 = target.r[0]->stream.get();
         auto copy_rank = [&](int rk, _Float16 *live, size_t count) {
             if (rk == 0) {
@@ -2613,19 +2614,22 @@ class TpDraft {
             }
             saved += count;
         };
+        const size_t t_base = size_t(active_slot) * tp_slot_kv_elems;
         for (int rk = 0; rk < 2; ++rk) {
             for (auto *buf : {&target.r[rk]->keys, &target.r[rk]->vals})
                 for (int i = 0; i < 52; i += 4)
-                    copy_rank(rk, buf->data() + cache_rows(i, target_capacity) * tp_kv, sliding_group_tp);
+                    copy_rank(rk, buf->data() + t_base + cache_rows(i, target_capacity) * tp_kv, sliding_group_tp);
         }
-        for (auto *buf : {&keys, &vals}) copy_rank(0, buf->data(), buf->size());
+        const size_t d_base = size_t(active_slot) * 5 * layer_stride;
+        const size_t d_cnt = size_t(5) * layer_stride;
+        for (auto *buf : {&keys, &vals}) copy_rank(0, buf->data() + d_base, d_cnt);
         if (restore) {
             target.r[0]->stream.sync();
         }
     }
 
     size_t spill_elements(int anchor) const {
-        require(checkpoint && checkpoint->size() == ring_elements && anchor > 0 &&
+        require(checkpoint[active_slot] && checkpoint[active_slot]->size() == ring_elements && anchor > 0 &&
                 anchor < target_capacity && anchor % prefill_rows == 0, "Glimmer TP spill geometry");
         return ring_elements + 2 * 2 * (52 / 4) * size_t(anchor) * tp_kv;
     }
@@ -2633,18 +2637,19 @@ class TpDraft {
     void copy_spill(_Float16 *host_data, int anchor, bool restore) {
         check(hipSetDevice(0));
         auto s0 = target.r[0]->stream.get();
-        check(hipMemcpyWithStream(restore ? checkpoint->data() : host_data,
-                                  restore ? host_data : checkpoint->data(),
+        check(hipMemcpyWithStream(restore ? checkpoint[active_slot]->data() : host_data,
+                                  restore ? host_data : checkpoint[active_slot]->data(),
                                   ring_elements * sizeof(_Float16),
                                   restore ? hipMemcpyHostToDevice : hipMemcpyDeviceToHost, s0));
         host_data += ring_elements;
+        const size_t t_base = size_t(active_slot) * tp_slot_kv_elems;
         for (int rk = 0; rk < 2; ++rk) {
             check(hipSetDevice(rk));
             auto sr = target.r[rk]->stream.get();
             for (auto *buf : {&target.r[rk]->keys, &target.r[rk]->vals})
                 for (int i = 3; i < 52; i += 4) {
                     const size_t cnt = size_t(anchor) * tp_kv;
-                    auto *dev = buf->data() + size_t(cache_rows(i, target_capacity)) * tp_kv;
+                    auto *dev = buf->data() + t_base + size_t(cache_rows(i, target_capacity)) * tp_kv;
                     check(hipMemcpyWithStream(restore ? dev : host_data, restore ? host_data : dev,
                                               cnt * sizeof(_Float16),
                                               restore ? hipMemcpyHostToDevice : hipMemcpyDeviceToHost, sr));
@@ -2800,14 +2805,15 @@ public:
 
     void allocate_rings() {
         check(hipSetDevice(0));
-        checkpoint = std::make_unique<Buffer<_Float16>>(ring_elements);
+        for (int s = 0; s < target.num_slots; ++s)
+            checkpoint[s] = std::make_unique<Buffer<_Float16>>(ring_elements);
     }
-    void save_rings() { copy_rings(false); saved_rows = encoded; }
+    void save_rings() { copy_rings(false); saved_rows[active_slot] = encoded; }
     void sync() {
         for (int k = 0; k < 2; ++k) { check(hipSetDevice(k)); target.r[k]->stream.sync(); }
         check(hipSetDevice(0));
     }
-    void restore_rings() { require(saved_rows == encoded, "Glimmer TP ring checkpoint mismatch"); copy_rings(true); }
+    void restore_rings() { require(saved_rows[active_slot] == encoded, "Glimmer TP ring checkpoint mismatch"); copy_rings(true); }
 
     struct Spill {
         std::unique_ptr<_Float16[]> data;
@@ -2815,7 +2821,7 @@ public:
         int rows = 0;
     };
     Spill spill(int anchor) {
-        require(saved_rows == anchor, "Glimmer TP spill checkpoint mismatch");
+        require(saved_rows[active_slot] == anchor, "Glimmer TP spill checkpoint mismatch");
         Spill slot;
         slot.elements = spill_elements(anchor);
         slot.data.reset(new _Float16[slot.elements]);
@@ -2828,36 +2834,69 @@ public:
         require(slot.data && slot.rows == anchor && slot.elements == spill_elements(anchor), "Glimmer TP spill mismatch");
         Prefix p = target.prefix;
         p.restore(anchor);
-        saved_rows = 0;
+        saved_rows[active_slot] = 0;
         copy_spill(slot.data.get(), anchor, true);
         sync();
         target.prefix = p;
-        encoded = saved_rows = anchor;
+        encoded = saved_rows[active_slot] = anchor;
         restore_rings();
         sync();
     }
     void save_host(int slot) {
         require(slot >= 0 && slot < host_slots, "Glimmer TP host checkpoint slot");
-        auto &entry = host[slot];
+        auto &entry = host[active_slot][slot];
         entry.rows = 0;
         if (!entry.data) entry.data.reset(new _Float16[ring_elements]);
-        saved_rows = 0;
+        saved_rows[active_slot] = 0;
         save_rings();
         check(hipSetDevice(0));
-        check(hipMemcpyWithStream(entry.data.get(), checkpoint->data(), ring_elements * sizeof(_Float16),
+        check(hipMemcpyWithStream(entry.data.get(), checkpoint[active_slot]->data(), ring_elements * sizeof(_Float16),
                                   hipMemcpyDeviceToHost, d.stream.get()));
-        entry.rows = saved_rows;
+        entry.rows = saved_rows[active_slot];
     }
     void restore_host(int slot) {
         require(slot >= 0 && slot < host_slots, "Glimmer TP host checkpoint slot");
-        const auto &entry = host[slot];
+        const auto &entry = host[active_slot][slot];
         require(entry.rows > 0 && entry.rows == encoded && target.size() == encoded, "Glimmer TP host checkpoint mismatch");
-        saved_rows = 0;
+        saved_rows[active_slot] = 0;
         check(hipSetDevice(0));
-        check(hipMemcpyWithStream(checkpoint->data(), entry.data.get(), ring_elements * sizeof(_Float16),
+        check(hipMemcpyWithStream(checkpoint[active_slot]->data(), entry.data.get(), ring_elements * sizeof(_Float16),
                                   hipMemcpyHostToDevice, d.stream.get()));
-        saved_rows = entry.rows;
+        saved_rows[active_slot] = entry.rows;
         restore_rings();
+    }
+    // Instant GPU-to-GPU prefix clone from another slot (active or idle) into active_slot.
+    void clone_prefix_from(int src_slot, int keep, int src_host_cp = -1) {
+        require(src_slot >= 0 && src_slot < target.num_slots && src_slot != active_slot, "Glimmer TP clone slot");
+        require(keep > 0 && keep % prefill_rows == 0, "Glimmer TP clone keep");
+        const size_t src_base = size_t(src_slot) * tp_slot_kv_elems;
+        const size_t dst_base = size_t(active_slot) * tp_slot_kv_elems;
+        for (int rk = 0; rk < 2; ++rk) {
+            check(hipSetDevice(rk));
+            auto sr = target.r[rk]->stream.get();
+            for (auto *buf : {&target.r[rk]->keys, &target.r[rk]->vals})
+                for (int i = 3; i < 52; i += 4) {
+                    const size_t off = size_t(cache_rows(i, target_capacity)) * tp_kv;
+                    check(hipMemcpyAsync(buf->data() + dst_base + off, buf->data() + src_base + off,
+                                         size_t(keep) * tp_kv * sizeof(_Float16), hipMemcpyDeviceToDevice, sr));
+                }
+        }
+        check(hipSetDevice(0));
+        if (src_host_cp >= 0) {
+            require(src_host_cp < host_slots && host[src_slot][src_host_cp].rows == keep, "Glimmer TP clone host cp");
+            check(hipMemcpyWithStream(checkpoint[active_slot]->data(), host[src_slot][src_host_cp].data.get(),
+                                      ring_elements * sizeof(_Float16), hipMemcpyHostToDevice, d.stream.get()));
+        } else {
+            require(saved_rows[src_slot] == keep, "Glimmer TP clone anchor");
+            check(hipMemcpyAsync(checkpoint[active_slot]->data(), checkpoint[src_slot]->data(),
+                                 ring_elements * sizeof(_Float16), hipMemcpyDeviceToDevice, d.stream.get()));
+        }
+        Prefix p = target.prefix;
+        p.restore(keep);
+        target.prefix = p;
+        encoded = saved_rows[active_slot] = keep;
+        restore_rings();
+        sync();
     }
 
     void select_slot(int s) {

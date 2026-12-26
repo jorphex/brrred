@@ -308,7 +308,7 @@ void run_production(const char *path,const char *draft_path) {
     if(tp2) {
         TpTarget target(path,src,conc);
         TpDraft draft(target,draft_path,weights);
-        if(conc==1) draft.allocate_rings();
+        draft.allocate_rings();
         resident::synchronize();
         resident::quiet();
         resident::publish("ready");
@@ -318,7 +318,7 @@ void run_production(const char *path,const char *draft_path) {
                     "Glimmer production release");
             engine::hip::check(engine::hip::cleanup_status);
         };
-        if(conc>1) production::serve_concurrent(STDIN_FILENO,limit,target,draft,check_fn,conc);
+        if(conc>1) production::serve_concurrent(STDIN_FILENO,limit,target,draft,check_fn,conc,step,slots);
         else production::serve(STDIN_FILENO,limit,target,draft,check_fn,step,cache_generated,slots);
         return;
     }
