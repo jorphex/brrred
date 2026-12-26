@@ -58,7 +58,7 @@ The HTTP server exposes nine routes.
 | `stream_options` | object | Omitted | Set `{"include_usage": true}` to emit a final usage and timings chunk before `[DONE]`. |
 | `stop` | string or array | Omitted | Up to 4 stop strings. |
 | `tools` | array | Omitted | OpenAI function tool definitions (`type: "function"`). Supported on Glimmer and NemoChonk. |
-| `tool_choice` | string or object | `"auto"` | Supports `"auto"`, `"none"`, `"required"`, or a named function object. |
+| `tool_choice` | string or object | `"auto"` | `"auto"` or `"none"` on Glimmer; NemoChonk also accepts `"required"` and named function objects. |
 | `parallel_tool_calls` | boolean | `true` | Controls whether multiple tool calls are allowed in one turn. |
 | `response_format` | object | `{"type": "text"}` | Supports `text`, `json_object`, and `json_schema` in production mode across all models. |
 
@@ -66,7 +66,7 @@ When `--any-model` is enabled, common client fields such as `cache_prompt`, `rep
 
 ## Chat completions response fields
 
-Each completion response includes standard OpenAI fields plus two extensions.
+Each completion response includes standard OpenAI fields plus these details and extensions.
 
 - `choices[0].message.reasoning_content`: Separate reasoning text when thinking is enabled. In streaming mode, reasoning arrives in `choices[0].delta.reasoning_content`.
 - `choices[0].logprobs.content`: Exact token log-probabilities and `top_logprobs` when `logprobs: true` is requested on NemoChonk or Glimmer.

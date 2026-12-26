@@ -10,8 +10,8 @@ Run the offline check script to confirm that C++ compilation and Python dependen
 python3 -B benchmarks/check.py
 ```
 
-The command compiles the CPU library and test binaries, runs `ruff`, and passes all 14 CTest suites.
-You should see `100% tests passed, 0 tests failed out of 14` at the end of the output.
+The command compiles the CPU library and test binaries, runs `ruff`, and passes all 13 CTest suites.
+You should see `100% tests passed, 0 tests failed out of 13` at the end of the output.
 
 ## Build the HIP production binaries
 
@@ -85,22 +85,23 @@ python3 -B -m src.serve nemochonk \
 	--port 8091
 ```
 
-### Serve Muse Glimmer 1.5 30B on one GPU
+### Serve Muse Glimmer 1.5 30B on one or two GPUs
 
 Set `ENGINE_API_KEY` if you want bearer authentication on loopback.
+Pass one GPU PCI address for 1-GPU mode, or two addresses with `--gpus` to enable 2-GPU TP=2 (add `--sample-depth 7` for full DFlash2 speed).
 
 ```bash
 ENGINE_API_KEY=local-secret python3 -B -m src.serve glimmer \
 	/path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
 	--draft /path/to/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+	--gpus 0000:01:00.0,0000:02:00.0 \
+	--sample-depth 7 \
 	--checkpoint-step 4096 \
-	--cache-slots 2 \
+	--cache-slots 4 \
 	--cache-generated \
 	--warm \
 	--port 8019
 ```
-
-Pass `--gpus` to pin a specific card when your host has multiple GPUs.
 
 ### Serve Swift Qwen4 35B A3B on two GPUs
 
