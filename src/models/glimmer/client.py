@@ -188,7 +188,9 @@ class Production:
     def _mux_reader_loop(self, channel):
         try:
             while True:
-                body = frames.recv_frame(channel, time.monotonic() + 3600, maximum=4096)
+                if not select.select([channel], [], [], 1.0)[0]:
+                    continue
+                body = frames.recv_frame(channel, time.monotonic() + 30, maximum=4096)
                 tag = body[:1]
                 if tag == b"Q":
                     self._mux_shutdown_ev.set()
