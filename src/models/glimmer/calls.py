@@ -58,16 +58,19 @@ def _frame(tokenizer, ids, first):
 
 
 def _tool_call(tokenizer, name, body, schemas, *, lenient=False):
-    check(name in schemas, "unknown tool recipient")
+    known = bool(schemas and name in schemas)
+    if not known:
+        check(lenient, "unknown tool recipient")
+    schema = schemas[name] if known else {"additionalProperties": True}
     raw = tokenizer.decode(body).decode("utf-8", errors="replace" if lenient else "strict")
     try:
-        return name, _arguments(name, schemas[name], raw)
+        return name, _arguments(name, schema, raw)
     except ValueError as exc:
         if not lenient:
             raise
         # First retry allowing literal <atem: text inside otherwise valid parameters (e.g. code edits).
         try:
-            parsed = _arguments(name, schemas[name], raw, allow_atem=True)
+            parsed = _arguments(name, schema, raw, allow_atem=True)
             _LOG.warning("Glimmer tool call %s contained literal ATEM text; recovered valid JSON arguments", name)
             return name, parsed
         except ValueError:

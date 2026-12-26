@@ -170,6 +170,11 @@ class FunctionTest(unittest.TestCase):
             prior = CALL | {"function": {"name": "weather", "arguments": raw_args}}
             replayed, _ = prepare_tools([USER, ASSISTANT | {"tool_calls": [prior]}, WEATHER_RESULT], TOOLS, lenient=True)
             self.assertEqual(replayed[1]["tool_calls"][0]["function"]["arguments"], expected_val)
+        # Lenient replay also tolerates historical unknown tool names (so model can recover after error tool result).
+        unk = CALL | {"function": {"name": "bogus_tool", "arguments": '{"q":"hi"}'}}
+        replayed_unk, _ = prepare_tools([USER, ASSISTANT | {"tool_calls": [unk]},
+                                         WEATHER_RESULT | {"name": "bogus_tool"}], TOOLS, lenient=True)
+        self.assertEqual(replayed_unk[1]["tool_calls"][0]["function"]["name"], "bogus_tool")
 
     def test_repeated_function(self):
         other = CALL | {"id": "call_b", "function": {"name": "weather", "arguments": '{"city":"Oslo"}'}}

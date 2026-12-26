@@ -3,12 +3,13 @@
 import codecs
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
+import logging
 
 from src.core.gguf import check
 from src.models.glimmer.calls import parse_frame, recipient
 from src.models.glimmer.chat import BOS, END, WIDE_CONTEXT
 
-
+_LOG = logging.getLogger(__name__)
 START, MESSAGE = 200022, 200023
 EOS, EOM, EOT = END
 TEXT = ("user", "self", "commentary")
@@ -77,9 +78,19 @@ def deltas(tokenizer, ids, schemas, limit, *, lenient=False, continue_final=Fals
                     if target in TEXT:
                         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                         frame.clear()
-                    else:
-                        check(schemas and target in schemas, "unknown tool recipient")
+                    elif schemas and target in schemas:
                         frame.append(token)
+                    elif lenient:
+                        if schemas:
+                            _LOG.warning("Glimmer unknown tool recipient %r; emitting tool call for client recovery", target)
+                            frame.append(token)
+                        else:
+                            _LOG.warning("Glimmer unexpected tool recipient %r with no tools; streaming as content", target)
+                            target = "user"
+                            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                            frame.clear()
+                    else:
+                        check(False, "unknown tool recipient")
                 else:
                     # One start ID and at most one ID per ASCII header byte.
                     check(token < BOS and len(frame) < 1 + len(b"assistant to=") + 64, "invalid assistant header")

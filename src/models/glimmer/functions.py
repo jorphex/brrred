@@ -188,7 +188,8 @@ def _call(call, schemas, *, lenient=False):
           and isinstance(call["id"], str) and call["id"].strip(), "expected a function call with an id")
     fn = call["function"]
     check(isinstance(fn, dict) and fn.keys() == {"name", "arguments"} and isinstance(fn["name"], str)
-          and fn["name"] in schemas and isinstance(fn["arguments"], str), "invalid or unknown function call")
+          and (fn["name"] in schemas or (lenient and _named(fn["name"])))
+          and isinstance(fn["arguments"], str), "invalid or unknown function call")
     try:
         args = json.loads(fn["arguments"], object_pairs_hook=_unique)
         _check_json(args, allow_atem=lenient)

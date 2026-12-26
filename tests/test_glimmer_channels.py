@@ -80,6 +80,16 @@ class ChannelsTest(unittest.TestCase):
                                                               {"token": "B", "logprob": -2.3, "bytes": [66]}]})
         self.assertIsNone(cf_out[1].logprob)
         self.assertTrue(cf_out[1].stop)
+        # Lenient streaming handles unknown tool recipients without crashing (tool call when tools exist, text when not).
+        unk_call = (b'<atem:function_calls>\n<atem:invoke name="bogus">\n'
+                    b'<atem:parameter name="q">hi</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+        unk_ids = [*b" to=bogus", MESSAGE, *unk_call, EOT]
+        unk_out = list(deltas(Bytes(), unk_ids, SCHEMAS, len(unk_ids), lenient=True))
+        self.assertEqual(unk_out[-1].call, ("bogus", '{"q":"hi"}'))
+        no_tools_ids = [*b" to=bogus", MESSAGE, *b"hello", EOT]
+        no_tools_out = list(deltas(Bytes(), no_tools_ids, None, len(no_tools_ids), lenient=True))
+        self.assertEqual("".join(d.content for d in no_tools_out), "hello")
+        self.assertTrue(no_tools_out[-1].stop)
 
     def test_invalid_frames(self):
         for ids in ([START], [MESSAGE], [EOM], [*b" to=", EOT], [*b" to=unknown", MESSAGE],
