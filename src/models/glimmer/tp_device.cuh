@@ -336,6 +336,56 @@ static __global__ void flash_merge_tp_dyn(const float *__restrict__ scratch, flo
     out[head * dim + j] = result / ((sums[0] + sums[1]) + (sums[2] + sums[3]));
 }
 
+static __global__ void flash_merge_long_tp_dyn(const float *__restrict__ scratch, float *__restrict__ out,
+                                               const int *__restrict__ d_pos, int width, int stride) {
+    Attention a{*d_pos, width, stride, 1, false, true};
+    const int t = blockIdx.y, head = t * tp_heads + blockIdx.x, j = threadIdx.x;
+    const int count = (a.end(t) + flash_chunk - 1) / flash_chunk;
+    const float *record = scratch + head * a.stride;
+    __shared__ float peaks[8], sums[8], weights[flash_chunks], odd[dim];
+    float local[4], peak = -INFINITY;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = j + k * flash_threads;
+        local[k] = i < count ? record[i * flash_record + dim] : -INFINITY;
+        peak = fmaxf(peak, local[k]);
+    }
+    for (int i = 16; i; i /= 2) peak = fmaxf(peak, __shfl_xor(peak, i, 32));
+    if (j % 32 == 0) peaks[j / 32] = peak;
+    __syncthreads();
+    peak = peaks[j % 8];
+    for (int i = 4; i; i /= 2) peak = fmaxf(peak, __shfl_xor(peak, i, 8));
+    float sum = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = j + k * flash_threads;
+        if (i < count) {
+            const float scale = __expf(local[k] - peak);
+            weights[i] = scale;
+            sum = fmaf(record[i * flash_record + dim + 1], scale, sum);
+        }
+    }
+    for (int i = 16; i; i /= 2) sum += __shfl_xor(sum, i, 32);
+    if (j % 32 == 0) sums[j / 32] = sum;
+    __syncthreads();
+    float acc[4]{};
+    for (int i = j / dim; i < count; i += 8) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int row = i + 2 * k;
+            if (row < count) acc[k] = fmaf(record[row * flash_record + j % dim], weights[row], acc[k]);
+        }
+    }
+    const float result = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    if (j >= dim) odd[j - dim] = result;
+    __syncthreads();
+    if (j < dim) {
+        sum = sums[j % 8];
+        for (int i = 4; i; i /= 2) sum += __shfl_xor(sum, i, 8);
+        out[head * dim + j] = (result + odd[j]) / sum;
+    }
+}
+
 template<int N>
 static __global__ void qkvg_tp(ProjectionPair q, ProjectionPair k, ProjectionPair v, ProjectionPair gate,
                                const Activation *input) {
@@ -1335,11 +1385,11 @@ public:
         const bool half_prefill = (width == 4 * block_size || width == prefill_rows);
         const bool fused_decode = (!wide_prompt(width) && width < block_size);
 
-        // Fast HIP Graph path for common decode widths (1, 5, 8) when global_chunks <= 128 (<= 32K context).
+        // Fast HIP Graph path for common decode widths (1, 5, 8) across the full 256K context window.
         const int g_chunks = (pos + width + flash_chunk - 1) / flash_chunk;
         const int s_chunks = (std::min(pos + width, window + 15) + flash_chunk - 1) / flash_chunk;
         const int gslot = (width == 1) ? 0 : (width == 5) ? 1 : (width == 8) ? 2 : -1;
-        if (gslot >= 0 && g_chunks <= dim && (projection == Projection::leaders || projection == Projection::shortlist)) {
+        if (gslot >= 0 && (projection == Projection::leaders || projection == Projection::shortlist)) {
             const int attn_stride = flash_stride(target_capacity, width);
             for (int k = 0; k < 2; ++k) {
                 auto &dg = r[k]->graph[gslot];
@@ -1387,8 +1437,13 @@ public:
                         flash_tiles_tp_dyn<<<dim3(width, ch, 1), 32, 0, s>>>(
                             r[k]->q.data(), r[k]->keys.data() + kv_base, r[k]->vals.data() + kv_base,
                             r[k]->attention.data(), r[k]->d_pos.data(), width, attn_stride, sliding);
-                        flash_merge_tp_dyn<<<dim3(tp_heads, width), dim, 0, s>>>(
-                            r[k]->attention.data(), r[k]->context.data(), r[k]->d_pos.data(), width, attn_stride, sliding);
+                        if (!sliding && g_chunks > dim) {
+                            flash_merge_long_tp_dyn<<<dim3(tp_heads, width), flash_threads, 0, s>>>(
+                                r[k]->attention.data(), r[k]->context.data(), r[k]->d_pos.data(), width, attn_stride);
+                        } else {
+                            flash_merge_tp_dyn<<<dim3(tp_heads, width), dim, 0, s>>>(
+                                r[k]->attention.data(), r[k]->context.data(), r[k]->d_pos.data(), width, attn_stride, sliding);
+                        }
                         apply_gate_quantize<<<width * (tp_heads * dim / 256), 32, 0, s>>>(
                             r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data());
                         r[k]->mul_decode<_Float16>(l.o, r[k]->branch_a_h, tp_heads * dim, width, hidden);

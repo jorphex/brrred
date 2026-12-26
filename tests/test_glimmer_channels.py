@@ -90,6 +90,13 @@ class ChannelsTest(unittest.TestCase):
         no_tools_out = list(deltas(Bytes(), no_tools_ids, None, len(no_tools_ids), lenient=True))
         self.assertEqual("".join(d.content for d in no_tools_out), "hello")
         self.assertTrue(no_tools_out[-1].stop)
+        # Lenient streaming also recovers from stray control markers or missing start tokens without raising 500.
+        stray = [*USER, 65, START, 66, EOT]
+        stray_out = list(deltas(Bytes(), stray, None, len(stray), lenient=True))
+        self.assertEqual("".join(d.content for d in stray_out), "AB")
+        missing_start = [*SELF, 65, EOM, 66, EOT]
+        ms_out = list(deltas(Bytes(), missing_start, None, len(missing_start), lenient=True))
+        self.assertEqual("".join(d.content for d in ms_out), "B")
 
     def test_invalid_frames(self):
         for ids in ([START], [MESSAGE], [EOM], [*b" to=", EOT], [*b" to=unknown", MESSAGE],
