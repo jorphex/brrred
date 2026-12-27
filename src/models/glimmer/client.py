@@ -286,6 +286,10 @@ class Production:
             with self._mux_write_lock:
                 require(self._mux_channel is not None and self._mux_error is None,
                         "supervisor channel closed")
+                for offset, h_p, w_p, rgb in getattr(request, "images", ()):
+                    v_frame = b"V" + struct.pack("<IIII", rid, offset, h_p, w_p) + rgb
+                    frames.send_frame(self._mux_channel, v_frame, time.monotonic() + 30,
+                                      maximum=frames.MAX_VISION_BODY)
                 frames.send_frame(self._mux_channel, b"R" + frames.LENGTH.pack(rid) + wire,
                                   time.monotonic() + 15)
 

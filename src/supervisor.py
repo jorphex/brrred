@@ -10,6 +10,7 @@ import re
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,8 @@ from src.models.glimmer.frames import (  # noqa: E402
     CACHE_SLOTS,
     CHECKPOINT_STEPS,
     LENGTH,
+    MAX_BODY,
+    MAX_VISION_BODY,
     NemoChonkProgress,
     Progress,
     Prompt,
@@ -244,7 +247,7 @@ def _serve_concurrent(control, channel, args, env, passed, maximum, monitor):
                         for sock in readable:
                             poll()
                             if sock is channel:
-                                body = recv_frame(channel, time.monotonic() + 15, poll)
+                                body = recv_frame(channel, time.monotonic() + 30, poll, maximum=MAX_VISION_BODY)
                                 if body == b"Q":
                                     send_frame(parent, b"Q", time.monotonic() + 5)
                                     proc.wait(timeout=15)
@@ -253,11 +256,20 @@ def _serve_concurrent(control, channel, args, env, passed, maximum, monitor):
                                             "native shutdown")
                                     send_frame(channel, b"Q", time.monotonic() + 5)
                                     return 0
-                                require(len(body) >= 5 and body[:1] in (b"R", b"C"),
+                                require(len(body) >= 5 and body[:1] in (b"R", b"C", b"V"),
                                         "invalid concurrent command")
-                                if body[:1] == b"R":
-                                    decode(body[5:], maximum)
-                                send_frame(parent, body, time.monotonic() + 15, poll)
+                                if body[:1] == b"V":
+                                    require(len(body) >= 17, "invalid vision frame header")
+                                    _, _, h_p, w_p = struct.unpack_from("<IIII", body, 1)
+                                    require(h_p > 0 and w_p > 0 and h_p % 2 == 0 and w_p % 2 == 0
+                                            and len(body) == 17 + h_p * w_p * 14 * 14 * 3,
+                                            "invalid vision frame payload")
+                                    send_frame(parent, body, time.monotonic() + 30, poll, maximum=MAX_VISION_BODY)
+                                else:
+                                    require(len(body) <= MAX_BODY, "invalid concurrent frame size")
+                                    if body[:1] == b"R":
+                                        decode(body[5:], maximum)
+                                    send_frame(parent, body, time.monotonic() + 15, poll)
                             else:
                                 body = recv_frame(parent, time.monotonic() + 15, poll, maximum=4096)
                                 send_frame(channel, body, time.monotonic() + 5, poll)
@@ -272,7 +284,7 @@ def _serve_concurrent(control, channel, args, env, passed, maximum, monitor):
 
 def serve_production(family, control, binary, model, draft, gpus, maximum, *,
                      second=None, checkpoint_step=0, cache_slots=1, cache_generated=False, cache_ram_gb=0,
-                     lora=None, lora_scale=1.0, max_concurrent=1):
+                     lora=None, lora_scale=1.0, max_concurrent=1, mmproj=None):
     require(family in ("glimmer", "swift", "nemochonk"), "unsupported production family")
     require(1 <= maximum < WIDE_CONTEXT, "invalid production reply ceiling")
     require(checkpoint_step in CHECKPOINT_STEPS, "invalid checkpoint step")
@@ -290,6 +302,8 @@ def serve_production(family, control, binary, model, draft, gpus, maximum, *,
     env[max_env] = str(maximum)
     if family == "glimmer" and max_concurrent > 1:
         env["ENGINE_GLIMMER_MAX_CONCURRENT"] = str(max_concurrent)
+        if mmproj is not None:
+            env["ENGINE_GLIMMER_MMPROJ"] = str(mmproj)
     if family in ("glimmer", "nemochonk"):
         prefix = "ENGINE_NEMOCHONK" if family == "nemochonk" else "ENGINE_GLIMMER"
         if checkpoint_step:
@@ -464,6 +478,7 @@ def main(argv):
     parser.add_argument("--lora", type=Path)
     parser.add_argument("--lora-scale", type=float, default=1.0)
     parser.add_argument("--max-concurrent", type=int, default=1)
+    parser.add_argument("--mmproj", type=Path)
     args = parser.parse_args(argv)
 
     family = args.mode.removesuffix("-production")
@@ -488,6 +503,7 @@ def main(argv):
             second=second, checkpoint_step=args.checkpoint_step, cache_slots=args.cache_slots,
             cache_generated=args.cache_generated, cache_ram_gb=args.cache_ram_gb,
             lora=args.lora, lora_scale=args.lora_scale, max_concurrent=args.max_concurrent,
+            mmproj=args.mmproj,
         )
 
 

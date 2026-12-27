@@ -2,6 +2,8 @@
 #include "models/glimmer/frames.hpp"
 #include <charconv>
 #include <optional>
+#include <type_traits>
+#include <unordered_map>
 
 namespace production {
 using namespace engine::glimmer;
@@ -292,9 +294,9 @@ void serve(int fd,int max_reply,Target &target,Draft &draft,Check check,int step
 //   Native -> Host:  'K' + u32(req_id) + u32(cached)
 //                    'P'/'D' + u32(req_id) + u32(width) + u64(ns) + u32[ids] + LpEntry[lps]
 //                    'F' + u32(req_id) + u8(cancelled)
-template<class Target,class Draft,class Check>
+template<class Target,class Draft,class Check,class Vision=void>
 void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check check,int n_slots,
-                      int step=0,int cache_slots_arg=1) {
+                      int step=0,int cache_slots_arg=1,Vision *vision=nullptr) {
     using Clock=std::chrono::steady_clock;
     auto ignore=[](const char*,int,const Row &){};
     // Use 2048-token periodic checkpoints whenever checkpointing is enabled so medium system prompts cache immediately.
@@ -347,6 +349,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         int cp_max=0;                   // highest periodic checkpoint saved in host[idx][*]
     };
     std::vector<Slot> slots(n_slots);
+    std::unordered_map<uint32_t, std::vector<typename Target::VisionSpan>> pending_vision;
     int prefill_rr=0, decode_budget=0;
 
     auto spill_slot=[&](int idx) {
@@ -381,6 +384,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         }
         sl.active=false;
         sl.prefilling=false;
+        target.clear_vision(idx);
         uint8_t flag=cancelled?1:0;
         send_tagged('F',rid,&flag,1);
     };
@@ -399,6 +403,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         uint32_t rid=0;
         std::memcpy(&rid,body.data()+1,4);
         if(tag=='C') {
+            pending_vision.erase(rid);
             for(int i=0;i<n_slots;++i) {
                 if(slots[i].active && slots[i].req_id==rid) {
                     finish_slot(i,true);
@@ -407,9 +412,39 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
             }
             return true;
         }
+        if(tag=='V') {
+            if constexpr (!std::is_void_v<Vision>) {
+                require(vision!=nullptr,"Glimmer vision frame without --mmproj");
+                require(body.size()>=17,"Glimmer vision frame header");
+                uint32_t v_off=0, hp=0, wp=0;
+                std::memcpy(&v_off,body.data()+5,4);
+                std::memcpy(&hp,body.data()+9,4);
+                std::memcpy(&wp,body.data()+13,4);
+                const size_t rgb_bytes=size_t(hp)*14*size_t(wp)*14*3;
+                require(body.size()==17+rgb_bytes,"Glimmer vision frame size");
+                auto d_emb=vision->encode_rgb(reinterpret_cast<const uint8_t *>(body.data()+17),int(hp),int(wp));
+                typename Target::VisionSpan span;
+                span.start=int(v_off);
+                span.count=int((hp/2)*(wp/2));
+                span.d_emb=std::move(d_emb);
+                pending_vision[rid].push_back(std::move(span));
+                return true;
+            } else {
+                require(false,"Glimmer vision unsupported in this build");
+            }
+        }
         require(tag=='R',"Glimmer concurrent command tag");
         Request req=parse_request(std::string_view(body).substr(5),max_reply);
+        std::vector<typename Target::VisionSpan> req_vision;
+        if(auto vit=pending_vision.find(rid); vit!=pending_vision.end()) {
+            req_vision=std::move(vit->second);
+            pending_vision.erase(vit);
+        }
         const int boundary=checkpoint(req);
+        int cache_limit=boundary;
+        for(const auto &vs:req_vision) {
+            cache_limit=std::min(cache_limit,(vs.start/prefill_rows)*prefill_rows);
+        }
 
         // Candidate match kinds:
         // 0=cold, 1=idle own anchor, 2=idle own periodic cp, 3=GPU D2D clone from any slot, 4=host-RAM spill
@@ -420,7 +455,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
             if(slots[i].anchor_pos<min_anchor) { min_anchor=slots[i].anchor_pos; fallback_dst=i; }
             const auto &sl=slots[i];
             if(sl.cached_tokens.empty()) continue;
-            const int m=match_len(sl.cached_tokens,req.tokens,boundary);
+            const int m=match_len(sl.cached_tokens,req.tokens,cache_limit);
             if(sl.anchor_pos>0 && m>=sl.anchor_pos && sl.anchor_pos>best_keep) {
                 best_dst=i; best_keep=sl.anchor_pos; best_kind=1; best_src=i; best_cp=-1; best_spill=-1;
             }
@@ -437,7 +472,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         for(int s=0;s<n_slots;++s) {
             const auto &sl=slots[s];
             if(sl.cached_tokens.empty()) continue;
-            const int m=match_len(sl.cached_tokens,req.tokens,boundary);
+            const int m=match_len(sl.cached_tokens,req.tokens,cache_limit);
             if(sl.anchor_pos>0 && m>=sl.anchor_pos && sl.anchor_pos>best_keep) {
                 best_dst=fallback_dst; best_keep=sl.anchor_pos; best_kind=3; best_src=s; best_cp=-1; best_spill=-1;
             }
@@ -453,7 +488,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         for(int i=0;i<int(inactive.size());++i) {
             const auto &ids=inactive[i].prefix;
             const int n=int(ids.size());
-            if(n>best_keep && n<=boundary && std::equal(ids.begin(),ids.end(),req.tokens.begin())) {
+            if(n>best_keep && n<=cache_limit && std::equal(ids.begin(),ids.end(),req.tokens.begin())) {
                 best_dst=fallback_dst; best_keep=n; best_kind=4; best_src=-1; best_cp=-1; best_spill=i;
             }
         }
@@ -498,6 +533,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
             sl.cp_max=0;
         }
 
+        target.set_vision(best_dst,std::move(req_vision));
         sl.cached_tokens.assign(req.tokens.begin(),req.tokens.begin()+best_keep);
         sl.active=true;
         sl.prefilling=true;
@@ -527,7 +563,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
             check();
             if(n<=0) break;
             require(in.revents&POLLIN,"Glimmer concurrent poll");
-            if(!handle_cmd(recv_frame(fd))) return;
+            if(!handle_cmd(engine::frames::recv_frame(fd,16u<<20))) return;
             active_cnt=0;
             for(const auto &sl:slots) active_cnt+=sl.active;
         }

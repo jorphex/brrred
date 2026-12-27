@@ -203,17 +203,56 @@ def _call(call, schemas, *, lenient=False):
     return call | {"function": fn | {"arguments": args}}
 
 
-def normalize_content(value):
+def _extract_image_url(part):
+    kind = part.get("type")
+    if kind == "image_url":
+        check(part.keys() == {"type", "image_url"}, "invalid image_url content part")
+        val = part["image_url"]
+        if isinstance(val, dict):
+            check(val.keys() <= {"url", "detail"} and "url" in val, "invalid image_url object")
+            return val["url"]
+        return val
+    if kind in ("image", "input_image"):
+        val = part.get("image_url", part.get("url"))
+        if isinstance(val, dict):
+            return val.get("url")
+        return val
+    return None
+
+
+def normalize_content(value, *, images_out=None):
     if isinstance(value, list):
-        check(value and all(isinstance(p, dict) and p.keys() == {"type", "text"} and
-                            p["type"] == "text" and isinstance(p["text"], str) for p in value),
-              "only text content parts are supported")
-        return "".join(p["text"] for p in value)
+        if images_out is None:
+            check(value and all(isinstance(p, dict) and p.keys() == {"type", "text"} and
+                                p["type"] == "text" and isinstance(p["text"], str) for p in value),
+                  "only text content parts are supported")
+            return "".join(p["text"] for p in value)
+        from src.models.glimmer.vision import preprocess_image
+
+        check(bool(value), "content parts must be nonempty")
+        parts = []
+        has_img = False
+        for p in value:
+            check(isinstance(p, dict), "expected content part object")
+            kind = p.get("type")
+            if kind == "text":
+                check(p.keys() == {"type", "text"} and isinstance(p["text"], str), "invalid text content part")
+                parts.append({"type": "text", "text": p["text"]})
+            elif kind in ("image_url", "image", "input_image"):
+                url = _extract_image_url(p)
+                images_out.append(preprocess_image(url))
+                parts.append({"type": "image"})
+                has_img = True
+            else:
+                raise ValueError(f"unsupported content part type: {kind!r}")
+        if not has_img:
+            return "".join(p["text"] for p in parts)
+        return parts
     check(isinstance(value, str), "expected text content")
     return value
 
 
-def prepare_tools(messages, tools, *, lenient=False, continue_final=False):
+def prepare_tools(messages, tools, *, lenient=False, continue_final=False, images_out=None):
     try:
         schemas = _schemas(tools)
     except RecursionError:
@@ -235,7 +274,7 @@ def prepare_tools(messages, tools, *, lenient=False, continue_final=False):
             if "name" in msg:
                 check(isinstance(msg["name"], str) and msg["name"] == name,
                       "tool result name does not match pending tool call")
-            replies[key] = msg | {"name": name, "content": normalize_content(content)}
+            replies[key] = msg | {"name": name, "content": normalize_content(content, images_out=images_out)}
             slots.append(name)
             # Jinja labels results by name only. Preserve interleaving across
             # functions, but pair repeated calls with results in call order.
@@ -268,7 +307,7 @@ def prepare_tools(messages, tools, *, lenient=False, continue_final=False):
         else:
             check(fields == {"role", "content"} and role in ("system", "developer", "user", "assistant"),
                   "expected text chat role and content")
-        result.append(msg | {"content": normalize_content(content)})
+        result.append(msg | {"content": normalize_content(content, images_out=images_out if role == "user" else None)})
     if continue_final:
         check(not pending and result[-1]["role"] == "assistant" and "tool_calls" not in result[-1],
               "continue_final_message requires last message to be assistant text")

@@ -48,13 +48,39 @@ class ChatRequest:
     schemas: dict | None = None
     stop: tuple[str, ...] = ()
     parallel: bool = True
+    images: tuple = ()
 
     @property
     def prompt_tokens(self):
         return len(self.ids)
 
 
-def _messages(messages, *, extended=False, continue_final=False):
+def _expand_vision_ids(ids, raw_images):
+    if not raw_images:
+        return ids, ()
+    from src.models.glimmer.vision import IMAGE_END_TOKEN, IMAGE_PATCH_TOKEN, IMAGE_START_TOKEN
+
+    out = []
+    spans = []
+    img_idx = 0
+    for tok in ids:
+        if tok == IMAGE_PATCH_TOKEN:
+            check(img_idx < len(raw_images), "unexpected vision placeholder in prompt")
+            h_p, w_p, rgb = raw_images[img_idx]
+            img_idx += 1
+            n_vis = (h_p // 2) * (w_p // 2)
+            out.append(IMAGE_START_TOKEN)
+            offset = len(out)
+            out.extend([IMAGE_PATCH_TOKEN] * n_vis)
+            out.append(IMAGE_END_TOKEN)
+            spans.append((offset, h_p, w_p, rgb))
+        else:
+            out.append(tok)
+    check(img_idx == len(raw_images), "image placeholder mismatch")
+    return out, tuple(spans)
+
+
+def _messages(messages, *, extended=False, continue_final=False, images_out=None):
     check(isinstance(messages, list) and messages and (extended or len(messages) <= 16),
           "expected messages" if extended else "expected 1 to 16 messages")
     result = []
@@ -68,7 +94,8 @@ def _messages(messages, *, extended=False, continue_final=False):
             fields = fields - {"reasoning_content"}
         check(fields == {"role", "content"} and msg["role"] in ("system", "developer", "user", "assistant"),
               "expected text chat role and content")
-        result.append(msg | {"content": normalize_content(msg["content"])})
+        result.append(msg | {"content": normalize_content(
+            msg["content"], images_out=images_out if msg["role"] == "user" else None)})
     if continue_final:
         check(result[-1]["role"] == "assistant", "continue_final_message requires last message to be assistant")
     else:
@@ -219,6 +246,7 @@ class ChatModel:
     glimmer_context = CHAT_CONTEXT
     max_output_tokens = 128
     production = False
+    has_vision = False
 
     def __init__(self, family, tokenizer, depth=0):
         check(family in MODELS, "unsupported chat model")
@@ -266,12 +294,14 @@ class ChatModel:
             check(limit <= maximum, f"output limit must be 1 to {maximum}")
         swift = self.family == "swift"
         sampling = _nemo_sampling(body) if lenient else _sampling(body, swift, extended=self.production)
+        raw_images = [] if (self.family == "glimmer" and self.has_vision) else None
+        vision_spans = ()
         if lenient:
             messages = body.get("messages") if use_tools else _nemo_messages(body.get("messages"))
         else:
             cf = bool(body.get("continue_final_message", False)) if (self.production and not swift) else False
             messages = body.get("messages") if use_tools else _messages(body.get("messages"), extended=self.production,
-                                                                        continue_final=cf)
+                                                                        continue_final=cf, images_out=raw_images)
         schemas = None
         effort = body.get("reasoning_effort")
         if effort is None and lenient:
@@ -341,14 +371,17 @@ class ChatModel:
                 messages = [{"role": "system", "content": note}, *messages]
             if use_tools:
                 tools = body["tools"]
-                messages, schemas = prepare_tools(messages, tools, lenient=True, continue_final=continue_final)
+                messages, schemas = prepare_tools(messages, tools, lenient=True, continue_final=continue_final,
+                                                  images_out=raw_images)
                 if body.get("tool_choice") == "none":
                     tools = schemas = None
                 ids = self.tokenizer.render(messages, effort, tools=tools, continue_final=continue_final)
-            elif continue_final or (self.production and any("reasoning_content" in msg for msg in messages)):
+            elif raw_images or continue_final or (self.production and any("reasoning_content" in msg for msg in messages)):
                 ids = self.tokenizer.render(messages, effort, continue_final=continue_final)
             else:
                 ids = self.tokenizer.chat(messages, effort=effort)
+            if raw_images:
+                ids, vision_spans = _expand_vision_ids(ids, raw_images)
             check(len(ids) + limit <= self.glimmer_context,
                   f"Glimmer prompt plus output limit exceeds {self.glimmer_context} tokens")
             if self.depth:
@@ -359,7 +392,7 @@ class ChatModel:
             if continue_final:
                 sampling["continue_final"] = True
         return ChatRequest(ids, limit, {"ids": ids, "limit": limit, **sampling}, effort != "off", schemas,
-                           stops, body.get("parallel_tool_calls", True))
+                           stops, body.get("parallel_tool_calls", True), vision_spans)
 
     def tokenize(self, body) -> list[int]:
         """Tokenize raw text (`content`/`prompt`) or a chat request (`messages`) without running the GPU."""
@@ -390,7 +423,7 @@ class ChatModel:
         """Return llama-server-compatible model metadata (context window and output limit)."""
         n_ctx = (self.swift_context if self.family == "swift"
                  else WIDE_CONTEXT if self.family == "nemochonk" else self.glimmer_context)
-        return {
+        info = {
             "model_alias": self.id,
             "default_generation_settings": {
                 "n_ctx": n_ctx,
@@ -398,6 +431,9 @@ class ChatModel:
             },
             "total_slots": getattr(self, "total_slots", 1),
         }
+        if self.has_vision:
+            info["modalities"] = {"vision": True}
+        return info
 
     def pieces(self, request: ChatRequest, ids: Iterable[int]) -> Iterator[str | ToolCalls | Delta | None]:
         """Count every draw and expose only final text."""

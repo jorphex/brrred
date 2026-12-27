@@ -24,6 +24,7 @@ SWIFT_FIRST, SWIFT_TILE = 441, 448
 NEMO_TILE = 8192
 NEMO_DECODE_BATCH = 8
 MAX_BODY = HEADER.size + 4 * (WIDE_CONTEXT - 1)
+MAX_VISION_BODY = 16 << 20
 F32 = Struct("<f")
 
 
@@ -139,8 +140,8 @@ def _transfer(channel, view, writing, deadline, poll):
         view = view[n:]
 
 
-def send_frame(channel, body, deadline, poll=None):
-    check(0 < len(body) <= MAX_BODY, "invalid outgoing frame size")
+def send_frame(channel, body, deadline, poll=None, *, maximum=MAX_BODY):
+    check(0 < len(body) <= maximum <= MAX_VISION_BODY, "invalid outgoing frame size")
     _transfer(channel, memoryview(LENGTH.pack(len(body)) + body), True, deadline, poll)
 
 
@@ -148,7 +149,7 @@ def recv_frame(channel, deadline, poll=None, *, maximum=MAX_BODY):
     header = bytearray(LENGTH.size)
     _transfer(channel, memoryview(header), False, deadline, poll)
     size, = LENGTH.unpack(header)
-    check(0 < size <= maximum <= MAX_BODY, "invalid incoming frame size")
+    check(0 < size <= maximum <= MAX_VISION_BODY, "invalid incoming frame size")
     body = bytearray(size)
     _transfer(channel, memoryview(body), False, deadline, poll)
     return bytes(body)

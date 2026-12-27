@@ -1453,6 +1453,20 @@ public:
     int num_slots = 1;
     int active_slot = 0;
     Prefix saved_prefix[4];
+    struct VisionSpan {
+        int start = 0;
+        int count = 0;
+        std::shared_ptr<Buffer<float>> d_emb;
+    };
+    std::vector<VisionSpan> vision_spans[4];
+
+    void set_vision(int s, std::vector<VisionSpan> spans) {
+        require(s >= 0 && s < num_slots, "Glimmer TP vision slot");
+        vision_spans[s] = std::move(spans);
+    }
+    void clear_vision(int s) {
+        if (s >= 0 && s < num_slots) vision_spans[s].clear();
+    }
 
     // Draft-compatible Device on rank 0 (minimal KV, shares rank 0 taps and full output matrix).
     // Instead of a separate Device, TpDraft talks directly to TpTarget!
@@ -2089,6 +2103,24 @@ public:
             auto s = r[k]->stream.get();
             check(hipMemsetAsync(r[k]->error.data(), 0, sizeof(int), s));
             lookup_rows<<<dim3(hidden / 256, width), 256, 0, s>>>(r[k]->lookup->data(), r[k]->x.data(), batch);
+            if (!vision_spans[active_slot].empty()) {
+                for (const auto &vs : vision_spans[active_slot]) {
+                    const int lo = std::max(pos, vs.start);
+                    const int hi = std::min(pos + width, vs.start + vs.count);
+                    if (lo < hi) {
+                        const size_t dst_off = size_t(lo - pos) * hidden;
+                        const size_t src_off = size_t(lo - vs.start) * hidden;
+                        const size_t bytes = size_t(hi - lo) * hidden * sizeof(float);
+                        if (k == 0) {
+                            check(hipMemcpyAsync(r[0]->x.data() + dst_off, vs.d_emb->data() + src_off,
+                                                 bytes, hipMemcpyDeviceToDevice, s));
+                        } else {
+                            check(hipMemcpyPeerAsync(r[1]->x.data() + dst_off, 1, vs.d_emb->data() + src_off, 0,
+                                                     bytes, s));
+                        }
+                    }
+                }
+            }
             norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, r[k]->x.data(), hidden, 1e-5f, false);
             if (half_prefill) {
                 norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), r[k]->layers[0].pre->data(), r[k]->work.data(), hidden, 1e-5f, false);

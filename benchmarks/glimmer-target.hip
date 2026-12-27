@@ -3,6 +3,7 @@
 #ifdef ENGINE_GLIMMER_LONG
 #include "glimmer-production.hpp"
 #include "models/glimmer/tp_device.cuh"
+#include "models/glimmer/vision.cuh"
 #endif
 #include "models/glimmer/pipeline.hpp"
 #include "models/glimmer/visibility.hpp"
@@ -309,6 +310,10 @@ void run_production(const char *path,const char *draft_path) {
         TpTarget target(path,src,conc);
         TpDraft draft(target,draft_path,weights);
         draft.allocate_rings();
+        std::unique_ptr<GlimmerVision> vision;
+        if(const char *mmproj=std::getenv("ENGINE_GLIMMER_MMPROJ"); mmproj && *mmproj) {
+            vision=std::make_unique<GlimmerVision>(mmproj,target.r[0]->stream.get());
+        }
         resident::synchronize();
         resident::quiet();
         resident::publish("ready");
@@ -318,7 +323,7 @@ void run_production(const char *path,const char *draft_path) {
                     "Glimmer production release");
             engine::hip::check(engine::hip::cleanup_status);
         };
-        if(conc>1) production::serve_concurrent(STDIN_FILENO,limit,target,draft,check_fn,conc,step,slots);
+        if(conc>1) production::serve_concurrent(STDIN_FILENO,limit,target,draft,check_fn,conc,step,slots,vision.get());
         else production::serve(STDIN_FILENO,limit,target,draft,check_fn,step,cache_generated,slots);
         return;
     }

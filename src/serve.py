@@ -244,9 +244,10 @@ class SupervisedModel(ChatModel):
                  prefill_chunk=None, swift_context=None, resident=False, reuse_prefix=False,
                  mirror=False, mirror_three=False, gpus=None, production=False, max_output_tokens=None,
                  checkpoint_step=0, cache_slots=1, cache_generated=False, sample_depth=None,
-                 cache_ram_gb=0, lora=None, lora_scale=1.0, max_concurrent=1):
+                 cache_ram_gb=0, lora=None, lora_scale=1.0, max_concurrent=1, mmproj=None):
         self.production = production
         self.total_slots = max_concurrent
+        self.has_vision = mmproj is not None
         swift_production = production and family == "swift"
         nemochonk_production = production and family == "nemochonk"
         check(family != "nemochonk" or production, "NemoChonk requires production mode")
@@ -254,6 +255,8 @@ class SupervisedModel(ChatModel):
               "max_concurrent must be an integer in 1..4")
         check(max_concurrent == 1 or (production and family == "glimmer"),
               "--max-concurrent > 1 requires Glimmer production mode")
+        check(mmproj is None or (production and family == "glimmer" and max_concurrent > 1),
+              "--mmproj requires Glimmer production mode with --max-concurrent > 1")
         check(type(cache_ram_gb) is int and 0 <= cache_ram_gb <= 64 and (not cache_ram_gb or nemochonk_production),
               "cache RAM budget requires NemoChonk production mode (0..64 GiB)")
         check(lora is None or nemochonk_production, "--lora requires NemoChonk production mode")
@@ -344,6 +347,8 @@ class SupervisedModel(ChatModel):
             self.glimmer_context = WIDE_CONTEXT
         if production or prefill_chunk == 128:
             self.max_request_bytes = tokenizer.max_bytes = WIDE_BYTES
+        if self.has_vision:
+            self.max_request_bytes = 16 << 20
         if production:
             from src.models.glimmer.client import Production
             self.command[1] = f"{family}-production"
@@ -362,6 +367,8 @@ class SupervisedModel(ChatModel):
                     self.command.extend(["--lora-scale", str(lora_scale)])
             if max_concurrent > 1:
                 self.command.extend(["--max-concurrent", str(max_concurrent)])
+            if mmproj is not None:
+                self.command.extend(["--mmproj", str(mmproj)])
             self.session = Production(self.command, self.files, family=family, cache_generated=cache_generated,
                                       max_concurrent=max_concurrent)
             return
@@ -447,6 +454,8 @@ def main(argv=None):
     model_group.add_argument("family", choices=MODELS, help="model family")
     model_group.add_argument("model", type=Path, help="target GGUF file (first shard for Swift)")
     model_group.add_argument("--draft", type=Path, help="matching MTP or DFlash2 draft GGUF")
+    model_group.add_argument("--mmproj", type=Path,
+                             help="multimodal projector GGUF for vision (Glimmer TP=2 production)")
     model_group.add_argument("--lora", type=Path, help="GGUF LoRA adapter file (NemoChonk production)")
     model_group.add_argument("--lora-scale", type=float, default=1.0,
                              help="LoRA multiplier scale (default 1.0)")
@@ -564,6 +573,13 @@ def main(argv=None):
         parser.error("--queue-size must be nonnegative")
     if args.max_concurrent > 1 and not (args.serve_production and args.family == "glimmer"):
         parser.error("--max-concurrent > 1 requires Glimmer --serve-production")
+    if args.mmproj is not None:
+        if not (args.serve_production and args.family == "glimmer" and args.max_concurrent > 1):
+            parser.error("--mmproj requires Glimmer --serve-production with --max-concurrent > 1")
+        if len([n.strip() for n in (gpus or "").split(",") if n.strip()]) != 2:
+            parser.error("--mmproj requires 2 GPUs (TP=2)")
+        if not args.mmproj.is_file():
+            parser.error(f"--mmproj file not found: {args.mmproj}")
     if not _valid_prefill(args.family, args.prefill_chunk, args.swift_context):
         parser.error("--prefill-chunk accepts 14 or 28 for Swift and 32 or 128 for Glimmer. "
                      "--swift-context requires Swift and contexts above 4096 require --prefill-chunk 14")
@@ -598,7 +614,8 @@ def main(argv=None):
                             cache_ram_gb=args.cache_ram_gb,
                             lora=args.lora.absolute() if args.lora else None,
                             lora_scale=args.lora_scale,
-                            max_concurrent=args.max_concurrent)
+                            max_concurrent=args.max_concurrent,
+                            mmproj=args.mmproj.absolute() if args.mmproj else None)
 
     shutdown_error = None
 

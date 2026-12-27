@@ -42,7 +42,7 @@ The HTTP server exposes nine routes.
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `model` | string | Required unless `--any-model` | Must match the configured model ID unless `--any-model` is set. |
-| `messages` | array | Required | Objects with `role` (`system`, `developer`, `user`, `assistant`, or `tool`) and `content`. Assistant messages also accept `reasoning_content` and `tool_calls`. |
+| `messages` | array | Required | Objects with `role` (`system`, `developer`, `user`, `assistant`, or `tool`) and `content`. Assistant messages also accept `reasoning_content` and `tool_calls`. When Glimmer is started with `--mmproj`, `user` and `tool` messages also accept OpenAI multimodal content arrays with `image_url` / `image` / `input_image` parts (base64 data URLs, HTTP(S) URLs, or local paths). |
 | `max_completion_tokens` | integer | Server limit | Maximum generated tokens. `max_tokens` is accepted as an alias. |
 | `temperature` | number | `1` | `0` for greedy decoding, or `0.01` to `2`. |
 | `top_p` | number | `0.95` | Nucleus probability from `0.001` to `1`. |
@@ -84,6 +84,7 @@ Run `python3 -B -m src.serve <family> <model> [flags]`.
 | `--binary PATH` | All | Path to the compiled native HIP executable. Defaults to `build-prod/engine-<family>-target` (`engine-glimmer-long` for Glimmer). |
 | `--supervisor PATH` | All | Custom supervisor executable. Defaults to `src/supervisor.py`. |
 | `--draft PATH` | All | Path to the matching MTP (`nemochonk`) or DFlash2 (`glimmer`, `swift`) GGUF file. |
+| `--mmproj PATH` | Glimmer (TP=2) | Path to `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` for native HIP vision (`image_url`). Requires 2 `--gpus` and `--max-concurrent > 1`. |
 | `--lora PATH` | NemoChonk | Path to a GGUF v3 LoRA adapter file (`F16` or `F32`, applied at runtime on both TP=3 and PP=3). |
 | `--lora-scale FLOAT` | NemoChonk | Multiplier applied on top of `adapter.lora.alpha / rank`. Default is `1.0`. |
 | `--serve-production` | All | Enables 262,144-token production serving. Enabled by default when `--supervisor` is omitted. |
