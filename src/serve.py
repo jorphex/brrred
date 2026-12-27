@@ -210,8 +210,10 @@ class _Hy41Resident:
                     def _watch():
                         while not done_evt.is_set():
                             if cancel.wait(0.05):
-                                if not done_evt.is_set():
+                                while not done_evt.is_set():
                                     self._signal_cancel()
+                                    if done_evt.wait(0.05):
+                                        return
                                 return
                     watcher = threading.Thread(target=_watch, daemon=True)
                     watcher.start()

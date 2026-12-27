@@ -131,6 +131,7 @@ int main(int argc, char **argv) try {
         while (std::getline(std::cin, line)) {
             if (line == "QUIT") break;
             if (line.rfind("SAMPLE ", 0) == 0) {
+                pending_imgs.clear();
                 std::istringstream iss(line.substr(7));
                 engine::hy41::SamplingParams sp{};
                 if (!(iss >> sp.temperature >> sp.top_p >> sp.top_k >> sp.min_p
@@ -150,6 +151,7 @@ int main(int argc, char **argv) try {
                 std::istringstream iss(line.substr(4));
                 PendingImg pi{};
                 if (!(iss >> pi.offset >> pi.gh >> pi.gw) || !(std::getline(iss >> std::ws, pi.path)) || pi.path.empty()) {
+                    pending_imgs.clear();
                     std::printf("ERR malformed image\n");
                     std::fflush(stdout);
                     continue;
@@ -203,7 +205,7 @@ int main(int argc, char **argv) try {
                     sig ^= read_rgb_hash(pending_imgs[i].path, pending_imgs[i].gh, pending_imgs[i].gw, rgbs[i]) + 0x9e3779b97f4a7c15ULL + (sig << 6) + (sig >> 2);
                 }
                 if (sig == last_img_sig) {
-                    cached = eng.reuse_prefix(ids.data(), n_p);
+                    cached = eng.reuse_prefix(ids.data(), n_p, sig);
                 } else {
                     eng.reset();
                     cached = 0;
@@ -260,7 +262,7 @@ int main(int argc, char **argv) try {
             }
             const double tg_s = std::chrono::duration<double>(Clock::now() - t_tg0).count();
             const double tg_tps = (tg_s > 0.0 && emitted > 1) ? double(emitted - 1) / tg_s : 0.0;
-            if (!g_cancel_req) eng.save_kv_snapshot();
+            if (!g_cancel_req) eng.save_kv_snapshot(last_img_sig);
             const char *why = hit_stop ? "stop" : (g_cancel_req ? "cancel" : "length");
             std::printf("DONE %d %d %d %s %.1f %.1f\n", n_p, cached, emitted, why, pp_tps, tg_tps);
             std::fflush(stdout);

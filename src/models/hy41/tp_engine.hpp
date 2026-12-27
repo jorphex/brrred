@@ -261,7 +261,9 @@ public:
     std::vector<int32_t> history_;
     int max_ctx_ = 131072;
     int pos_ = 0;
+    int swa_valid_from_ = 0;
     int rope_delta_ = 0;
+    uint64_t img_sig_ = 0;
     double engram_ms_ = 0.0;
     std::unique_ptr<Hy41VisionEncoder> vision_;
 
@@ -530,7 +532,9 @@ public:
     struct KvSnapshot {
         std::vector<int32_t> tokens;
         int pos = 0;
+        int swa_valid_from = 0;
         int rope_delta = 0;
+        uint64_t img_sig = 0;
         std::array<std::vector<uint8_t>, kLayers> kv_cache;
         std::array<std::vector<float>, kLayers> kv_scales;
         std::array<std::vector<uint16_t>, kLayers> idx_pool_k; // raw _Float16 bytes for MLA layers
@@ -995,7 +999,9 @@ public:
 
     void reset() {
         pos_ = 0;
+        swa_valid_from_ = 0;
         rope_delta_ = 0;
+        img_sig_ = 0;
         history_.clear();
         live_swa_ckpts_.clear();
         sync_rope_delta();
@@ -1010,16 +1016,19 @@ public:
     }
 
     // Save current GPU-0 KV + DSA pools into host-RAM LRU cache (identical across all 3 GPUs!).
-    void save_kv_snapshot() {
+    void save_kv_snapshot(uint64_t img_sig = 0) {
+        img_sig_ = img_sig;
         if (pos_ < 128 || kv_pool_limit_bytes_ == 0) return;
         // Skip if an identical or longer prefix is already cached
         for (auto &s : kv_pool_) {
-            if (s.tokens == history_) { s.lru = ++kv_pool_tick_; return; }
+            if (s.img_sig == img_sig && s.tokens == history_) { s.lru = ++kv_pool_tick_; return; }
         }
         KvSnapshot snap;
         snap.tokens = history_;
         snap.pos = pos_;
+        snap.swa_valid_from = swa_valid_from_;
         snap.rope_delta = rope_delta_;
+        snap.img_sig = img_sig;
         snap.lru = ++kv_pool_tick_;
         size_t total_b = 0;
         auto &r0 = ranks_[0];
@@ -1060,16 +1069,17 @@ public:
     }
 
     // Exact multi-turn + multi-session KV prefix reuse (checks active GPU KV + 4K SWA checkpoints + host-RAM LRU pool!).
-    int reuse_prefix(const int32_t *prompt, int n_p) {
+    int reuse_prefix(const int32_t *prompt, int n_p, uint64_t img_sig = 0) {
         if (n_p <= 1) { reset(); return 0; }
-        auto eval_match = [](int snap_pos, int raw_c, const std::vector<SwaCheckpoint> &ckpts) -> std::pair<int, int> {
+        auto eval_match = [](int snap_pos, int swa_valid_from, int raw_c, const std::vector<SwaCheckpoint> &ckpts) -> std::pair<int, int> {
             // Returns (usable_pos, ckpt_index) where ckpt_index == -1 means direct SWA ring hit!
             if (raw_c <= 0) return {0, -1};
-            int direct = 0;
-            if (snap_pos <= kSwaCacheCap || (snap_pos - raw_c) <= (kSwaCacheCap - kSwaWindow)) {
-                direct = raw_c;
-                if ((snap_pos - direct) > 12) direct &= ~3;
-            }
+            int direct = raw_c;
+            // Tighten DSA ring guard to 4 (accounts for up to 7 speculative overshoot writes in 16-slot ring).
+            if ((snap_pos - direct) > 4) direct &= ~3;
+            // Direct hit requires every SWA key in [max(0, direct - kSwaWindow + 1) .. direct - 1] to be intact.
+            if (direct > 0 && std::max(0, direct - kSwaWindow + 1) < swa_valid_from) direct = 0;
+
             int best_ck_pos = 0, best_ck_idx = -1;
             for (int i = 0; i < int(ckpts.size()); ++i) {
                 if (ckpts[i].pos <= raw_c && ckpts[i].pos > best_ck_pos) {
@@ -1085,20 +1095,21 @@ public:
         int best_src = -1; // -1 = live, >=0 = kv_pool_[best_src]
         int best_pos = 0;
         int best_ck = -1;
-        if (!history_.empty()) {
+        if (!history_.empty() && img_sig_ == img_sig) {
             int raw_c = 0;
             const int lim = std::min(int(history_.size()), n_p - 1);
             while (raw_c < lim && history_[raw_c] == prompt[raw_c]) ++raw_c;
-            auto [p, ck] = eval_match(pos_, raw_c, live_swa_ckpts_);
+            auto [p, ck] = eval_match(pos_, swa_valid_from_, raw_c, live_swa_ckpts_);
             if (p > best_pos) { best_pos = p; best_ck = ck; best_src = -1; }
         }
         // 2. Check host-RAM LRU pool for a longer match (e.g. switching between conversations!)
         for (int i = 0; i < int(kv_pool_.size()); ++i) {
             const auto &s = kv_pool_[i];
+            if (s.img_sig != img_sig) continue;
             int raw_c = 0;
             const int lim = std::min(int(s.tokens.size()), n_p - 1);
             while (raw_c < lim && s.tokens[raw_c] == prompt[raw_c]) ++raw_c;
-            auto [p, ck] = eval_match(s.pos, raw_c, s.swa_ckpts);
+            auto [p, ck] = eval_match(s.pos, s.swa_valid_from, raw_c, s.swa_ckpts);
             if (p > best_pos) { best_pos = p; best_ck = ck; best_src = i; }
         }
         if (best_pos <= 0) { reset(); return 0; }
@@ -1128,20 +1139,30 @@ public:
                 }
             }
             sync_all();
-            if (best_ck >= 0) restore_swa_checkpoint(snap.swa_ckpts[best_ck]);
+            if (best_ck >= 0) {
+                restore_swa_checkpoint(snap.swa_ckpts[best_ck]);
+                swa_valid_from_ = std::max(0, snap.swa_ckpts[best_ck].pos - kSwaWindow);
+            } else {
+                swa_valid_from_ = snap.swa_valid_from;
+            }
             live_swa_ckpts_.clear();
             for (const auto &ck : snap.swa_ckpts) if (ck.pos <= best_pos) live_swa_ckpts_.push_back(ck);
             pos_ = best_pos;
-            rope_delta_ = snap.rope_delta;
+            rope_delta_ = (img_sig == 0) ? 0 : snap.rope_delta;
+            img_sig_ = img_sig;
             sync_rope_delta();
             history_.assign(snap.tokens.begin(), snap.tokens.begin() + best_pos);
             return best_pos;
         }
-        if (best_ck >= 0) restore_swa_checkpoint(live_swa_ckpts_[best_ck]);
+        if (best_ck >= 0) {
+            restore_swa_checkpoint(live_swa_ckpts_[best_ck]);
+            swa_valid_from_ = std::max(0, live_swa_ckpts_[best_ck].pos - kSwaWindow);
+        }
         live_swa_ckpts_.erase(
             std::remove_if(live_swa_ckpts_.begin(), live_swa_ckpts_.end(), [&](const SwaCheckpoint &ck) { return ck.pos > best_pos; }),
             live_swa_ckpts_.end());
         pos_ = best_pos;
+        if (img_sig == 0 && rope_delta_ != 0) { rope_delta_ = 0; sync_rope_delta(); }
         history_.resize(size_t(best_pos));
         return best_pos;
     }
@@ -1300,6 +1321,7 @@ public:
         }
 
         pos_ = a + n_acc + 1;
+        swa_valid_from_ = std::max(swa_valid_from_, (a + B_ver) - kSwaCacheCap);
         history_.resize(size_t(pos_));
         hip_check(hipSetDevice(0));
         hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data() + size_t(n_acc) * kHidden,
@@ -1365,6 +1387,7 @@ public:
                                      kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
         }
         pos_ += 1;
+        swa_valid_from_ = std::max(swa_valid_from_, pos_ - kSwaCacheCap);
         return best_id;
     }
 
@@ -1695,8 +1718,7 @@ public:
                     } else {
                         hy41_idx_prefill_iv_ig<<<T, 128, 0, rk.stream>>>(
                             rk.idx_ikp.data(), L.idx_tkn_w.data(), L.idx_kv_w.data(), L.idx_kg_w.data(),
-                            rk.idx_iv_tile.data(), rk.idx_ig_tile.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
-                            pos0, T, kRmsEps);
+                            rk.idx_iv_tile.data(), rk.idx_ig_tile.data(), kRmsEps);
                         const int g_start = pos0 >> 2;
                         const int g_end = (pos0 + T) >> 2;
                         if (g_end > g_start) {
@@ -1704,6 +1726,8 @@ public:
                                 rk.idx_iv_tile.data(), rk.idx_ig_tile.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
                                 L.idx_ape.data(), L.idx_kn_w.data(), L.idx_pool_k.data(), pos0, g_start, kRmsEps);
                         }
+                        hy41_idx_ring_commit<<<std::min(16, T), 128, 0, rk.stream>>>(
+                            rk.idx_iv_tile.data(), rk.idx_ig_tile.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(), pos0, T);
                     }
                     if (use_dsa) {
                         const int max_pools = max_ctx_ >> 2;
@@ -1836,6 +1860,7 @@ public:
         }
 
         pos_ += T;
+        swa_valid_from_ = std::max(swa_valid_from_, pos_ - kSwaCacheCap);
         if (!want_next_token) return -1;
 
         for (int r = 0; r < 3; ++r) {

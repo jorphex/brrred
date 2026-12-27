@@ -104,7 +104,7 @@ static __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float x) {
     int man = int((u >> 20) & 0x07u) + int((u >> 19) & 1u);
     if (man == 8) { man = 0; ++exp; }
     if (exp <= 0) return sign | 0x01u;
-    if (exp >= 15) return sign | 0x7Eu;
+    if (exp > 15 || (exp == 15 && man >= 7)) return sign | 0x7Eu;
     return sign | uint8_t((exp << 3) | man);
 }
 
@@ -1413,9 +1413,7 @@ static __global__ void hy41_idx_prefill_iv_ig(
     const float *__restrict__ kg_w,      // [128, 128] F32
     float *__restrict__ iv_tile,         // [T, 128]
     float *__restrict__ ig_tile,         // [T, 128]
-    float *__restrict__ iv_ring,         // [16, 128]
-    float *__restrict__ ig_ring,         // [16, 128]
-    int pos0, int T, float rms_eps) {
+    float rms_eps) {
     const int t = blockIdx.x, d = threadIdx.x;
     __shared__ float s_ik[128], smem[4];
     const float v = ikp[size_t(t) * 128 + d];
@@ -1437,11 +1435,23 @@ static __global__ void hy41_idx_prefill_iv_ig(
     }
     iv_tile[size_t(t) * 128 + d] = av;
     ig_tile[size_t(t) * 128 + d] = ag;
-    if (t >= T - 16) {
-        const int rslot = (pos0 + t) & 15;
-        iv_ring[rslot * 128 + d] = av;
-        ig_ring[rslot * 128 + d] = ag;
-    }
+}
+
+// Commit the last min(16, T) entries of iv_tile/ig_tile into the 16-slot ring AFTER hy41_idx_prefill_pools reads prior ring slots.
+static __global__ void hy41_idx_ring_commit(
+    const float *__restrict__ iv_tile,
+    const float *__restrict__ ig_tile,
+    float *__restrict__ iv_ring,
+    float *__restrict__ ig_ring,
+    int pos0, int T) {
+    const int n_tail = min(16, T);
+    const int idx = blockIdx.x;
+    if (idx >= n_tail) return;
+    const int t = T - n_tail + idx;
+    const int d = threadIdx.x;
+    const int rslot = (pos0 + t) & 15;
+    iv_ring[rslot * 128 + d] = iv_tile[size_t(t) * 128 + d];
+    ig_ring[rslot * 128 + d] = ig_tile[size_t(t) * 128 + d];
 }
 
 // Parallel prefill indexer step 2: finalize all completed 4-token pools in [pos0..pos0+T-1] in parallel!

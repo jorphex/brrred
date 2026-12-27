@@ -178,6 +178,10 @@ class Hy41Tokenizer:
                 yield Delta(reasoning_content=rem, reasoning=True) if (rem and in_think) else Delta(content=rem)
                 continue
             if in_tools:
+                if tid == TOOL_CALLS_END:
+                    in_tools = False
+                    yield Delta()
+                    continue
                 tool_buf.append(tid)
                 if tid == TOOL_CALL_END:
                     calls = parse_hy41_tool_calls(self._tok.decode(tool_buf, skip_special_tokens=False))
