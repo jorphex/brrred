@@ -336,10 +336,29 @@ class ChatModel:
             if len(ids) < hy41_ctx and len(ids) + limit > hy41_ctx:
                 limit = hy41_ctx - len(ids)
             check(len(ids) + limit <= hy41_ctx, f"HY4.1 prompt plus output limit exceeds {hy41_ctx} tokens")
-            sampling["depth"] = self.depth
+            # Forward full sampling + penalty params for HY4.1 (generation_config defaults: temp=0.9, top_p=1.0)
+            hy_temp = body.get("temperature")
+            hy_temp = 0.9 if hy_temp is None else float(hy_temp)
+            hy_top_p = body.get("top_p")
+            hy_top_p = 1.0 if hy_top_p is None else float(hy_top_p)
+            hy_top_k = body.get("top_k")
+            hy_top_k = 0 if (hy_top_k is None or int(hy_top_k) <= 0) else int(hy_top_k)
+            hy_min_p = float(body.get("min_p") or 0.0)
+            hy_pres = float(body.get("presence_penalty") or 0.0)
+            hy_freq = float(body.get("frequency_penalty") or 0.0)
+            hy_rep = body.get("repetition_penalty", body.get("repeat_penalty"))
+            hy_rep = 1.0 if hy_rep is None else float(hy_rep)
+            hy_seed = body.get("seed")
+            hy_seed = 0 if hy_seed is None else (int(hy_seed) & 0xFFFFFFFF)
+            row = {
+                "ids": ids, "limit": limit, "depth": self.depth,
+                "temperature": hy_temp, "top_p": hy_top_p, "top_k": hy_top_k, "min_p": hy_min_p,
+                "presence_penalty": hy_pres, "frequency_penalty": hy_freq,
+                "repetition_penalty": hy_rep, "seed": hy_seed,
+            }
             if continue_final:
-                sampling["continue_final"] = True
-            return ChatRequest(ids, limit, {"ids": ids, "limit": limit, **sampling}, not no_think, None,
+                row["continue_final"] = True
+            return ChatRequest(ids, limit, row, not no_think, None,
                                stops, body.get("parallel_tool_calls", True), vision_spans)
         if swift:
             json_schema = _response_schema(body) if self.production else None

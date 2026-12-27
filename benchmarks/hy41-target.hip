@@ -79,6 +79,7 @@ int main(int argc, char **argv) try {
 
     if (serve_mode) {
         // Resident line-delimited protocol on stdin/stdout:
+        //   SAMPLE <temp> <top_p> <top_k> <min_p> <pres_pen> <freq_pen> <rep_pen> <seed>
         //   IMG <offset> <gh> <gw> <rgb_path>
         //   REQ <max_tokens> <spec_k> <id0>,<id1>,...
         //   QUIT
@@ -103,6 +104,20 @@ int main(int argc, char **argv) try {
         };
         while (std::getline(std::cin, line)) {
             if (line == "QUIT") break;
+            if (line.rfind("SAMPLE ", 0) == 0) {
+                std::istringstream iss(line.substr(7));
+                engine::hy41::SamplingParams sp{};
+                if (!(iss >> sp.temperature >> sp.top_p >> sp.top_k >> sp.min_p
+                          >> sp.presence_penalty >> sp.frequency_penalty >> sp.repetition_penalty >> sp.seed)) {
+                    std::printf("ERR malformed sample\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                eng.set_sampling(sp);
+                std::printf("OK\n");
+                std::fflush(stdout);
+                continue;
+            }
             if (line.rfind("IMG ", 0) == 0) {
                 std::istringstream iss(line.substr(4));
                 PendingImg pi{};

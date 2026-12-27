@@ -143,6 +143,21 @@ class _Hy41Resident:
             tmpdir = None
             finished = False
             try:
+                row = request.row
+                temp = float(row.get("temperature", 0.0))
+                top_p = float(row.get("top_p", 1.0))
+                top_k = int(row.get("top_k", 0))
+                min_p = float(row.get("min_p", 0.0))
+                pres = float(row.get("presence_penalty", 0.0))
+                freq = float(row.get("frequency_penalty", 0.0))
+                rep = float(row.get("repetition_penalty", 1.0))
+                seed = int(row.get("seed", 0))
+                self.proc.stdin.write(f"SAMPLE {temp:.6g} {top_p:.6g} {top_k} {min_p:.6g} {pres:.6g} {freq:.6g} {rep:.6g} {seed}\n")
+                self.proc.stdin.flush()
+                sack = self.proc.stdout.readline().strip()
+                if sack != "OK":
+                    finished = True
+                    raise RuntimeError(f"HY4.1 worker sample error: {sack!r}")
                 if request.images:
                     tmpdir = tempfile.TemporaryDirectory(prefix="hy41-img-")
                     for idx, (offset, gh, gw, rgb) in enumerate(request.images):

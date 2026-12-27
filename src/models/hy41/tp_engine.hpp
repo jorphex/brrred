@@ -9,9 +9,11 @@
 #include <cstring>
 #include <future>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "models/hy41/kernels.cuh"
@@ -72,6 +74,22 @@ struct ImageInput {
     int gh = 0;     // patch grid height (H / 16)
     int gw = 0;     // patch grid width  (W / 16)
     std::vector<float> embeds; // [(gh/2)*(gw/2 + 1), 3072] F32
+};
+
+struct SamplingParams {
+    float temperature = 0.0f;        // <= 0 -> greedy argmax
+    float top_p = 1.0f;              // (0, 1]
+    int top_k = 0;                   // <= 0 -> disabled
+    float min_p = 0.0f;              // [0, 1]
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+    float repetition_penalty = 1.0f;
+    uint64_t seed = 0;
+
+    bool is_greedy_nopenalty() const {
+        return temperature <= 0.0f && presence_penalty == 0.0f &&
+               frequency_penalty == 0.0f && repetition_penalty == 1.0f;
+    }
 };
 
 class Hy41Engine {
@@ -296,6 +314,134 @@ public:
     std::array<int64_t, kDflyK> spec_slot_acc_{};
     double draft_ms_ = 0.0;
     double verify_ms_ = 0.0;
+
+    SamplingParams sampling_;
+    std::mt19937_64 rng_{42};
+    std::unordered_map<int32_t, int> gen_counts_;
+    std::vector<float> h_logits_; // reusable [kDflyBlock * kVocab] D2H buffer
+
+    void copy_logits_to_host(int rows) {
+        h_logits_.resize(size_t(rows) * kVocab);
+        for (int r = 0; r < 3; ++r) {
+            hip_check(hipSetDevice(r));
+            const int vcnt = kVocabCount[r];
+            const int vbeg = kVocabBegin[r];
+            if (rows == 1) {
+                hip_check(hipMemcpyAsync(h_logits_.data() + vbeg, ranks_[r].logits.data(),
+                                         size_t(vcnt) * 4, hipMemcpyDeviceToHost, ranks_[r].stream));
+            } else {
+                hip_check(hipMemcpy2DAsync(
+                    h_logits_.data() + vbeg, size_t(kVocab) * 4,
+                    ranks_[r].logits.data(), size_t(vcnt) * 4,
+                    size_t(vcnt) * 4, size_t(rows),
+                    hipMemcpyDeviceToHost, ranks_[r].stream));
+            }
+        }
+        for (int r = 0; r < 3; ++r) {
+            hip_check(hipSetDevice(r));
+            hip_check(hipStreamSynchronize(ranks_[r].stream));
+        }
+    }
+
+    void apply_penalties(float *row) const {
+        if (gen_counts_.empty()) return;
+        const float pp = sampling_.presence_penalty;
+        const float fp = sampling_.frequency_penalty;
+        const float rp = sampling_.repetition_penalty;
+        if (pp == 0.0f && fp == 0.0f && rp == 1.0f) return;
+        for (const auto &kv : gen_counts_) {
+            const int32_t id = kv.first;
+            if (id < 0 || id >= kVocab) continue;
+            float v = row[id];
+            if (rp != 1.0f) v = (v > 0.0f) ? (v / rp) : (v * rp);
+            v -= pp + fp * float(kv.second);
+            row[id] = v;
+        }
+    }
+
+    // Build filtered target distribution over candidate tokens (normalized to sum=1).
+    // If temperature <= 0, returns single argmax token with prob 1.0.
+    void build_dist(float *row, std::vector<std::pair<int32_t, float>> &cands) const {
+        apply_penalties(row);
+        float max_l = -1e30f;
+        int32_t best_id = 0;
+        for (int i = 0; i < kVocab; ++i) {
+            if (row[i] > max_l) { max_l = row[i]; best_id = i; }
+        }
+        cands.clear();
+        if (sampling_.temperature <= 0.0f) {
+            cands.push_back({best_id, 1.0f});
+            return;
+        }
+        const float inv_t = 1.0f / sampling_.temperature;
+        const float cutoff = max_l - 20.0f * sampling_.temperature;
+        float sum_p = 0.0f;
+        for (int i = 0; i < kVocab; ++i) {
+            if (row[i] >= cutoff) {
+                const float p = std::exp((row[i] - max_l) * inv_t);
+                cands.push_back({i, p});
+                sum_p += p;
+            }
+        }
+        if (cands.empty() || sum_p <= 0.0f) {
+            cands.clear();
+            cands.push_back({best_id, 1.0f});
+            return;
+        }
+        if (sampling_.min_p > 0.0f || sampling_.top_p < 1.0f || (sampling_.top_k > 0 && int(cands.size()) > sampling_.top_k)) {
+            std::sort(cands.begin(), cands.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+            if (sampling_.top_k > 0 && int(cands.size()) > sampling_.top_k) {
+                cands.resize(size_t(sampling_.top_k));
+            }
+            if (sampling_.min_p > 0.0f) {
+                const float thresh = cands[0].second * sampling_.min_p;
+                size_t keep = 1;
+                while (keep < cands.size() && cands[keep].second >= thresh) ++keep;
+                cands.resize(keep);
+            }
+            if (sampling_.top_p < 1.0f) {
+                float s = 0.0f;
+                for (const auto &c : cands) s += c.second;
+                const float target = s * sampling_.top_p;
+                float acc = 0.0f;
+                size_t keep = 0;
+                while (keep < cands.size()) {
+                    acc += cands[keep].second;
+                    ++keep;
+                    if (acc >= target) break;
+                }
+                cands.resize(keep);
+            }
+            sum_p = 0.0f;
+            for (const auto &c : cands) sum_p += c.second;
+        }
+        const float inv_s = 1.0f / sum_p;
+        for (auto &c : cands) c.second *= inv_s;
+    }
+
+    int32_t sample_from_dist(const std::vector<std::pair<int32_t, float>> &cands, int32_t exclude_id = -1) {
+        double total = 0.0;
+        for (const auto &c : cands) if (c.first != exclude_id) total += c.second;
+        if (total <= 0.0) return cands[0].first;
+        std::uniform_real_distribution<double> u01(0.0, total);
+        double r = u01(rng_);
+        int32_t last = cands[0].first;
+        for (const auto &c : cands) {
+            if (c.first == exclude_id) continue;
+            last = c.first;
+            r -= c.second;
+            if (r <= 0.0) return c.first;
+        }
+        return last;
+    }
+
+    int32_t sample_row(float *row) {
+        std::vector<std::pair<int32_t, float>> cands;
+        build_dist(row, cands);
+        const int32_t tok = sample_from_dist(cands);
+        ++gen_counts_[tok];
+        return tok;
+    }
 
     // Host-RAM multi-session LRU KV prefix cache (KV + DSA pools are identical across all 3 GPUs -> 1 copy!)
     struct KvSnapshot {
@@ -756,6 +902,13 @@ public:
         }
     }
 
+    void set_sampling(const SamplingParams &sp) {
+        sampling_ = sp;
+        gen_counts_.clear();
+        rng_.seed(sp.seed ? sp.seed : std::random_device{}());
+    }
+    void reset_gen_counts() { gen_counts_.clear(); }
+
     void reset() {
         pos_ = 0;
         rope_delta_ = 0;
@@ -975,34 +1128,68 @@ public:
             hip_check(hipGraphLaunch(rk.verify_exec[B_ver], rk.stream));
         }
 
-        float best_v[kDflyBlock];
-        int32_t best_id[kDflyBlock];
-        for (int i = 0; i < B_ver; ++i) { best_v[i] = -1e30f; best_id[i] = 0; }
-        for (int r = 0; r < 3; ++r) {
-            float rv[kDflyBlock];
-            int32_t ri[kDflyBlock];
-            hip_check(hipSetDevice(r));
-            hip_check(hipMemcpyAsync(rv, ranks_[r].arg_val.data(), size_t(B_ver) * 4, hipMemcpyDeviceToHost, ranks_[r].stream));
-            hip_check(hipMemcpyAsync(ri, ranks_[r].arg_idx.data(), size_t(B_ver) * 4, hipMemcpyDeviceToHost, ranks_[r].stream));
-            hip_check(hipStreamSynchronize(ranks_[r].stream));
-            for (int i = 0; i < B_ver; ++i) {
-                if (rv[i] > best_v[i] || (rv[i] == best_v[i] && ri[i] < best_id[i])) {
-                    best_v[i] = rv[i];
-                    best_id[i] = ri[i];
+        int n_acc = 0;
+        int32_t bonus = 0;
+        if (sampling_.is_greedy_nopenalty()) {
+            float best_v[kDflyBlock];
+            int32_t best_id[kDflyBlock];
+            for (int i = 0; i < B_ver; ++i) { best_v[i] = -1e30f; best_id[i] = 0; }
+            for (int r = 0; r < 3; ++r) {
+                float rv[kDflyBlock];
+                int32_t ri[kDflyBlock];
+                hip_check(hipSetDevice(r));
+                hip_check(hipMemcpyAsync(rv, ranks_[r].arg_val.data(), size_t(B_ver) * 4, hipMemcpyDeviceToHost, ranks_[r].stream));
+                hip_check(hipMemcpyAsync(ri, ranks_[r].arg_idx.data(), size_t(B_ver) * 4, hipMemcpyDeviceToHost, ranks_[r].stream));
+                hip_check(hipStreamSynchronize(ranks_[r].stream));
+                for (int i = 0; i < B_ver; ++i) {
+                    if (rv[i] > best_v[i] || (rv[i] == best_v[i] && ri[i] < best_id[i])) {
+                        best_v[i] = rv[i];
+                        best_id[i] = ri[i];
+                    }
                 }
             }
+            verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            while (n_acc < K_use && best_id[n_acc] == chain[n_acc + 1]) {
+                out_tokens.push_back(chain[n_acc + 1]);
+                ++spec_slot_acc_[n_acc];
+                ++n_acc;
+            }
+            bonus = best_id[n_acc];
+            out_tokens.push_back(bonus);
+        } else {
+            // Exact lossless speculative rejection sampling (Leviathan et al. 2023):
+            // DFly proposes deterministic token c; accept with prob p(c), else sample from p(x)/(1-p(c)) for x != c.
+            copy_logits_to_host(B_ver);
+            verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            std::vector<std::pair<int32_t, float>> cands;
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            bool rejected = false;
+            for (int j = 0; j < K_use; ++j) {
+                float *row = h_logits_.data() + size_t(j) * kVocab;
+                build_dist(row, cands);
+                const int32_t draft_tok = chain[j + 1];
+                float p_draft = 0.0f;
+                for (const auto &c : cands) {
+                    if (c.first == draft_tok) { p_draft = c.second; break; }
+                }
+                if (p_draft >= 1.0f || u01(rng_) < double(p_draft)) {
+                    out_tokens.push_back(draft_tok);
+                    ++gen_counts_[draft_tok];
+                    ++spec_slot_acc_[j];
+                    ++n_acc;
+                } else {
+                    bonus = sample_from_dist(cands, draft_tok);
+                    ++gen_counts_[bonus];
+                    out_tokens.push_back(bonus);
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                bonus = sample_row(h_logits_.data() + size_t(K_use) * kVocab);
+                out_tokens.push_back(bonus);
+            }
         }
-        verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
-
-        // Phase C: Exact greedy acceptance + save h_prev = h_final[n_acc] for next anchor
-        int n_acc = 0;
-        while (n_acc < K_use && best_id[n_acc] == chain[n_acc + 1]) {
-            out_tokens.push_back(chain[n_acc + 1]);
-            ++spec_slot_acc_[n_acc];
-            ++n_acc;
-        }
-        const int32_t bonus = best_id[n_acc];
-        out_tokens.push_back(bonus);
 
         pos_ = a + n_acc + 1;
         history_.resize(size_t(pos_));
@@ -1048,16 +1235,21 @@ public:
             hip_check(hipGraphLaunch(rk.decode_exec, rk.stream));
         }
 
-        float best_v = -1e30f;
         int32_t best_id = 0;
-        for (int r = 0; r < 3; ++r) {
-            float v = 0.0f;
-            int32_t idx = 0;
-            hip_check(hipSetDevice(r));
-            hip_check(hipMemcpyAsync(&v, ranks_[r].arg_val.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
-            hip_check(hipMemcpyAsync(&idx, ranks_[r].arg_idx.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
-            hip_check(hipStreamSynchronize(ranks_[r].stream));
-            if (v > best_v) { best_v = v; best_id = idx; }
+        if (sampling_.is_greedy_nopenalty()) {
+            float best_v = -1e30f;
+            for (int r = 0; r < 3; ++r) {
+                float v = 0.0f;
+                int32_t idx = 0;
+                hip_check(hipSetDevice(r));
+                hip_check(hipMemcpyAsync(&v, ranks_[r].arg_val.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
+                hip_check(hipMemcpyAsync(&idx, ranks_[r].arg_idx.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
+                hip_check(hipStreamSynchronize(ranks_[r].stream));
+                if (v > best_v) { best_v = v; best_id = idx; }
+            }
+        } else {
+            copy_logits_to_host(1);
+            best_id = sample_row(h_logits_.data());
         }
         if (has_dfly_) {
             hip_check(hipSetDevice(0));
@@ -1527,8 +1719,6 @@ public:
         pos_ += T;
         if (!want_next_token) return -1;
 
-        float best_v = -1e30f;
-        int32_t best_id = 0;
         for (int r = 0; r < 3; ++r) {
             auto &rk = ranks_[r];
             hip_check(hipSetDevice(r));
@@ -1539,14 +1729,21 @@ public:
             launch_bf16(rk.stream, rk.cur.data(), rk.lm_head.data(), nullptr, rk.logits.data(), 1, kVocabCount[r], kHidden, false);
             hy41_argmax_local<<<1, 256, 0, rk.stream>>>(rk.logits.data(), kVocabCount[r], kVocabBegin[r], rk.arg_val.data(), rk.arg_idx.data());
         }
-        for (int r = 0; r < 3; ++r) {
-            float v = 0.0f;
-            int32_t idx = 0;
-            hip_check(hipSetDevice(r));
-            hip_check(hipMemcpyAsync(&v, ranks_[r].arg_val.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
-            hip_check(hipMemcpyAsync(&idx, ranks_[r].arg_idx.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
-            hip_check(hipStreamSynchronize(ranks_[r].stream));
-            if (v > best_v) { best_v = v; best_id = idx; }
+        int32_t best_id = 0;
+        if (sampling_.is_greedy_nopenalty()) {
+            float best_v = -1e30f;
+            for (int r = 0; r < 3; ++r) {
+                float v = 0.0f;
+                int32_t idx = 0;
+                hip_check(hipSetDevice(r));
+                hip_check(hipMemcpyAsync(&v, ranks_[r].arg_val.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
+                hip_check(hipMemcpyAsync(&idx, ranks_[r].arg_idx.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
+                hip_check(hipStreamSynchronize(ranks_[r].stream));
+                if (v > best_v) { best_v = v; best_id = idx; }
+            }
+        } else {
+            copy_logits_to_host(1);
+            best_id = sample_row(h_logits_.data());
         }
         if (has_dfly_) {
             hip_check(hipSetDevice(0));
