@@ -1,0 +1,175 @@
+"""HY4.1 Flash chat template, tokenizer, and streaming think/tool-call parser."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+
+import jinja2
+from tokenizers import Tokenizer
+
+from src.models.glimmer.channels import Delta
+
+BOS = 120000
+EOS = 120025
+THINK_START = 120029
+THINK_END = 120030
+TOOL_CALL_START = 120033
+TOOL_CALL_END = 120034
+TOOL_CALLS_START = 120035
+TOOL_CALLS_END = 120036
+
+_TOOL_CALL_RE = re.compile(
+    r"<tool_call:opensource>\s*([^<\s]+)(.*?)</tool_call:opensource>",
+    re.DOTALL,
+)
+_ARG_RE = re.compile(
+    r"<arg_key:opensource>(.*?)</arg_key:opensource>\s*<arg_value:opensource>(.*?)</arg_value:opensource>",
+    re.DOTALL,
+)
+
+
+def parse_hy41_tool_calls(raw: str) -> list[tuple[str, str]]:
+    """Parse HY4.1 <tool_call:opensource> blocks into [(name, json_args), ...]."""
+    calls: list[tuple[str, str]] = []
+    for m in _TOOL_CALL_RE.finditer(raw):
+        name = m.group(1).strip()
+        body = m.group(2)
+        args: dict = {}
+        for am in _ARG_RE.finditer(body):
+            key = am.group(1).strip()
+            val_s = am.group(2)
+            try:
+                args[key] = json.loads(val_s)
+            except Exception:
+                args[key] = val_s
+        calls.append((name, json.dumps(args, ensure_ascii=False)))
+    return calls
+
+
+class Hy41Tokenizer:
+    """Tokenizer and official Jinja2 chat template wrapper for HY4.1 Flash."""
+
+    def __init__(self, model_dir: Path):
+        self.model_dir = Path(model_dir)
+        self._tok = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
+        env = jinja2.Environment(
+            keep_trailing_newline=True,
+            extensions=["jinja2.ext.loopcontrols"],
+        )
+        env.globals["raise_exception"] = self._raise_exception
+        self._tpl = env.from_string((self.model_dir / "chat_template.jinja").read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _raise_exception(msg: str):
+        raise ValueError(msg)
+
+    def encode_chat(
+        self,
+        messages: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        reasoning_effort: str = "high",
+        continue_final: bool = False,
+    ) -> list[int]:
+        effort = "no_think" if reasoning_effort in ("none", "no_think", "low") else "high"
+        norm_msgs = []
+        for m in messages:
+            role = "system" if m["role"] == "developer" else m["role"]
+            item = dict(m)
+            item["role"] = role
+            if role == "assistant" and item.get("tool_calls"):
+                fixed_calls = []
+                for tc in item["tool_calls"]:
+                    fn = dict(tc.get("function", tc))
+                    args = fn.get("arguments", {})
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except Exception:
+                            args = {}
+                    fn["arguments"] = args if isinstance(args, dict) else {}
+                    fixed_calls.append({"id": tc.get("id", ""), "function": fn})
+                item["tool_calls"] = fixed_calls
+            norm_msgs.append(item)
+        prompt = self._tpl.render(
+            messages=norm_msgs,
+            tools=tools or None,
+            add_generation_prompt=not continue_final,
+            raw_last_assistant=continue_final,
+            reasoning_effort=effort,
+        )
+        return self._tok.encode(prompt, add_special_tokens=False).ids
+
+    def decode_ids(self, ids: list[int]) -> str:
+        return self._tok.decode(ids, skip_special_tokens=False)
+
+    def iter_deltas(self, token_ids, *, start_in_think: bool = True):
+        """Stream Delta(thought=...) / Delta(text=...) and yield raw tool-call buffer at end if present."""
+        in_think = start_in_think
+        in_tools = False
+        tool_buf: list[int] = []
+        pending_ids: list[int] = []
+        emitted_text = ""
+
+        def _flush():
+            nonlocal emitted_text
+            if not pending_ids:
+                return None
+            full = self._tok.decode(pending_ids, skip_special_tokens=False)
+            if full.endswith("\ufffd"):
+                return None
+            delta = full[len(emitted_text):]
+            emitted_text = full
+            if not delta:
+                return None
+            return Delta(thought=delta) if in_think else Delta(text=delta)
+
+        for tid in token_ids:
+            if tid == EOS:
+                break
+            if tid == THINK_START:
+                d = _flush()
+                if d is not None:
+                    yield d
+                pending_ids.clear()
+                emitted_text = ""
+                in_think = True
+                continue
+            if tid == THINK_END:
+                d = _flush()
+                if d is not None:
+                    yield d
+                pending_ids.clear()
+                emitted_text = ""
+                in_think = False
+                continue
+            if tid in (TOOL_CALLS_START, TOOL_CALL_START):
+                d = _flush()
+                if d is not None:
+                    yield d
+                pending_ids.clear()
+                emitted_text = ""
+                in_tools = True
+                tool_buf.append(tid)
+                continue
+            if in_tools:
+                tool_buf.append(tid)
+                continue
+            pending_ids.append(tid)
+            d = _flush()
+            if d is not None:
+                yield d
+
+        if pending_ids:
+            full = self._tok.decode(pending_ids, skip_special_tokens=False)
+            delta = full[len(emitted_text):]
+            if delta:
+                yield Delta(thought=delta) if in_think else Delta(text=delta)
+
+        if tool_buf:
+            raw_tools = self._tok.decode(tool_buf, skip_special_tokens=False)
+            calls = parse_hy41_tool_calls(raw_tools)
+            if calls:
+                yield tuple(calls)

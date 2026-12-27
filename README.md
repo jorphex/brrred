@@ -19,11 +19,12 @@ All GPU chat models keep weights and a 262,144-token context window resident in 
 | Model | GPUs / VRAM | Quantization | `brrred` Prefill | `llama.cpp` Prefill | `brrred` Decode | `llama.cpp` Decode |
 | --- | --- | --- | --- | --- | --- | --- |
 | Mistral NemoChonk 95B A7B | 3 (~63 GiB across 3×32 GiB) | MXFP4 + MTP `blk.40` | 3,890 to 4,082 tok/s live HTTP (3,255 at 245K; 4,757 to 4,912 raw CLI) | 904 to 981 tok/s (625 at 245K) | 160 to 197 tok/s (TP=3 MTP-2; 114 at 245K) | 33 to 35 tok/s (26.6 at 245K, MTP off) |
+| HY4.1 Flash (MXFP4) | 3 (~93 GiB across 3×32 GiB + NVMe BF16 Engram) | MXFP4 + MXFP8 + DFly 2.1 + DSA | 1,011 to 1,038 tok/s (902 at 16K) | 662 to 951 tok/s (IQ4_XS) | 77 to 111 tok/s (TP=3 DFly 2.1; 82 at 16K) | 13 to 24 tok/s (IQ4_XS, no drafter) |
 | Muse Glimmer 1.5 30B | 1 (1×32 GiB; or 2 with TP=2) | INT4 Q4_K + DFlash2 | 1,531 tok/s (1 GPU) / 1,843 tok/s (2× TP=2) | 1,176 to 1,245 tok/s (792 at 245K) | 98 to 143 tok/s (1 GPU) / 173 to 186 tok/s (2× TP=2) | 52 to 98 tok/s (42 at 245K) |
 | Swift Qwen4 35B A3B | 2 (2×32 GiB + host RAM PLE) | Q8_0 + DFlash2 | 2,864 to 3,472 tok/s | 4,347 tok/s (210K) | 121 to 534 tok/s | 81 to 128 tok/s |
 | Qwen3-Embedding-8B | 1 (~9 GiB, 16+ GiB card) | Q8_0 | 22 ms short / 2,904 tok/s batch (cosine >= 0.9998 vs `llama.cpp`) | — | Not applicable | Not applicable |
 
-Production features across chat models include OpenAI `/v1/chat/completions`, SSE streaming, `reasoning_content`, tool calls (NemoChonk and Glimmer), `json_schema`, exact `logprobs`/`top_logprobs` and `continue_final_message`, native vision (`--mmproj` with OpenAI `image_url` on Glimmer TP=2), continuous batching (`--max-concurrent 1..4` with chunked-prefill interleaving on Glimmer TP=2), runtime GGUF v3 LoRA (`--lora` on NemoChonk), RAM LRU prefix cache with per-slot checkpoints, and automatic PP=3 fallback when P2P is unavailable. Embeddings serve OpenAI `/v1/embeddings` (4,096-dim L2-normalized vectors).
+Production features across chat models include OpenAI `/v1/chat/completions`, SSE streaming, `reasoning_content`, tool calls (NemoChonk, Glimmer, and HY4.1), `json_schema`, exact `logprobs`/`top_logprobs` and `continue_final_message`, native vision (`--mmproj` with OpenAI `image_url` on Glimmer TP=2), continuous batching (`--max-concurrent 1..4` with chunked-prefill interleaving on Glimmer TP=2), runtime GGUF v3 LoRA (`--lora` on NemoChonk), RAM LRU prefix cache with per-slot checkpoints, and automatic PP=3 fallback when P2P is unavailable. Embeddings serve OpenAI `/v1/embeddings` (4,096-dim L2-normalized vectors).
 
 ## Documentation
 

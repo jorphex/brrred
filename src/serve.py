@@ -29,14 +29,16 @@ from src.models.glimmer.frames import CACHE_SLOTS, CHECKPOINT_STEPS, SAMPLE_DEPT
 from src.models.glimmer.layout import draft_layout, target
 from src.models.nemochonk.chat import NemoChonkTokenizer
 from src.models.nemochonk.layout import target as nemochonk_target
+from src.models.hy41.chat import Hy41Tokenizer
 from src.supervisor import discover_amd_gpus
 
 DEFAULT_BINARIES = {
     "nemochonk": Path(__file__).resolve().parents[1] / "build-prod" / "engine-nemochonk-target",
     "glimmer": Path(__file__).resolve().parents[1] / "build-prod" / "engine-glimmer-long",
     "swift": Path(__file__).resolve().parents[1] / "build-prod" / "engine-swift-target",
+    "hy41": Path(__file__).resolve().parents[1] / "build-prod" / "engine-hy41-target",
 }
-PRODUCTION_GPU_COUNTS = {"nemochonk": 3, "swift": 2, "glimmer": 1}
+PRODUCTION_GPU_COUNTS = {"nemochonk": 3, "swift": 2, "glimmer": 1, "hy41": 3}
 
 
 def _tokens(stream, family, request, *, session_request=None, cached=None):
@@ -88,6 +90,82 @@ def _tokens(stream, family, request, *, session_request=None, cached=None):
         expect("Glimmer passed" if session_request is None else f"Glimmer checked {session_request}")
     if stream.read(1):
         raise RuntimeError("trailing native output")
+
+
+class _Hy41Resident:
+    """Resident 3-GPU native HY4.1 Flash MXFP4 + DFly 2.1 subprocess."""
+
+    def __init__(self, binary: Path, model_dir: Path, *, max_ctx: int = 131072, spec_k: int = 5):
+        self.binary = binary
+        self.model_dir = model_dir
+        self.max_ctx = max_ctx
+        self.spec_k = spec_k
+        self.lock = threading.Lock()
+        self.proc = None
+        self.ready = False
+        self.closed = False
+
+    def _ensure_started(self):
+        if self.proc is not None and self.proc.poll() is None:
+            return
+        env = os.environ.copy()
+        env.setdefault("ROCM_PATH", "/opt/rocm")
+        env["LD_LIBRARY_PATH"] = f"/opt/rocm/lib:{env.get('LD_LIBRARY_PATH', '')}"
+        env["HSA_ENABLE_SDMA"] = "1"
+        env["HSA_USE_SVM"] = "0"
+        env["GPU_MAX_HW_QUEUES"] = "1"
+        env["HSA_USERPTR_FOR_PAGED_MEM"] = "0"
+        self.proc = subprocess.Popen(
+            [str(self.binary), str(self.model_dir), "--ctx", str(self.max_ctx), "--spec-k", str(self.spec_k), "--serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        line = self.proc.stdout.readline()
+        if line.strip() != "READY":
+            raise RuntimeError(f"HY4.1 worker failed to start: {line!r}")
+        self.ready = True
+
+    def status(self):
+        alive = self.proc is not None and self.proc.poll() is None
+        return {"ready": self.ready and alive and not self.closed}
+
+    def request_status(self):
+        return self.status()
+
+    def tokens(self, request, cancel=None):
+        with self.lock:
+            self._ensure_started()
+            ids_str = ",".join(str(i) for i in request.ids)
+            self.proc.stdin.write(f"REQ {request.limit} {self.spec_k} {ids_str}\n")
+            self.proc.stdin.flush()
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("HY4.1 worker terminated unexpectedly")
+                line = line.strip()
+                if line.startswith("TOK "):
+                    yield int(line[4:])
+                elif line.startswith("DONE "):
+                    break
+                elif line.startswith("ERR "):
+                    raise RuntimeError(f"HY4.1 worker error: {line[4:]}")
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.ready = False
+            if self.proc is not None and self.proc.poll() is None:
+                try:
+                    self.proc.stdin.write("QUIT\n")
+                    self.proc.stdin.flush()
+                    self.proc.wait(timeout=10)
+                except Exception:
+                    self.proc.kill()
+                    self.proc.wait()
+            self.proc = None
 
 
 class _Resident:
@@ -250,7 +328,8 @@ class SupervisedModel(ChatModel):
         self.has_vision = mmproj is not None
         swift_production = production and family == "swift"
         nemochonk_production = production and family == "nemochonk"
-        check(family != "nemochonk" or production, "NemoChonk requires production mode")
+        hy41_production = production and family == "hy41"
+        check(family not in ("nemochonk", "hy41") or production, f"{family} requires production mode")
         check(type(max_concurrent) is int and 1 <= max_concurrent <= 4,
               "max_concurrent must be an integer in 1..4")
         check(max_concurrent == 1 or (production and family == "glimmer"),
@@ -273,6 +352,9 @@ class SupervisedModel(ChatModel):
             elif nemochonk_production:
                 check(gpus and prefill_chunk is None and swift_context is None and not (mirror or mirror_three),
                       "NemoChonk production requires three GPUs without chunk or mirror flags")
+            elif hy41_production:
+                check(gpus and prefill_chunk is None and swift_context is None and not (mirror or mirror_three),
+                      "HY4.1 production requires three GPUs without chunk or mirror flags")
             else:
                 check(family == "glimmer" and draft and gpus and prefill_chunk in (None, 128) and
                       not (mirror or mirror_three), "production requires single-card long Glimmer with draft and --gpus")
@@ -297,7 +379,7 @@ class SupervisedModel(ChatModel):
               "mirror requires cached 32- or 128-row Glimmer with draft")
         check(not mirror_three or (reuse_prefix and prefill_chunk == 32 and draft),
               "three-card mirror requires cached 32-row Glimmer with draft")
-        _check_gpus(gpus, resident, mirror, mirror_three, swift_production, nemochonk_production,
+        _check_gpus(gpus, resident, mirror, mirror_three, swift_production, nemochonk_production or hy41_production,
                     glimmer_production=production and family == "glimmer")
         self.prefill_chunk = 14 if family == "swift" and prefill_chunk is None else prefill_chunk
         for exe in (supervisor, binary):
@@ -326,6 +408,9 @@ class SupervisedModel(ChatModel):
             _, meta = nemochonk_target(model)
             tokenizer = NemoChonkTokenizer(meta)
             self.files = {}
+        elif family == "hy41":
+            tokenizer = Hy41Tokenizer(model)
+            self.files = {}
         else:
             layout, meta = target(model)
             check(layout.startswith("52 "), "expected full Glimmer model")
@@ -339,8 +424,8 @@ class SupervisedModel(ChatModel):
             self.command.append(draft)
         if gpus is not None:
             self.command.extend(["--gpus", gpus])
-        depth = 1 if nemochonk_production else 6 if swift_production else (sample_depth or 4)
-        super().__init__(family, tokenizer, depth=depth if draft else 0)
+        depth = 5 if hy41_production else 1 if nemochonk_production else 6 if swift_production else (sample_depth or 4)
+        super().__init__(family, tokenizer, depth=depth if (draft or hy41_production) else 0)
 
         self.reuse_prefix = reuse_prefix
         if prefill_chunk == 128:
@@ -350,6 +435,9 @@ class SupervisedModel(ChatModel):
         if self.has_vision:
             self.max_request_bytes = 16 << 20
         if production:
+            if hy41_production:
+                self.session = _Hy41Resident(binary, model, max_ctx=131072, spec_k=depth)
+                return
             from src.models.glimmer.client import Production
             self.command[1] = f"{family}-production"
             self.command.extend(["--max-output-tokens", str(self.max_output_tokens)])
@@ -399,6 +487,16 @@ class SupervisedModel(ChatModel):
     def generate(self, request, *, cancel=None):
         if self.production:
             tokens = self.session.tokens(request, cancel)
+            if self.family == "hy41":
+                from src.chat_model import ToolCalls
+                with closing(tokens):
+                    start_think = request.thinking and not bool(request.row.get("continue_final"))
+                    for item in self.tokenizer.iter_deltas(tokens, start_in_think=start_think):
+                        if isinstance(item, tuple):
+                            yield ToolCalls(item)
+                        else:
+                            yield item
+                return
             if self.family in ("swift", "nemochonk"):
                 with closing(tokens):
                     yield from self.pieces(request, tokens)
@@ -522,8 +620,9 @@ def main(argv=None):
         args.supervisor = DEFAULT_SUPERVISOR
     swift_production = args.serve_production and args.family == "swift"
     nemochonk_production = args.serve_production and args.family == "nemochonk"
-    if args.family == "nemochonk" and not args.serve_production:
-        parser.error("NemoChonk requires --serve-production")
+    hy41_production = args.serve_production and args.family == "hy41"
+    if args.family in ("nemochonk", "hy41") and not args.serve_production:
+        parser.error(f"{args.family} requires --serve-production")
     if args.warm and not args.serve_production:
         parser.error("--warm requires --serve-production")
     if args.gpus and len(args.gpus) != 1:
@@ -541,10 +640,10 @@ def main(argv=None):
         if (args.sample_depth is not None or args.checkpoint_step is not None or
                 args.cache_slots is not None or args.cache_generated):
             parser.error("sample depth and cache options require production Glimmer")
-    elif nemochonk_production:
+    elif nemochonk_production or hy41_production:
         if (not gpus or args.mirror or args.mirror_three or
                 args.prefill_chunk is not None or args.swift_context is not None):
-            parser.error("NemoChonk --serve-production requires three --gpus without chunk, mirror or --swift-context")
+            parser.error(f"{args.family} --serve-production requires three --gpus without chunk, mirror or --swift-context")
         if args.sample_depth is not None:
             parser.error("--sample-depth requires production Glimmer")
     elif args.serve_production:
@@ -594,7 +693,7 @@ def main(argv=None):
     if args.mirror_three and not (args.reuse_prefix and args.prefill_chunk == 32 and args.draft):
         parser.error("--mirror-three requires --reuse-prefix, --prefill-chunk 32 and --draft")
     try:
-        _check_gpus(gpus, args.resident, args.mirror, args.mirror_three, swift_production, nemochonk_production,
+        _check_gpus(gpus, args.resident, args.mirror, args.mirror_three, swift_production, nemochonk_production or hy41_production,
                     glimmer_production=args.serve_production and args.family == "glimmer")
     except ValueError as exc:
         parser.error(str(exc))
@@ -651,7 +750,7 @@ def main(argv=None):
 
     try:
         app = create_app(model, api_key=key,
-                         lifespan=lifespan if args.resident or swift_production or nemochonk_production else None,
+                         lifespan=lifespan if args.resident or swift_production or nemochonk_production or hy41_production else None,
                          queue_size=args.queue_size, any_model=args.any_model,
                          max_concurrent=args.max_concurrent)
         uvicorn.run(app, host=args.host, port=args.port, workers=1, proxy_headers=False, ws="none", access_log=False)

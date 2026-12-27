@@ -29,6 +29,7 @@ MODELS = {
     "swift": "swift-qwen4-35b-q8",
     "glimmer": "muse-glimmer-1.5-30b-int4",
     "nemochonk": "nemochonk-nano-95b-mxfp4",
+    "hy41": "hy4.1-flash-mxfp4",
 }
 FIELDS = {"messages", "max_tokens", "max_completion_tokens", "reasoning_effort", "seed", "temperature",
           "top_p", "top_k", "presence_penalty"}
@@ -252,6 +253,7 @@ class ChatModel:
         check(family in MODELS, "unsupported chat model")
         check(type(depth) is int and (depth in (0, 4) or family == "swift" and depth in (2, 6)
               or family == "nemochonk" and depth in (0, 1)
+              or family == "hy41" and depth in (0, 4, 5, 6, 7)
               or family == "glimmer" and self.production and depth in SAMPLE_DEPTHS), "unsupported depth")
         self.family = family
         self.id = MODELS[family]
@@ -261,16 +263,17 @@ class ChatModel:
     def prepare(self, body: dict) -> ChatRequest:
         check(isinstance(body, dict), "expected a request object")
         nemochonk = self.family == "nemochonk"
-        lenient = self.production and nemochonk
+        hy41 = self.family == "hy41"
+        lenient = self.production and (nemochonk or hy41)
         extra = body.keys() - FIELDS
-        use_tools = self.family in ("glimmer", "nemochonk") and bool(body.get("tools"))
+        use_tools = self.family in ("glimmer", "nemochonk", "hy41") and bool(body.get("tools"))
         stops = ()
         if self.production:
             stops = _options(body, lenient=lenient, allow_logprobs=self.family != "swift")
             extra -= {"stop", "parallel_tool_calls", "tool_choice", "frequency_penalty", "min_p",
                       "continue_final_message", "logprobs", "top_logprobs",
                       "user", "metadata", "store", "response_format"}
-            if nemochonk:
+            if nemochonk or hy41:
                 extra.clear()
             if body.get("tools") == []:
                 extra.discard("tools")
@@ -310,9 +313,26 @@ class ChatModel:
             elif isinstance(body.get("chat_template_kwargs"), dict) and body["chat_template_kwargs"].get("reasoning_effort") is not None:
                 effort = body["chat_template_kwargs"]["reasoning_effort"]
         if effort is None:
-            effort = "high" if (swift or nemochonk) else "xhigh"
+            effort = "high" if (swift or nemochonk or hy41) else "xhigh"
         if lenient:
             effort = _NEMO_EFFORT.get(str(effort).lower(), "high")
+        if hy41:
+            hy41_ctx = 131072
+            continue_final = bool(body.get("continue_final_message", False))
+            tools = body.get("tools") if (use_tools and body.get("tool_choice") != "none") else None
+            ids = self.tokenizer.encode_chat(
+                messages, tools=tools,
+                reasoning_effort="no_think" if effort == "off" else "high",
+                continue_final=continue_final,
+            )
+            if len(ids) < hy41_ctx and len(ids) + limit > hy41_ctx:
+                limit = hy41_ctx - len(ids)
+            check(len(ids) + limit <= hy41_ctx, f"HY4.1 prompt plus output limit exceeds {hy41_ctx} tokens")
+            sampling["depth"] = self.depth
+            if continue_final:
+                sampling["continue_final"] = True
+            return ChatRequest(ids, limit, {"ids": ids, "limit": limit, **sampling}, effort != "off", None,
+                               stops, body.get("parallel_tool_calls", True), ())
         if swift:
             json_schema = _response_schema(body) if self.production else None
             if json_schema is not None:
