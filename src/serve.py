@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -103,6 +104,9 @@ class _Hy41Resident:
         self.proc = None
         self.ready = False
         self.closed = False
+        self._last_cached = 0
+        self._last_pp = 0.0
+        self._last_tg = 0.0
 
     def _ensure_started(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -132,10 +136,36 @@ class _Hy41Resident:
 
     def status(self):
         alive = self.proc is not None and self.proc.poll() is None
-        return {"ready": self.ready and alive and not self.closed}
+        return {
+            "ready": self.ready and alive and not self.closed,
+            "cached_tokens": self._last_cached,
+            "pp": self._last_pp,
+            "tg": self._last_tg,
+        }
 
     def request_status(self):
         return self.status()
+
+    def _parse_done(self, line: str):
+        parts = line.split()
+        if len(parts) >= 4:
+            try:
+                self._last_cached = int(parts[2])
+            except ValueError:
+                pass
+        if len(parts) >= 7:
+            try:
+                self._last_pp = float(parts[5])
+                self._last_tg = float(parts[6])
+            except ValueError:
+                pass
+
+    def _signal_cancel(self):
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                os.kill(self.proc.pid, signal.SIGUSR1)
+            except ProcessLookupError:
+                pass
 
     def tokens(self, request, cancel=None):
         with self.lock:
@@ -169,28 +199,53 @@ class _Hy41Resident:
                         if ack != "OK":
                             finished = True
                             raise RuntimeError(f"HY4.1 worker image error: {ack!r}")
+                self._last_cached = 0
                 ids_str = ",".join(str(i) for i in request.ids)
                 self.proc.stdin.write(f"REQ {request.limit} {self.spec_k} {ids_str}\n")
                 self.proc.stdin.flush()
-                while True:
-                    line = self.proc.stdout.readline()
-                    if not line:
-                        finished = True
-                        raise RuntimeError("HY4.1 worker terminated unexpectedly")
-                    line = line.strip()
-                    if line.startswith("TOK "):
-                        yield int(line[4:])
-                    elif line.startswith("DONE "):
-                        finished = True
-                        break
-                    elif line.startswith("ERR "):
-                        finished = True
-                        raise RuntimeError(f"HY4.1 worker error: {line[4:]}")
-            finally:
-                if not finished and self.proc is not None and self.proc.poll() is None:
+                done_evt = threading.Event()
+                watcher = None
+                if cancel is not None:
+                    def _watch():
+                        while not done_evt.is_set():
+                            if cancel.wait(0.05):
+                                if not done_evt.is_set():
+                                    self._signal_cancel()
+                                return
+                    watcher = threading.Thread(target=_watch, daemon=True)
+                    watcher.start()
+                try:
                     while True:
                         line = self.proc.stdout.readline()
-                        if not line or line.startswith(("DONE ", "ERR ")):
+                        if not line:
+                            finished = True
+                            raise RuntimeError("HY4.1 worker terminated unexpectedly")
+                        line = line.strip()
+                        if line.startswith("TOK "):
+                            if cancel is None or not cancel.is_set():
+                                yield int(line[4:])
+                        elif line.startswith("DONE "):
+                            self._parse_done(line)
+                            finished = True
+                            break
+                        elif line.startswith("ERR "):
+                            finished = True
+                            raise RuntimeError(f"HY4.1 worker error: {line[4:]}")
+                finally:
+                    done_evt.set()
+                    if watcher is not None:
+                        watcher.join(timeout=0.5)
+            finally:
+                if not finished and self.proc is not None and self.proc.poll() is None:
+                    self._signal_cancel()
+                    while True:
+                        line = self.proc.stdout.readline()
+                        if not line:
+                            break
+                        if line.startswith("DONE "):
+                            self._parse_done(line)
+                            break
+                        if line.startswith("ERR "):
                             break
                 if tmpdir is not None:
                     tmpdir.cleanup()

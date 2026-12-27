@@ -1,4 +1,5 @@
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,9 @@
 #include "models/hy41/tp_engine.hpp"
 
 using Clock = std::chrono::steady_clock;
+
+static volatile sig_atomic_t g_cancel_req = 0;
+static void hy41_on_sigusr1(int) { g_cancel_req = 1; }
 
 int main(int argc, char **argv) try {
     if (argc < 2) {
@@ -86,7 +90,14 @@ int main(int argc, char **argv) try {
         // Responses:
         //   READY / OK
         //   TOK <id>
-        //   DONE <prompt_tokens> <cached_tokens> <gen_tokens> <stop|length>
+        //   DONE <prompt_tokens> <cached_tokens> <gen_tokens> <stop|cancel|length> <pp_tok_s> <tg_tok_s>
+        {
+            struct sigaction sa{};
+            sa.sa_handler = hy41_on_sigusr1;
+            sa.sa_flags = SA_RESTART;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGUSR1, &sa, nullptr);
+        }
         std::printf("READY\n");
         std::fflush(stdout);
         std::string line;
@@ -159,6 +170,8 @@ int main(int argc, char **argv) try {
                 std::fflush(stdout);
                 continue;
             }
+            g_cancel_req = 0;
+            const auto t_pp0 = Clock::now();
             const int n_p = int(ids.size());
             int cached = 0;
             int32_t first_tok = -1;
@@ -198,14 +211,17 @@ int main(int argc, char **argv) try {
                 pending_imgs.clear();
                 first_tok = eng.prefill_with_images(ids.data(), n_p, cached, enc_imgs, true);
             }
+            const double pp_s = std::chrono::duration<double>(Clock::now() - t_pp0).count();
+            const double pp_tps = (pp_s > 0.0) ? double(n_p - cached) / pp_s : 0.0;
             int emitted = 1;
             std::printf("TOK %d\n", first_tok);
             std::fflush(stdout);
 
+            const auto t_tg0 = Clock::now();
             int32_t cur_tok = first_tok;
             bool hit_stop = (cur_tok == 120025);
             const int limit = std::min(req_max, max_ctx - n_p);
-            while (!hit_stop && emitted < limit) {
+            while (!hit_stop && !g_cancel_req && emitted < limit) {
                 if (req_k > 0 && eng.has_dfly() && eng.pos() + req_k + 1 <= max_ctx) {
                     std::vector<int32_t> step_toks;
                     cur_tok = eng.speculative_step(cur_tok, step_toks, req_k, conf_thresh);
@@ -224,8 +240,11 @@ int main(int argc, char **argv) try {
                     if (cur_tok == 120025) hit_stop = true;
                 }
             }
-            eng.save_kv_snapshot();
-            std::printf("DONE %d %d %d %s\n", n_p, cached, emitted, hit_stop ? "stop" : "length");
+            const double tg_s = std::chrono::duration<double>(Clock::now() - t_tg0).count();
+            const double tg_tps = (tg_s > 0.0 && emitted > 1) ? double(emitted - 1) / tg_s : 0.0;
+            if (!g_cancel_req) eng.save_kv_snapshot();
+            const char *why = hit_stop ? "stop" : (g_cancel_req ? "cancel" : "length");
+            std::printf("DONE %d %d %d %s %.1f %.1f\n", n_p, cached, emitted, why, pp_tps, tg_tps);
             std::fflush(stdout);
         }
         return 0;
