@@ -324,6 +324,18 @@ class ChatModel:
         if hy41:
             hy41_ctx = 131072
             continue_final = bool(body.get("continue_final_message", False))
+            json_schema = _response_schema(body) if self.production else None
+            if json_schema is not None:
+                import json as _json
+                note = "Return only valid JSON matching this JSON Schema:\n" + _json.dumps(json_schema, separators=(",", ":"))
+                messages = [{"role": "system", "content": note}, *messages]
+            want_lp = body.get("logprobs", False) if self.production else False
+            check(isinstance(want_lp, bool), "logprobs must be a boolean")
+            top_lp = body.get("top_logprobs") if self.production else None
+            if top_lp is not None:
+                check(want_lp, "top_logprobs requires logprobs=true")
+                check(type(top_lp) is int and 0 <= top_lp <= 20, "top_logprobs must be 0 to 20")
+            n_lp = (1 + (top_lp or 0)) if want_lp else 0
             tools = body.get("tools") if (use_tools and body.get("tool_choice") != "none") else None
             no_think = effort in ("off", "low")
             ids = self.tokenizer.encode_chat(
@@ -351,11 +363,13 @@ class ChatModel:
             hy_seed = body.get("seed")
             hy_seed = 0 if hy_seed is None else (int(hy_seed) & 0xFFFFFFFF)
             row = {
-                "ids": ids, "limit": limit, "depth": self.depth,
+                "ids": ids, "limit": limit, "depth": 0 if n_lp else self.depth,
                 "temperature": hy_temp, "top_p": hy_top_p, "top_k": hy_top_k, "min_p": hy_min_p,
                 "presence_penalty": hy_pres, "frequency_penalty": hy_freq,
                 "repetition_penalty": hy_rep, "seed": hy_seed,
             }
+            if n_lp:
+                row["n_logprobs"] = n_lp
             if continue_final:
                 row["continue_final"] = True
             return ChatRequest(ids, limit, row, not no_think, None,

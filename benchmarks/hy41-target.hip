@@ -83,7 +83,7 @@ int main(int argc, char **argv) try {
 
     if (serve_mode) {
         // Resident line-delimited protocol on stdin/stdout:
-        //   SAMPLE <temp> <top_p> <top_k> <min_p> <pres_pen> <freq_pen> <rep_pen> <seed>
+        //   SAMPLE <temp> <top_p> <top_k> <min_p> <pres_pen> <freq_pen> <rep_pen> <seed> [n_logprobs]
         //   IMG <offset> <gh> <gw> <rgb_path>
         //   REQ <max_tokens> <spec_k> <id0>,<id1>,...
         //   QUIT
@@ -103,6 +103,21 @@ int main(int argc, char **argv) try {
         std::string line;
         std::vector<PendingImg> pending_imgs;
         uint64_t last_img_sig = 0;
+        int req_n_lp = 0;
+        auto emit_tok = [&](int32_t t) {
+            if (req_n_lp > 0 && !eng.last_logprobs().empty()) {
+                const auto &lps = eng.last_logprobs();
+                std::printf("TOK %d %.6f", t, lps[0].second);
+                if (lps.size() > 1) {
+                    std::printf(" ");
+                    for (size_t i = 1; i < lps.size(); ++i)
+                        std::printf("%s%d:%.6f", i > 1 ? "," : "", lps[i].first, lps[i].second);
+                }
+                std::printf("\n");
+            } else {
+                std::printf("TOK %d\n", t);
+            }
+        };
         auto read_rgb_hash = [](const std::string &path, int gh, int gw, std::vector<uint8_t> &buf) -> uint64_t {
             const size_t need = size_t(gh) * gw * 16 * 16 * 3;
             buf.resize(need);
@@ -124,6 +139,8 @@ int main(int argc, char **argv) try {
                     std::fflush(stdout);
                     continue;
                 }
+                if (!(iss >> sp.n_logprobs)) sp.n_logprobs = 0;
+                req_n_lp = sp.n_logprobs;
                 eng.set_sampling(sp);
                 std::printf("OK\n");
                 std::fflush(stdout);
@@ -214,19 +231,20 @@ int main(int argc, char **argv) try {
             const double pp_s = std::chrono::duration<double>(Clock::now() - t_pp0).count();
             const double pp_tps = (pp_s > 0.0) ? double(n_p - cached) / pp_s : 0.0;
             int emitted = 1;
-            std::printf("TOK %d\n", first_tok);
+            emit_tok(first_tok);
             std::fflush(stdout);
 
             const auto t_tg0 = Clock::now();
             int32_t cur_tok = first_tok;
             bool hit_stop = (cur_tok == 120025);
             const int limit = std::min(req_max, max_ctx - n_p);
+            const int eff_k = (req_n_lp > 0) ? 0 : req_k;
             while (!hit_stop && !g_cancel_req && emitted < limit) {
-                if (req_k > 0 && eng.has_dfly() && eng.pos() + req_k + 1 <= max_ctx) {
+                if (eff_k > 0 && eng.has_dfly() && eng.pos() + eff_k + 1 <= max_ctx) {
                     std::vector<int32_t> step_toks;
-                    cur_tok = eng.speculative_step(cur_tok, step_toks, req_k, conf_thresh);
+                    cur_tok = eng.speculative_step(cur_tok, step_toks, eff_k, conf_thresh);
                     for (int32_t t : step_toks) {
-                        std::printf("TOK %d\n", t);
+                        emit_tok(t);
                         ++emitted;
                         if (t == 120025) { hit_stop = true; break; }
                         if (emitted >= limit) break;
@@ -234,7 +252,7 @@ int main(int argc, char **argv) try {
                     std::fflush(stdout);
                 } else {
                     cur_tok = eng.forward_tile(&cur_tok, 1, true);
-                    std::printf("TOK %d\n", cur_tok);
+                    emit_tok(cur_tok);
                     std::fflush(stdout);
                     ++emitted;
                     if (cur_tok == 120025) hit_stop = true;

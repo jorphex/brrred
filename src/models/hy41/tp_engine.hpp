@@ -85,10 +85,12 @@ struct SamplingParams {
     float frequency_penalty = 0.0f;
     float repetition_penalty = 1.0f;
     uint64_t seed = 0;
+    int n_logprobs = 0; // 0 = disabled, 1 + top_logprobs when enabled
 
     bool is_greedy_nopenalty() const {
         return temperature <= 0.0f && presence_penalty == 0.0f &&
-               frequency_penalty == 0.0f && repetition_penalty == 1.0f;
+               frequency_penalty == 0.0f && repetition_penalty == 1.0f &&
+               n_logprobs <= 0;
     }
 };
 
@@ -101,6 +103,7 @@ public:
     static constexpr int kMaxTile = 1024;
     static constexpr int kSwaWindow = 512;
     static constexpr int kSwaCacheCap = kSwaWindow + kMaxTile; // 1536: disjoint slots for full window + full prefill tile!
+    static constexpr int kSwaCkptStep = 4096;                  // periodic 8.5 MiB SWA checkpoints for cross-chat >4K reuse
     static constexpr float kRmsEps = 1e-5f;
     static constexpr float kHcEps = 1e-6f;
     static constexpr float kHcMag = 2.0f;
@@ -320,6 +323,7 @@ public:
     std::mt19937_64 rng_{42};
     std::unordered_map<int32_t, int> gen_counts_;
     std::vector<float> h_logits_; // reusable [kDflyBlock * kVocab] D2H buffer
+    std::vector<std::pair<int32_t, float>> last_logprobs_;
 
     void copy_logits_to_host(int rows) {
         h_logits_.resize(size_t(rows) * kVocab);
@@ -441,7 +445,85 @@ public:
         build_dist(row, cands);
         const int32_t tok = sample_from_dist(cands);
         ++gen_counts_[tok];
+        if (sampling_.n_logprobs > 0) {
+            last_logprobs_.clear();
+            float max_l = -1e30f;
+            for (int i = 0; i < kVocab; ++i) if (row[i] > max_l) max_l = row[i];
+            double sum_e = 0.0;
+            for (int i = 0; i < kVocab; ++i) sum_e += std::exp(double(row[i] - max_l));
+            const float log_z = max_l + float(std::log(sum_e));
+            last_logprobs_.push_back({tok, row[tok] - log_z});
+            const int top_k = sampling_.n_logprobs - 1;
+            if (top_k > 0) {
+                std::vector<std::pair<int32_t, float>> all(kVocab);
+                for (int i = 0; i < kVocab; ++i) all[i] = {i, row[i]};
+                const int k_clamped = std::min(top_k, kVocab);
+                std::partial_sort(all.begin(), all.begin() + k_clamped, all.end(),
+                                  [](const auto &a, const auto &b) { return a.second > b.second; });
+                for (int i = 0; i < k_clamped; ++i)
+                    last_logprobs_.push_back({all[i].first, all[i].second - log_z});
+            }
+        }
         return tok;
+    }
+
+    // Periodic 4K SWA checkpoint (30 SWA layers x 512 rows = ~8.55 MiB in host RAM)
+    struct SwaCheckpoint {
+        int pos = 0; // exact multiple of kSwaCkptStep
+        std::array<std::vector<uint8_t>, kLayers> kv_cache;
+        std::array<std::vector<float>, kLayers> kv_scales;
+        size_t bytes = 0;
+    };
+    std::vector<SwaCheckpoint> live_swa_ckpts_;
+
+    void capture_swa_checkpoint(int ckpt_pos) {
+        if (ckpt_pos < kSwaWindow) return;
+        for (const auto &ck : live_swa_ckpts_) if (ck.pos == ckpt_pos) return;
+        SwaCheckpoint ck;
+        ck.pos = ckpt_pos;
+        size_t total_b = 0;
+        auto &r0 = ranks_[0];
+        hip_check(hipSetDevice(0));
+        const int start_slot = (ckpt_pos - kSwaWindow) % kSwaCacheCap;
+        const int n1 = std::min(kSwaWindow, kSwaCacheCap - start_slot);
+        const int n2 = kSwaWindow - n1;
+        for (int il = 0; il < kLayers; ++il) {
+            auto &L = r0.layers[il];
+            if (!L.is_swa) continue;
+            ck.kv_cache[il].resize(size_t(kSwaWindow) * 576);
+            ck.kv_scales[il].resize(size_t(kSwaWindow) * 2);
+            hip_check(hipMemcpyAsync(ck.kv_cache[il].data(), L.kv_cache.data() + size_t(start_slot) * 576, size_t(n1) * 576, hipMemcpyDeviceToHost, r0.stream));
+            hip_check(hipMemcpyAsync(ck.kv_scales[il].data(), L.kv_scales.data() + size_t(start_slot) * 2, size_t(n1) * 8, hipMemcpyDeviceToHost, r0.stream));
+            if (n2 > 0) {
+                hip_check(hipMemcpyAsync(ck.kv_cache[il].data() + size_t(n1) * 576, L.kv_cache.data(), size_t(n2) * 576, hipMemcpyDeviceToHost, r0.stream));
+                hip_check(hipMemcpyAsync(ck.kv_scales[il].data() + size_t(n1) * 2, L.kv_scales.data(), size_t(n2) * 8, hipMemcpyDeviceToHost, r0.stream));
+            }
+            total_b += ck.kv_cache[il].size() + ck.kv_scales[il].size() * 4;
+        }
+        hip_check(hipStreamSynchronize(r0.stream));
+        ck.bytes = total_b;
+        live_swa_ckpts_.push_back(std::move(ck));
+    }
+
+    void restore_swa_checkpoint(const SwaCheckpoint &ck) {
+        const int start_slot = (ck.pos - kSwaWindow) % kSwaCacheCap;
+        const int n1 = std::min(kSwaWindow, kSwaCacheCap - start_slot);
+        const int n2 = kSwaWindow - n1;
+        for (int r = 0; r < 3; ++r) {
+            auto &rk = ranks_[r];
+            hip_check(hipSetDevice(r));
+            for (int il = 0; il < kLayers; ++il) {
+                auto &L = rk.layers[il];
+                if (!L.is_swa) continue;
+                hip_check(hipMemcpyAsync(L.kv_cache.data() + size_t(start_slot) * 576, ck.kv_cache[il].data(), size_t(n1) * 576, hipMemcpyHostToDevice, rk.stream));
+                hip_check(hipMemcpyAsync(L.kv_scales.data() + size_t(start_slot) * 2, ck.kv_scales[il].data(), size_t(n1) * 8, hipMemcpyHostToDevice, rk.stream));
+                if (n2 > 0) {
+                    hip_check(hipMemcpyAsync(L.kv_cache.data(), ck.kv_cache[il].data() + size_t(n1) * 576, size_t(n2) * 576, hipMemcpyHostToDevice, rk.stream));
+                    hip_check(hipMemcpyAsync(L.kv_scales.data(), ck.kv_scales[il].data() + size_t(n1) * 2, size_t(n2) * 8, hipMemcpyHostToDevice, rk.stream));
+                }
+            }
+        }
+        sync_all();
     }
 
     // Host-RAM multi-session LRU KV prefix cache (KV + DSA pools are identical across all 3 GPUs -> 1 copy!)
@@ -454,6 +536,7 @@ public:
         std::array<std::vector<uint16_t>, kLayers> idx_pool_k; // raw _Float16 bytes for MLA layers
         std::array<std::vector<float>, kLayers> idx_iv_ring;
         std::array<std::vector<float>, kLayers> idx_ig_ring;
+        std::vector<SwaCheckpoint> swa_ckpts;
         size_t bytes = 0;
         uint64_t lru = 0;
     };
@@ -914,8 +997,11 @@ public:
         pos_ = 0;
         rope_delta_ = 0;
         history_.clear();
+        live_swa_ckpts_.clear();
         sync_rope_delta();
     }
+
+    const std::vector<std::pair<int32_t, float>> &last_logprobs() const { return last_logprobs_; }
 
     bool has_vision() const { return vision_ && vision_->available(); }
     std::vector<float> encode_image(const uint8_t *rgb, int gh, int gw) {
@@ -959,6 +1045,8 @@ public:
             }
         }
         hip_check(hipStreamSynchronize(r0.stream));
+        snap.swa_ckpts = live_swa_ckpts_;
+        for (const auto &ck : snap.swa_ckpts) total_b += ck.bytes;
         snap.bytes = total_b;
         while (!kv_pool_.empty() && (kv_pool_bytes_ + total_b > kv_pool_limit_bytes_ || kv_pool_.size() >= 16)) {
             auto it = std::min_element(kv_pool_.begin(), kv_pool_.end(), [](const KvSnapshot &a, const KvSnapshot &b) { return a.lru < b.lru; });
@@ -971,51 +1059,67 @@ public:
         }
     }
 
-    // Exact multi-turn + multi-session KV prefix reuse (checks active GPU KV first, then host-RAM LRU pool!).
+    // Exact multi-turn + multi-session KV prefix reuse (checks active GPU KV + 4K SWA checkpoints + host-RAM LRU pool!).
     int reuse_prefix(const int32_t *prompt, int n_p) {
         if (n_p <= 1) { reset(); return 0; }
-        auto valid_prefix = [](int snap_pos, int c) -> int {
-            if (c <= 0) return 0;
-            // SWA ring buffer has capacity kSwaCacheCap (kSwaWindow + kMaxTile):
-            // once wrapped (snap_pos > kSwaCacheCap), rollback up to (kSwaCacheCap - kSwaWindow) preserves the full SWA window.
-            if (snap_pos > kSwaCacheCap && (snap_pos - c) > (kSwaCacheCap - kSwaWindow)) return 0;
-            // DSA 16-entry conv/pool ring preserves the last 12 tokens before rollback;
-            // for larger rollbacks (within unwrapped SWA), align down to a 4-token pool boundary.
-            if ((snap_pos - c) > 12) c &= ~3;
-            return c;
+        auto eval_match = [](int snap_pos, int raw_c, const std::vector<SwaCheckpoint> &ckpts) -> std::pair<int, int> {
+            // Returns (usable_pos, ckpt_index) where ckpt_index == -1 means direct SWA ring hit!
+            if (raw_c <= 0) return {0, -1};
+            int direct = 0;
+            if (snap_pos <= kSwaCacheCap || (snap_pos - raw_c) <= (kSwaCacheCap - kSwaWindow)) {
+                direct = raw_c;
+                if ((snap_pos - direct) > 12) direct &= ~3;
+            }
+            int best_ck_pos = 0, best_ck_idx = -1;
+            for (int i = 0; i < int(ckpts.size()); ++i) {
+                if (ckpts[i].pos <= raw_c && ckpts[i].pos > best_ck_pos) {
+                    best_ck_pos = ckpts[i].pos;
+                    best_ck_idx = i;
+                }
+            }
+            if (direct >= best_ck_pos) return {direct, -1};
+            return {best_ck_pos, best_ck_idx};
         };
-        // 1. Check live GPU KV cache first (0 ms!)
-        int live_common = 0;
+
+        // 1. Check live GPU KV cache (direct ring or 4K SWA checkpoint)
+        int best_src = -1; // -1 = live, >=0 = kv_pool_[best_src]
+        int best_pos = 0;
+        int best_ck = -1;
         if (!history_.empty()) {
+            int raw_c = 0;
             const int lim = std::min(int(history_.size()), n_p - 1);
-            while (live_common < lim && history_[live_common] == prompt[live_common]) ++live_common;
-            live_common = valid_prefix(pos_, live_common);
+            while (raw_c < lim && history_[raw_c] == prompt[raw_c]) ++raw_c;
+            auto [p, ck] = eval_match(pos_, raw_c, live_swa_ckpts_);
+            if (p > best_pos) { best_pos = p; best_ck = ck; best_src = -1; }
         }
         // 2. Check host-RAM LRU pool for a longer match (e.g. switching between conversations!)
-        int best_idx = -1, best_common = live_common;
         for (int i = 0; i < int(kv_pool_.size()); ++i) {
             const auto &s = kv_pool_[i];
-            int c = 0;
+            int raw_c = 0;
             const int lim = std::min(int(s.tokens.size()), n_p - 1);
-            while (c < lim && s.tokens[c] == prompt[c]) ++c;
-            c = valid_prefix(s.pos, c);
-            if (c > best_common) {
-                best_common = c;
-                best_idx = i;
-            }
+            while (raw_c < lim && s.tokens[raw_c] == prompt[raw_c]) ++raw_c;
+            auto [p, ck] = eval_match(s.pos, raw_c, s.swa_ckpts);
+            if (p > best_pos) { best_pos = p; best_ck = ck; best_src = i; }
         }
-        if (best_idx >= 0) {
-            auto &snap = kv_pool_[best_idx];
+        if (best_pos <= 0) { reset(); return 0; }
+
+        if (best_src >= 0) {
+            auto &snap = kv_pool_[best_src];
             snap.lru = ++kv_pool_tick_;
-            const int n_pools = snap.pos >> 2;
+            const int n_pools = best_pos >> 2;
             for (int r = 0; r < 3; ++r) {
                 auto &rk = ranks_[r];
                 hip_check(hipSetDevice(r));
                 for (int il = 0; il < kLayers; ++il) {
                     auto &L = rk.layers[il];
-                    hip_check(hipMemcpyAsync(L.kv_cache.data(), snap.kv_cache[il].data(), snap.kv_cache[il].size(), hipMemcpyHostToDevice, rk.stream));
-                    hip_check(hipMemcpyAsync(L.kv_scales.data(), snap.kv_scales[il].data(), snap.kv_scales[il].size() * 4, hipMemcpyHostToDevice, rk.stream));
-                    if (!L.is_swa) {
+                    if (L.is_swa) {
+                        if (best_ck < 0) {
+                            hip_check(hipMemcpyAsync(L.kv_cache.data(), snap.kv_cache[il].data(), snap.kv_cache[il].size(), hipMemcpyHostToDevice, rk.stream));
+                            hip_check(hipMemcpyAsync(L.kv_scales.data(), snap.kv_scales[il].data(), snap.kv_scales[il].size() * 4, hipMemcpyHostToDevice, rk.stream));
+                        }
+                    } else {
+                        hip_check(hipMemcpyAsync(L.kv_cache.data(), snap.kv_cache[il].data(), size_t(best_pos) * 576, hipMemcpyHostToDevice, rk.stream));
+                        hip_check(hipMemcpyAsync(L.kv_scales.data(), snap.kv_scales[il].data(), size_t(best_pos) * 8, hipMemcpyHostToDevice, rk.stream));
                         if (n_pools > 0)
                             hip_check(hipMemcpyAsync(L.idx_pool_k.data(), snap.idx_pool_k[il].data(), size_t(n_pools) * 128 * 2, hipMemcpyHostToDevice, rk.stream));
                         hip_check(hipMemcpyAsync(L.idx_iv_ring.data(), snap.idx_iv_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, rk.stream));
@@ -1024,19 +1128,22 @@ public:
                 }
             }
             sync_all();
-            pos_ = best_common;
+            if (best_ck >= 0) restore_swa_checkpoint(snap.swa_ckpts[best_ck]);
+            live_swa_ckpts_.clear();
+            for (const auto &ck : snap.swa_ckpts) if (ck.pos <= best_pos) live_swa_ckpts_.push_back(ck);
+            pos_ = best_pos;
             rope_delta_ = snap.rope_delta;
             sync_rope_delta();
-            history_.assign(snap.tokens.begin(), snap.tokens.begin() + best_common);
-            return best_common;
+            history_.assign(snap.tokens.begin(), snap.tokens.begin() + best_pos);
+            return best_pos;
         }
-        if (live_common > 0) {
-            pos_ = live_common;
-            history_.resize(size_t(live_common));
-            return live_common;
-        }
-        reset();
-        return 0;
+        if (best_ck >= 0) restore_swa_checkpoint(live_swa_ckpts_[best_ck]);
+        live_swa_ckpts_.erase(
+            std::remove_if(live_swa_ckpts_.begin(), live_swa_ckpts_.end(), [&](const SwaCheckpoint &ck) { return ck.pos > best_pos; }),
+            live_swa_ckpts_.end());
+        pos_ = best_pos;
+        history_.resize(size_t(best_pos));
+        return best_pos;
     }
 
     int pos() const { return pos_; }
@@ -1269,7 +1376,8 @@ public:
         std::vector<int32_t> full_hist = history_;
         full_hist.insert(full_hist.end(), tok_ids, tok_ids + n_p);
 
-        // Tile schedule: first tile 64 tokens (low cold Engram stall), then 1024-token body tiles!
+        // Tile schedule: first tile 64 tokens (low cold Engram stall), then up to 1024-token body tiles
+        // aligned to kSwaCkptStep (4096) boundaries for 8.5 MiB SWA checkpoints!
         std::vector<std::pair<int, int>> tiles;
         {
             int off = 0;
@@ -1277,7 +1385,10 @@ public:
             tiles.push_back({off, first_t});
             off += first_t;
             while (off < n_p) {
-                const int t = std::min(kMaxTile, n_p - off);
+                int t = std::min(kMaxTile, n_p - off);
+                const int cur_p = base_pos + off;
+                const int next_ck = ((cur_p / kSwaCkptStep) + 1) * kSwaCkptStep;
+                if (cur_p + t > next_ck) t = next_ck - cur_p;
                 tiles.push_back({off, t});
                 off += t;
             }
@@ -1315,6 +1426,7 @@ public:
             const bool last = (ti + 1 == n_tiles);
             next_tok = forward_tile_with_engram(tok_ids + off, T, last && want_next_token,
                                                 prefetched[ti].raw, prefetched[ti].val, &ready_fut[ti]);
+            if (pos_ >= kSwaCkptStep && (pos_ % kSwaCkptStep) == 0) capture_swa_checkpoint(pos_);
         }
         producer.join();
         return next_tok;
@@ -1393,7 +1505,10 @@ public:
             tiles.push_back({off, first_t});
             off += first_t;
             while (off < n_rem) {
-                const int t = std::min(kMaxTile, n_rem - off);
+                int t = std::min(kMaxTile, n_rem - off);
+                const int cur_p = base_pos + off;
+                const int next_ck = ((cur_p / kSwaCkptStep) + 1) * kSwaCkptStep;
+                if (cur_p + t > next_ck) t = next_ck - cur_p;
                 tiles.push_back({off, t});
                 off += t;
             }
@@ -1454,6 +1569,7 @@ public:
                 full_ids + abs0, T, last && want_next_token,
                 prefetched[ti].raw, prefetched[ti].val, &ready_fut[ti],
                 pos3_tile.data(), vis_t.empty() ? nullptr : &vis_tile, vis_t.empty() ? nullptr : &vis_t);
+            if (pos_ >= kSwaCkptStep && (pos_ % kSwaCkptStep) == 0) capture_swa_checkpoint(pos_);
         }
         producer.join();
         return next_tok;

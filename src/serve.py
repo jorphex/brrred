@@ -182,7 +182,8 @@ class _Hy41Resident:
                 freq = float(row.get("frequency_penalty", 0.0))
                 rep = float(row.get("repetition_penalty", 1.0))
                 seed = int(row.get("seed", 0))
-                self.proc.stdin.write(f"SAMPLE {temp:.6g} {top_p:.6g} {top_k} {min_p:.6g} {pres:.6g} {freq:.6g} {rep:.6g} {seed}\n")
+                n_lp = int(row.get("n_logprobs", 0))
+                self.proc.stdin.write(f"SAMPLE {temp:.6g} {top_p:.6g} {top_k} {min_p:.6g} {pres:.6g} {freq:.6g} {rep:.6g} {seed} {n_lp}\n")
                 self.proc.stdin.flush()
                 sack = self.proc.stdout.readline().strip()
                 if sack != "OK":
@@ -223,7 +224,17 @@ class _Hy41Resident:
                         line = line.strip()
                         if line.startswith("TOK "):
                             if cancel is None or not cancel.is_set():
-                                yield int(line[4:])
+                                parts = line[4:].split()
+                                tid = int(parts[0])
+                                if len(parts) >= 2:
+                                    lps = [(tid, float(parts[1]))]
+                                    if len(parts) >= 3:
+                                        for pair in parts[2].split(","):
+                                            aid, alp = pair.split(":")
+                                            lps.append((int(aid), float(alp)))
+                                    yield (tid, lps)
+                                else:
+                                    yield tid
                         elif line.startswith("DONE "):
                             self._parse_done(line)
                             finished = True

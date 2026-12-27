@@ -125,7 +125,22 @@ class Hy41Tokenizer:
             emitted_text = full
             return delta
 
-        for tid in token_ids:
+        def _fmt_lp(lp_entries):
+            if not lp_entries:
+                return None
+            tok_id, tok_lp = lp_entries[0]
+            tok_str = self._tok.decode([tok_id], skip_special_tokens=False)
+            top = []
+            for alt_id, alt_lp in lp_entries[1:]:
+                alt_s = self._tok.decode([alt_id], skip_special_tokens=False)
+                top.append({"token": alt_s, "logprob": float(alt_lp), "bytes": list(alt_s.encode("utf-8"))})
+            return {"token": tok_str, "logprob": float(tok_lp), "bytes": list(tok_str.encode("utf-8")), "top_logprobs": top}
+
+        for raw_item in token_ids:
+            if isinstance(raw_item, tuple):
+                tid, lp_entries = raw_item
+            else:
+                tid, lp_entries = raw_item, None
             if tid == EOS:
                 rem = _take_delta()
                 if in_tools and tool_buf:
@@ -177,4 +192,4 @@ class Hy41Tokenizer:
             if in_think:
                 yield Delta(reasoning_content=delta, reasoning=True)
             else:
-                yield Delta(content=delta)
+                yield Delta(content=delta, logprob=_fmt_lp(lp_entries))
