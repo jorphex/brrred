@@ -100,6 +100,7 @@ public:
     static constexpr int kVocab = 120832;
     static constexpr int kMaxTile = 1024;
     static constexpr int kSwaWindow = 512;
+    static constexpr int kSwaCacheCap = kSwaWindow + kMaxTile; // 1536: disjoint slots for full window + full prefill tile!
     static constexpr float kRmsEps = 1e-5f;
     static constexpr float kHcEps = 1e-6f;
     static constexpr float kHcMag = 2.0f;
@@ -975,9 +976,9 @@ public:
         if (n_p <= 1) { reset(); return 0; }
         auto valid_prefix = [](int snap_pos, int c) -> int {
             if (c <= 0) return 0;
-            // SWA ring buffer has capacity kSwaWindow: once wrapped (snap_pos > kSwaWindow),
-            // only exact continuation (snap_pos - c <= 1) preserves the full SWA window.
-            if (snap_pos > kSwaWindow && (snap_pos - c) > 1) return 0;
+            // SWA ring buffer has capacity kSwaCacheCap (kSwaWindow + kMaxTile):
+            // once wrapped (snap_pos > kSwaCacheCap), rollback up to (kSwaCacheCap - kSwaWindow) preserves the full SWA window.
+            if (snap_pos > kSwaCacheCap && (snap_pos - c) > (kSwaCacheCap - kSwaWindow)) return 0;
             // DSA 16-entry conv/pool ring preserves the last 12 tokens before rollback;
             // for larger rollbacks (within unwrapped SWA), align down to a 4-token pool boundary.
             if ((snap_pos - c) > 12) c &= ~3;
@@ -1594,16 +1595,18 @@ public:
                         launch_bf16(rk.stream, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false);
                         hy41_idx_q_rope<<<dim3(T, 16), 32, 0, rk.stream>>>(rk.idx_iq.data(), rk.d_pos.data(), rk.d_rope_delta.data(), p3, T);
                         launch_bf16(rk.stream, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false);
-                        for (int c0 = 0; c0 < T; c0 += 64) {
+                        int32_t cp_arr[16] = {};
+                        for (int ci = 0, c0 = 0; c0 < T; c0 += 64, ++ci) cp_arr[ci] = pos0 + c0;
+                        hip_check(hipMemcpyAsync(rk.idx_d_pos_tmp.data(), cp_arr, 16 * 4, hipMemcpyHostToDevice, rk.stream));
+                        for (int ci = 0, c0 = 0; c0 < T; c0 += 64, ++ci) {
                             const int cc = std::min(64, T - c0);
                             const int cp = pos0 + c0;
                             if (cp + cc <= 2048) continue;
-                            hip_check(hipMemcpyAsync(rk.idx_d_pos_tmp.data(), &cp, 4, hipMemcpyHostToDevice, rk.stream));
                             hy41_idx_score_pools<<<dim3((active_pools + 3) / 4, cc), 128, 0, rk.stream>>>(
                                 rk.idx_iq.data() + size_t(c0) * 2048, rk.idx_hw.data() + size_t(c0) * 16,
-                                L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.idx_d_pos_tmp.data());
+                                L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.idx_d_pos_tmp.data() + ci);
                             hy41_idx_top511<<<cc, 256, 0, rk.stream>>>(
-                                rk.idx_scores.data(), rk.idx_top_g.data() + size_t(c0) * 511, max_pools, rk.idx_d_pos_tmp.data());
+                                rk.idx_scores.data(), rk.idx_top_g.data() + size_t(c0) * 511, max_pools, rk.idx_d_pos_tmp.data() + ci);
                         }
                     }
                 }
@@ -1907,7 +1910,7 @@ private:
                                  (h_beg * 256) / 32, QD / 32, 1, r, st, L.o_s.data());
             }
 
-            L.cache_cap = L.is_swa ? kSwaWindow : max_ctx_;
+            L.cache_cap = L.is_swa ? kSwaCacheCap : max_ctx_;
             L.kv_cache = DevBuf<uint8_t>(r, size_t(L.cache_cap) * 576);
             L.kv_scales = DevBuf<float>(r, size_t(L.cache_cap) * 2);
 
@@ -2022,7 +2025,7 @@ private:
         rk.idx_hw        = DevBuf<float>(r, size_t(kMaxTile) * 16);
         rk.idx_scores    = DevBuf<float>(r, size_t(64) * (max_ctx_ >> 2));
         rk.idx_top_g     = DevBuf<int32_t>(r, size_t(kMaxTile) * 511);
-        rk.idx_d_pos_tmp = DevBuf<int32_t>(r, 1);
+        rk.idx_d_pos_tmp = DevBuf<int32_t>(r, 16);
 
         // Load TP=3 sharded DFly 2.1 weights (~450 MiB/GPU!) if present in safetensors
         if (has_dfly_) {
