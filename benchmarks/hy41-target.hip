@@ -24,6 +24,7 @@ int main(int argc, char **argv) try {
     bool use_spec = false;
     bool serve_mode = false;
     int spec_k = 5;
+    float conf_thresh = 0.72f;
     std::vector<int32_t> prompt_ids;
 
     for (int i = 2; i < argc; ++i) {
@@ -39,6 +40,8 @@ int main(int argc, char **argv) try {
         } else if (a == "--spec-k" && i + 1 < argc) {
             use_spec = true;
             spec_k = std::atoi(argv[++i]);
+        } else if (a == "--conf-thresh" && i + 1 < argc) {
+            conf_thresh = float(std::atof(argv[++i]));
         } else if (a == "--serve") {
             serve_mode = true;
             use_spec = true;
@@ -113,7 +116,7 @@ int main(int argc, char **argv) try {
             while (!hit_stop && emitted < limit) {
                 if (req_k > 0 && eng.has_dfly() && eng.pos() + req_k + 1 <= max_ctx) {
                     std::vector<int32_t> step_toks;
-                    cur_tok = eng.speculative_step(cur_tok, step_toks, req_k);
+                    cur_tok = eng.speculative_step(cur_tok, step_toks, req_k, conf_thresh);
                     for (int32_t t : step_toks) {
                         std::printf("TOK %d\n", t);
                         ++emitted;
@@ -129,6 +132,7 @@ int main(int argc, char **argv) try {
                     if (cur_tok == 120025) hit_stop = true;
                 }
             }
+            eng.save_kv_snapshot();
             std::printf("DONE %d %d %d %s\n", n_p, cached, emitted, hit_stop ? "stop" : "length");
             std::fflush(stdout);
         }
@@ -157,7 +161,7 @@ int main(int argc, char **argv) try {
     if (use_spec && eng.has_dfly()) {
         while (int(generated.size()) < gen_n) {
             std::vector<int32_t> step_toks;
-            next_tok = eng.speculative_step(next_tok, step_toks, spec_k);
+            next_tok = eng.speculative_step(next_tok, step_toks, spec_k, conf_thresh);
             bool hit_eos = false;
             for (int32_t t : step_toks) {
                 generated.push_back(t);
@@ -178,9 +182,11 @@ int main(int argc, char **argv) try {
                 dec_n, tg_s, dec_n > 0 ? double(dec_n) / tg_s : 0.0,
                 eng.engram_ms(), dec_n > 0 ? eng.engram_ms() / dec_n : 0.0);
     if (use_spec && eng.spec_steps() > 0) {
-        std::printf("SPEC steps=%lld emitted=%lld accepted=%lld avg_tok/step=%.2f (draft=%.1f ms, verify=%.1f ms) slot_acc=[",
+        std::printf("SPEC steps=%lld emitted=%lld accepted=%lld avg_tok/step=%.2f avg_ver=%.2f (draft=%.1f ms, verify=%.1f ms) slot_acc=[",
                     (long long)eng.spec_steps(), (long long)eng.spec_emitted(), (long long)eng.spec_accepted(),
-                    double(eng.spec_emitted()) / double(eng.spec_steps()), eng.draft_ms(), eng.verify_ms());
+                    double(eng.spec_emitted()) / double(eng.spec_steps()),
+                    double(eng.spec_verified_toks()) / double(eng.spec_steps()),
+                    eng.draft_ms(), eng.verify_ms());
         for (int s = 0; s < spec_k; ++s)
             std::printf("%s%.0f%%", s ? "," : "", 100.0 * double(eng.spec_slot_acc()[s]) / double(eng.spec_steps()));
         std::printf("]\n");

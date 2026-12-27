@@ -150,7 +150,7 @@ public:
         hipStream_t stream = nullptr;
         hipEvent_t ar_done = nullptr;
         hipGraphExec_t decode_exec = nullptr;
-        hipGraphExec_t verify_exec = nullptr;
+        hipGraphExec_t verify_exec[kDflyBlock + 1] = {}; // indexed by T_ver = 2..8
         hipGraphExec_t dfly_exec = nullptr;
 
         DevBuf<uint16_t> embed_w;
@@ -164,13 +164,14 @@ public:
         DevBuf<uint16_t> dfly_final_norm;
         DevBuf<uint8_t> dfly_lm_w, dfly_lm_s; // sharded [kVocabCount[r], 3072] MXFP8
         DevBuf<uint16_t> dfly_lc_hnorm, dfly_lc_enorm, dfly_lc_slot_sc; // GPU 0
+        DevBuf<uint16_t> dfly_conf_w, dfly_conf_b; // GPU 0: [3200], [1]
         DevBuf<uint8_t> dfly_lc_g_p, dfly_lc_g_s, dfly_lc_u_p, dfly_lc_u_s, dfly_lc_d_p, dfly_lc_d_s; // GPU 0
         DevBuf<uint8_t> dfly_lc_o_p, dfly_lc_o_s; // sharded [kVocabCount[r], 128] MXFP4
 
-        // DFly 2.1 & T=8 verify scratch
+        // DFly 2.1 & T=2..8 verify scratch
         DevBuf<float> h_prev;         // [3072] saved h_final of anchor-1 (GPU 0)
         DevBuf<float> dfly_H, dfly_Hf; // [7, 3072]
-        DevBuf<float> dfly_hcin, dfly_ec, dfly_g, dfly_u, dfly_lc; // GPU 0
+        DevBuf<float> dfly_hcin, dfly_ec, dfly_g, dfly_u, dfly_lc, dfly_conf; // GPU 0
         DevBuf<int32_t> dfly_bids, dfly_chain; // [8]
         DevBuf<float> dfly_base_logits; // [7, kVocabCount[r]]
         DevBuf<float> dfly_slot_logits; // [kVocabCount[r]]
@@ -262,19 +263,41 @@ public:
     }
 
     bool has_dfly_ = false;
-    uint32_t verify_bar_steps_ = 0;
+    uint32_t verify_bar_steps_[kDflyBlock + 1] = {};
     uint32_t dfly_bar_steps_ = 0;
     int64_t spec_steps_ = 0;
     int64_t spec_accepted_ = 0;
     int64_t spec_emitted_ = 0;
+    int64_t spec_verified_toks_ = 0;
     std::array<int64_t, kDflyK> spec_slot_acc_{};
     double draft_ms_ = 0.0;
     double verify_ms_ = 0.0;
+
+    // Host-RAM multi-session LRU KV prefix cache (KV + DSA pools are identical across all 3 GPUs -> 1 copy!)
+    struct KvSnapshot {
+        std::vector<int32_t> tokens;
+        int pos = 0;
+        std::array<std::vector<uint8_t>, kLayers> kv_cache;
+        std::array<std::vector<float>, kLayers> kv_scales;
+        std::array<std::vector<uint16_t>, kLayers> idx_pool_k; // raw _Float16 bytes for MLA layers
+        std::array<std::vector<float>, kLayers> idx_iv_ring;
+        std::array<std::vector<float>, kLayers> idx_ig_ring;
+        size_t bytes = 0;
+        uint64_t lru = 0;
+    };
+    std::vector<KvSnapshot> kv_pool_;
+    size_t kv_pool_bytes_ = 0;
+    size_t kv_pool_limit_bytes_ = 4ULL << 30; // 4 GiB default host-RAM LRU budget (~30x 16K chats!)
+    uint64_t kv_pool_tick_ = 0;
 
     static void launch_bf16(hipStream_t st, const float *X, const uint16_t *W, const uint16_t *bias,
                             float *Y, int M, int N, int K, bool add_out) {
         if (M == 1) {
             hy41_gemv_bf16<<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
+        } else if (M == 2) {
+            hy41_gemv_bf16_m<2><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
+        } else if (M == 3) {
+            hy41_gemv_bf16_m<3><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
         } else if (M == 4) {
             hy41_gemv_bf16_m<4><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
         } else if (M == 5) {
@@ -296,6 +319,10 @@ public:
                              float *Y, int M, int N, int K, bool add_out) {
         if (M == 1) {
             hy41_gemv_mxfp8<<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
+        } else if (M == 2) {
+            hy41_gemv_mxfp8_m<2><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
+        } else if (M == 3) {
+            hy41_gemv_mxfp8_m<3><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
         } else if (M == 4) {
             hy41_gemv_mxfp8_m<4><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
         } else if (M == 5) {
@@ -566,7 +593,10 @@ public:
                 hy41_gemv_mxfp4<<<kHidden / 4, 128, 0, st>>>(rk.dfly_hcin.data(), rk.dfly_lc_u_p.data(), rk.dfly_lc_u_s.data(), rk.dfly_u.data(), kHidden, 2 * kHidden, false);
                 hy41_swiglu_mul<<<kHidden / 256, 256, 0, st>>>(rk.dfly_g.data(), rk.dfly_u.data(), kHidden);
                 hy41_gemv_mxfp4<<<128 / 4, 128, 0, st>>>(rk.dfly_g.data(), rk.dfly_lc_d_p.data(), rk.dfly_lc_d_s.data(), rk.dfly_lc.data(), 128, kHidden, false);
-                hy41_dfly_scale_lc<<<1, 128, 0, st>>>(rk.dfly_lc.data(), rk.dfly_lc_slot_sc.data(), j);
+                hy41_dfly_scale_lc_conf<<<1, 256, 0, st>>>(
+                    rk.dfly_Hf.data() + size_t(j) * kHidden, rk.dfly_lc.data(),
+                    rk.dfly_lc_slot_sc.data(), rk.dfly_conf_w.data(), rk.dfly_conf_b.data(),
+                    rk.dfly_conf.data(), j);
             }
             hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
             // All 3 GPUs read ranks_[0].dfly_lc[128] (512 bytes) directly over BAR + score sharded out_proj!
@@ -606,21 +636,28 @@ public:
 
     int spec_k_ = 0;
 
-    void ensure_spec_graphs(int K_draft) {
-        if (ranks_[0].verify_exec && spec_k_ == K_draft) return;
+    void ensure_verify_graph(int T_ver) {
+        if (ranks_[0].verify_exec[T_ver]) return;
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
             hip_check(hipStreamSynchronize(ranks_[r].stream));
-            if (ranks_[r].verify_exec) { hip_check(hipGraphExecDestroy(ranks_[r].verify_exec)); ranks_[r].verify_exec = nullptr; }
-            if (ranks_[r].dfly_exec) { hip_check(hipGraphExecDestroy(ranks_[r].dfly_exec)); ranks_[r].dfly_exec = nullptr; }
             hipGraph_t rv = nullptr;
             hip_check(hipStreamBeginCapture(ranks_[r].stream, hipStreamCaptureModeThreadLocal), "BeginCaptureVerify");
-            uint32_t kv = emit_target_graph_rank(r, K_draft + 1);
+            uint32_t kv = emit_target_graph_rank(r, T_ver);
             hip_check(hipStreamEndCapture(ranks_[r].stream, &rv), "EndCaptureVerify");
-            hip_check(hipGraphInstantiate(&ranks_[r].verify_exec, rv, nullptr, nullptr, 0), "GraphInstantiateVerify");
+            hip_check(hipGraphInstantiate(&ranks_[r].verify_exec[T_ver], rv, nullptr, nullptr, 0), "GraphInstantiateVerify");
             hip_check(hipGraphDestroy(rv), "GraphDestroyVerify");
-            if (r == 0) verify_bar_steps_ = kv;
+            if (r == 0) verify_bar_steps_[T_ver] = kv;
+        }
+    }
 
+    void ensure_spec_graphs(int K_draft) {
+        ensure_verify_graph(K_draft + 1);
+        if (ranks_[0].dfly_exec && spec_k_ == K_draft) return;
+        for (int r = 0; r < 3; ++r) {
+            hip_check(hipSetDevice(r));
+            hip_check(hipStreamSynchronize(ranks_[r].stream));
+            if (ranks_[r].dfly_exec) { hip_check(hipGraphExecDestroy(ranks_[r].dfly_exec)); ranks_[r].dfly_exec = nullptr; }
             hipGraph_t rd = nullptr;
             hip_check(hipStreamBeginCapture(ranks_[r].stream, hipStreamCaptureModeThreadLocal), "BeginCaptureDfly");
             uint32_t kd = emit_dfly_graph_rank(r, K_draft);
@@ -681,7 +718,8 @@ public:
         for (int r = 0; r < 3; ++r) {
             (void)hipSetDevice(r);
             if (ranks_[r].decode_exec) (void)hipGraphExecDestroy(ranks_[r].decode_exec);
-            if (ranks_[r].verify_exec) (void)hipGraphExecDestroy(ranks_[r].verify_exec);
+            for (int t = 0; t <= kDflyBlock; ++t)
+                if (ranks_[r].verify_exec[t]) (void)hipGraphExecDestroy(ranks_[r].verify_exec[t]);
             if (ranks_[r].dfly_exec) (void)hipGraphExecDestroy(ranks_[r].dfly_exec);
             if (ranks_[r].ar_done) (void)hipEventDestroy(ranks_[r].ar_done);
             if (ranks_[r].stream) (void)hipStreamDestroy(ranks_[r].stream);
@@ -697,23 +735,117 @@ public:
         history_.clear();
     }
 
-    // Exact multi-turn KV prefix reuse: returns number of leading prompt tokens reused from KV cache!
-    // Safe for SWA (window=512 ring buffer) whenever we roll back by < 512 tokens.
+    // Save current GPU-0 KV + DSA pools into host-RAM LRU cache (identical across all 3 GPUs!).
+    void save_kv_snapshot() {
+        if (pos_ < 128 || kv_pool_limit_bytes_ == 0) return;
+        // Skip if an identical or longer prefix is already cached
+        for (auto &s : kv_pool_) {
+            if (s.tokens == history_) { s.lru = ++kv_pool_tick_; return; }
+        }
+        KvSnapshot snap;
+        snap.tokens = history_;
+        snap.pos = pos_;
+        snap.lru = ++kv_pool_tick_;
+        size_t total_b = 0;
+        auto &r0 = ranks_[0];
+        hip_check(hipSetDevice(0));
+        const int n_pools = pos_ >> 2;
+        for (int il = 0; il < kLayers; ++il) {
+            auto &L = r0.layers[il];
+            const int rows = L.is_swa ? std::min(pos_, L.cache_cap) : pos_;
+            snap.kv_cache[il].resize(size_t(rows) * 576);
+            snap.kv_scales[il].resize(size_t(rows) * 2);
+            hip_check(hipMemcpyAsync(snap.kv_cache[il].data(), L.kv_cache.data(), snap.kv_cache[il].size(), hipMemcpyDeviceToHost, r0.stream));
+            hip_check(hipMemcpyAsync(snap.kv_scales[il].data(), L.kv_scales.data(), snap.kv_scales[il].size() * 4, hipMemcpyDeviceToHost, r0.stream));
+            total_b += snap.kv_cache[il].size() + snap.kv_scales[il].size() * 4;
+            if (!L.is_swa) {
+                snap.idx_pool_k[il].resize(size_t(n_pools) * 128);
+                snap.idx_iv_ring[il].resize(16 * 128);
+                snap.idx_ig_ring[il].resize(16 * 128);
+                if (n_pools > 0)
+                    hip_check(hipMemcpyAsync(snap.idx_pool_k[il].data(), L.idx_pool_k.data(), size_t(n_pools) * 128 * 2, hipMemcpyDeviceToHost, r0.stream));
+                hip_check(hipMemcpyAsync(snap.idx_iv_ring[il].data(), L.idx_iv_ring.data(), 16 * 128 * 4, hipMemcpyDeviceToHost, r0.stream));
+                hip_check(hipMemcpyAsync(snap.idx_ig_ring[il].data(), L.idx_ig_ring.data(), 16 * 128 * 4, hipMemcpyDeviceToHost, r0.stream));
+                total_b += size_t(n_pools) * 256 + 16 * 128 * 8;
+            }
+        }
+        hip_check(hipStreamSynchronize(r0.stream));
+        snap.bytes = total_b;
+        while (!kv_pool_.empty() && (kv_pool_bytes_ + total_b > kv_pool_limit_bytes_ || kv_pool_.size() >= 16)) {
+            auto it = std::min_element(kv_pool_.begin(), kv_pool_.end(), [](const KvSnapshot &a, const KvSnapshot &b) { return a.lru < b.lru; });
+            kv_pool_bytes_ -= it->bytes;
+            kv_pool_.erase(it);
+        }
+        if (total_b <= kv_pool_limit_bytes_) {
+            kv_pool_bytes_ += total_b;
+            kv_pool_.push_back(std::move(snap));
+        }
+    }
+
+    // Exact multi-turn + multi-session KV prefix reuse (checks active GPU KV first, then host-RAM LRU pool!).
     int reuse_prefix(const int32_t *prompt, int n_p) {
-        if (n_p <= 1 || history_.empty()) {
-            reset();
-            return 0;
+        if (n_p <= 1) { reset(); return 0; }
+        auto valid_prefix = [](int snap_pos, int c) -> int {
+            if (c <= 0) return 0;
+            // SWA ring buffer has capacity kSwaWindow: once wrapped (snap_pos > kSwaWindow),
+            // only exact continuation (snap_pos - c <= 1) preserves the full SWA window.
+            if (snap_pos > kSwaWindow && (snap_pos - c) > 1) return 0;
+            // DSA 16-entry conv/pool ring preserves the last 12 tokens before rollback;
+            // for larger rollbacks (within unwrapped SWA), align down to a 4-token pool boundary.
+            if ((snap_pos - c) > 12) c &= ~3;
+            return c;
+        };
+        // 1. Check live GPU KV cache first (0 ms!)
+        int live_common = 0;
+        if (!history_.empty()) {
+            const int lim = std::min(int(history_.size()), n_p - 1);
+            while (live_common < lim && history_[live_common] == prompt[live_common]) ++live_common;
+            live_common = valid_prefix(pos_, live_common);
         }
-        int common = 0;
-        const int lim = std::min(int(history_.size()), n_p - 1);
-        while (common < lim && history_[common] == prompt[common]) ++common;
-        if (common == 0 || (pos_ - common) >= kSwaWindow) {
-            reset();
-            return 0;
+        // 2. Check host-RAM LRU pool for a longer match (e.g. switching between conversations!)
+        int best_idx = -1, best_common = live_common;
+        for (int i = 0; i < int(kv_pool_.size()); ++i) {
+            const auto &s = kv_pool_[i];
+            int c = 0;
+            const int lim = std::min(int(s.tokens.size()), n_p - 1);
+            while (c < lim && s.tokens[c] == prompt[c]) ++c;
+            c = valid_prefix(s.pos, c);
+            if (c > best_common) {
+                best_common = c;
+                best_idx = i;
+            }
         }
-        pos_ = common;
-        history_.resize(size_t(common));
-        return common;
+        if (best_idx >= 0) {
+            auto &snap = kv_pool_[best_idx];
+            snap.lru = ++kv_pool_tick_;
+            const int n_pools = snap.pos >> 2;
+            for (int r = 0; r < 3; ++r) {
+                auto &rk = ranks_[r];
+                hip_check(hipSetDevice(r));
+                for (int il = 0; il < kLayers; ++il) {
+                    auto &L = rk.layers[il];
+                    hip_check(hipMemcpyAsync(L.kv_cache.data(), snap.kv_cache[il].data(), snap.kv_cache[il].size(), hipMemcpyHostToDevice, rk.stream));
+                    hip_check(hipMemcpyAsync(L.kv_scales.data(), snap.kv_scales[il].data(), snap.kv_scales[il].size() * 4, hipMemcpyHostToDevice, rk.stream));
+                    if (!L.is_swa) {
+                        if (n_pools > 0)
+                            hip_check(hipMemcpyAsync(L.idx_pool_k.data(), snap.idx_pool_k[il].data(), size_t(n_pools) * 128 * 2, hipMemcpyHostToDevice, rk.stream));
+                        hip_check(hipMemcpyAsync(L.idx_iv_ring.data(), snap.idx_iv_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, rk.stream));
+                        hip_check(hipMemcpyAsync(L.idx_ig_ring.data(), snap.idx_ig_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, rk.stream));
+                    }
+                }
+            }
+            sync_all();
+            pos_ = best_common;
+            history_.assign(snap.tokens.begin(), snap.tokens.begin() + best_common);
+            return best_common;
+        }
+        if (live_common > 0) {
+            pos_ = live_common;
+            history_.resize(size_t(live_common));
+            return live_common;
+        }
+        reset();
+        return 0;
     }
 
     int pos() const { return pos_; }
@@ -724,21 +856,21 @@ public:
     int64_t spec_steps() const { return spec_steps_; }
     int64_t spec_accepted() const { return spec_accepted_; }
     int64_t spec_emitted() const { return spec_emitted_; }
+    int64_t spec_verified_toks() const { return spec_verified_toks_; }
     const std::array<int64_t, kDflyK> &spec_slot_acc() const { return spec_slot_acc_; }
     void reset_stats() {
         engram_ms_ = 0.0; draft_ms_ = 0.0; verify_ms_ = 0.0;
-        spec_steps_ = 0; spec_accepted_ = 0; spec_emitted_ = 0;
+        spec_steps_ = 0; spec_accepted_ = 0; spec_emitted_ = 0; spec_verified_toks_ = 0;
         spec_slot_acc_.fill(0);
     }
     void reset_engram_ms() { reset_stats(); }
 
-    // 1-shot HIP-graphed DFly 2.1 (K=4..7) + Target Verify (T=K+1) speculative step!
-    // Emits 1..(K+1) verified greedy tokens into out_tokens and returns the next anchor token.
-    int32_t speculative_step(int32_t anchor_tok, std::vector<int32_t> &out_tokens, int K_draft = 5) {
+    // 1-shot HIP-graphed DFly 2.1 (K=4..7) + Confidence-Gated Dynamic Target Verify (T=2..K+1)!
+    // 100% lossless exact greedy verification: skips verifying low-confidence tail drafts!
+    int32_t speculative_step(int32_t anchor_tok, std::vector<int32_t> &out_tokens, int K_draft = 7, float conf_thresh = 0.50f) {
         if (K_draft < 4) K_draft = 4;
         if (K_draft > kDflyK) K_draft = kDflyK;
-        const int B_ver = K_draft + 1;
-        if (!has_dfly_ || pos_ + B_ver > max_ctx_) {
+        if (!has_dfly_ || pos_ + K_draft + 1 > max_ctx_) {
             int32_t nxt = decode_step(anchor_tok);
             out_tokens.push_back(nxt);
             return nxt;
@@ -746,7 +878,7 @@ public:
         ensure_spec_graphs(K_draft);
         const int a = pos_;
 
-        // Phase A: 1-shot HIP-graphed DFly 2.1 draft (B=K_draft + K_draft logit-correction slots)
+        // Phase A: 1-shot HIP-graphed DFly 2.1 draft (B=K_draft + K_draft logit-correction + confidence slots)
         const auto td0 = std::chrono::steady_clock::now();
         int32_t h_bids[kDflyK];
         h_bids[0] = anchor_tok;
@@ -765,10 +897,22 @@ public:
             hip_check(hipGraphLaunch(rk.dfly_exec, rk.stream));
         }
         int32_t chain[kDflyBlock] = {};
+        float conf[kDflyK] = {};
         hip_check(hipSetDevice(0));
-        hip_check(hipMemcpyAsync(chain, ranks_[0].dfly_chain.data(), size_t(B_ver) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
+        hip_check(hipMemcpyAsync(chain, ranks_[0].dfly_chain.data(), size_t(K_draft + 1) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
+        hip_check(hipMemcpyAsync(conf, ranks_[0].dfly_conf.data(), size_t(K_draft) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
         hip_check(hipStreamSynchronize(ranks_[0].stream));
         draft_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+
+        // Confidence-gated dynamic K_use in [1, K_draft] -> verify T = K_use + 1 tokens!
+        int K_use = K_draft;
+        if (conf_thresh > 0.0f) {
+            K_use = 0;
+            while (K_use < K_draft && conf[K_use] >= conf_thresh) ++K_use;
+            if (K_use < 1) K_use = 1;
+        }
+        const int B_ver = K_use + 1;
+        ensure_verify_graph(B_ver);
 
         // Phase B: Engram fetch for B_ver tokens + 1-shot HIP-graphed T=B_ver Target Verify
         const auto tv0 = std::chrono::steady_clock::now();
@@ -780,7 +924,7 @@ public:
         engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
 
         const uint32_t v_base = bar_seq_;
-        bar_seq_ += verify_bar_steps_;
+        bar_seq_ += verify_bar_steps_[B_ver];
         for (int r = 0; r < 3; ++r) {
             auto &rk = ranks_[r];
             hip_check(hipSetDevice(r));
@@ -791,7 +935,7 @@ public:
             }
             hip_check(hipMemcpyAsync(rk.d_pos.data(), &a, 4, hipMemcpyHostToDevice, rk.stream));
             hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &v_base, 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipGraphLaunch(rk.verify_exec, rk.stream));
+            hip_check(hipGraphLaunch(rk.verify_exec[B_ver], rk.stream));
         }
 
         float best_v[kDflyBlock];
@@ -815,7 +959,7 @@ public:
 
         // Phase C: Exact greedy acceptance + save h_prev = h_final[n_acc] for next anchor
         int n_acc = 0;
-        while (n_acc < K_draft && best_id[n_acc] == chain[n_acc + 1]) {
+        while (n_acc < K_use && best_id[n_acc] == chain[n_acc + 1]) {
             out_tokens.push_back(chain[n_acc + 1]);
             ++spec_slot_acc_[n_acc];
             ++n_acc;
@@ -832,6 +976,7 @@ public:
         ++spec_steps_;
         spec_accepted_ += n_acc;
         spec_emitted_ += (n_acc + 1);
+        spec_verified_toks_ += B_ver;
         return bonus;
     }
 
@@ -1520,6 +1665,8 @@ private:
                 rk.dfly_lc_hnorm   = alloc_bf16(pf + "logit_correction.hidden_norm.weight", kHidden);
                 rk.dfly_lc_enorm   = alloc_bf16(pf + "logit_correction.embed_norm.weight", kHidden);
                 rk.dfly_lc_slot_sc = alloc_bf16(pf + "logit_correction.slot_scale", kDflyK);
+                rk.dfly_conf_w     = alloc_bf16(pf + "confidence_head.proj.weight", kHidden + 128);
+                rk.dfly_conf_b     = alloc_bf16(pf + "confidence_head.proj.bias", 1);
 
                 auto alloc_u8 = [&](const std::string &nm, size_t n) {
                     DevBuf<uint8_t> b(r, n);
@@ -1538,7 +1685,8 @@ private:
                 rk.dfly_ec   = DevBuf<float>(r, kHidden);
                 rk.dfly_g    = DevBuf<float>(r, kHidden);
                 rk.dfly_u    = DevBuf<float>(r, kHidden);
-                rk.dfly_lc   = DevBuf<float>(r, 128);
+                rk.dfly_lc    = DevBuf<float>(r, 128);
+                rk.dfly_conf  = DevBuf<float>(r, kDflyK);
                 rk.dfly_bids  = DevBuf<int32_t>(r, kDflyBlock);
                 rk.dfly_chain = DevBuf<int32_t>(r, kDflyBlock);
             }

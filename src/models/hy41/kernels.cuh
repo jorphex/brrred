@@ -469,7 +469,7 @@ static __global__ void hy41_gemv_bf16(
     }
 }
 
-// High-occupancy batched BF16 GEMV for small M (DFly B=7 & Verify T=8):
+// High-occupancy batched BF16 GEMV for small M (T=2..8):
 // 4 rows/block (full 64-CU saturation even at N=512!), zero LDS, zero syncthreads, 1x W read for all M tokens!
 template <int M>
 static __global__ void hy41_gemv_bf16_m(
@@ -2656,9 +2656,34 @@ static __global__ void hy41_add_inplace(float *__restrict__ dst, const float *__
     if (i < n) dst[i] += src[i];
 }
 
-static __global__ void hy41_dfly_scale_lc(float *__restrict__ lc, const uint16_t *__restrict__ slot_scale, int slot) {
-    const int i = threadIdx.x;
-    if (i < 128) lc[i] *= bf16_to_f32(slot_scale[slot]);
+// Scale dfly_lc[0..127] by slot_scale[slot] AND compute DFly 2.1 confidence head:
+// conf[slot] = sigmoid(dot(Hf_j[0..3071], cw[0..3071]) + dot(lc[0..127], cw[3072..3199]) + cb[0])
+static __global__ void hy41_dfly_scale_lc_conf(
+    const float *__restrict__ Hf_j,
+    float *__restrict__ lc,
+    const uint16_t *__restrict__ slot_scale,
+    const uint16_t *__restrict__ cw,
+    const uint16_t *__restrict__ cb,
+    float *__restrict__ out_conf,
+    int slot) {
+    const int tid = threadIdx.x; // 256 threads
+    __shared__ float smem[8];
+    const float sc = bf16_to_f32(slot_scale[slot]);
+    float dot = 0.0f;
+    for (int i = tid; i < 3072; i += 256) dot = fmaf(Hf_j[i], bf16_to_f32(cw[i]), dot);
+    if (tid < 128) {
+        const float v = lc[tid] * sc;
+        lc[tid] = v;
+        dot = fmaf(v, bf16_to_f32(cw[3072 + tid]), dot);
+    }
+    for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
+    if ((tid & 31) == 0) smem[tid >> 5] = dot;
+    __syncthreads();
+    if (tid < 8) {
+        float v = smem[tid];
+        for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
+        if (tid == 0) out_conf[slot] = hy_sig(v + bf16_to_f32(cb[0]));
+    }
 }
 
 static __global__ void hy41_dfly_argmax3_write(
