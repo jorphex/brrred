@@ -245,6 +245,7 @@ def _options(body, *, lenient=False, allow_logprobs=False):
 class ChatModel:
     swift_context = 4096
     glimmer_context = CHAT_CONTEXT
+    hy41_context = 131072
     max_output_tokens = 128
     production = False
     has_vision = False
@@ -322,7 +323,7 @@ class ChatModel:
         if lenient:
             effort = _NEMO_EFFORT.get(str(effort).lower(), "high")
         if hy41:
-            hy41_ctx = 131072
+            hy41_ctx = self.hy41_context
             continue_final = bool(body.get("continue_final_message", False))
             json_schema = _response_schema(body) if self.production else None
             if json_schema is not None:
@@ -483,7 +484,9 @@ class ChatModel:
     def props(self) -> dict:
         """Return llama-server-compatible model metadata (context window and output limit)."""
         n_ctx = (self.swift_context if self.family == "swift"
-                 else WIDE_CONTEXT if self.family == "nemochonk" else self.glimmer_context)
+                 else WIDE_CONTEXT if self.family == "nemochonk"
+                 else self.hy41_context if self.family == "hy41"
+                 else self.glimmer_context)
         info = {
             "model_alias": self.id,
             "default_generation_settings": {
