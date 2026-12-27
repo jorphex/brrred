@@ -59,6 +59,7 @@ class Hy41Tokenizer:
             extensions=["jinja2.ext.loopcontrols"],
         )
         env.globals["raise_exception"] = self._raise_exception
+        env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=kw.get("ensure_ascii", False))
         self._tpl = env.from_string((self.model_dir / "chat_template.jinja").read_text(encoding="utf-8"))
 
     @staticmethod
@@ -106,70 +107,74 @@ class Hy41Tokenizer:
         return self._tok.decode(ids, skip_special_tokens=False)
 
     def iter_deltas(self, token_ids, *, start_in_think: bool = True):
-        """Stream Delta(thought=...) / Delta(text=...) and yield raw tool-call buffer at end if present."""
+        """Yield exactly one Delta per generated token ID for src.chat_api._generate."""
         in_think = start_in_think
         in_tools = False
         tool_buf: list[int] = []
         pending_ids: list[int] = []
         emitted_text = ""
 
-        def _flush():
+        def _take_delta() -> str:
             nonlocal emitted_text
             if not pending_ids:
-                return None
+                return ""
             full = self._tok.decode(pending_ids, skip_special_tokens=False)
             if full.endswith("\ufffd"):
-                return None
+                return ""
             delta = full[len(emitted_text):]
             emitted_text = full
-            if not delta:
-                return None
-            return Delta(thought=delta) if in_think else Delta(text=delta)
+            return delta
 
         for tid in token_ids:
             if tid == EOS:
-                break
+                rem = _take_delta()
+                if in_tools and tool_buf:
+                    calls = parse_hy41_tool_calls(self._tok.decode(tool_buf, skip_special_tokens=False))
+                    tool_buf.clear()
+                    if calls:
+                        yield Delta(call=calls[-1], stop=True)
+                        return
+                if rem:
+                    yield Delta(reasoning_content=rem, reasoning=True, stop=True) if in_think else Delta(content=rem, stop=True)
+                else:
+                    yield Delta(stop=True)
+                return
             if tid == THINK_START:
-                d = _flush()
-                if d is not None:
-                    yield d
+                rem = _take_delta()
                 pending_ids.clear()
                 emitted_text = ""
+                prev_think = in_think
                 in_think = True
+                yield Delta(reasoning_content=rem, reasoning=True) if (rem and prev_think) else Delta(content=rem, reasoning=True)
                 continue
             if tid == THINK_END:
-                d = _flush()
-                if d is not None:
-                    yield d
+                rem = _take_delta()
                 pending_ids.clear()
                 emitted_text = ""
                 in_think = False
+                yield Delta(reasoning_content=rem, reasoning=True) if rem else Delta(reasoning=True)
                 continue
             if tid in (TOOL_CALLS_START, TOOL_CALL_START):
-                d = _flush()
-                if d is not None:
-                    yield d
+                rem = _take_delta()
                 pending_ids.clear()
                 emitted_text = ""
                 in_tools = True
                 tool_buf.append(tid)
+                yield Delta(reasoning_content=rem, reasoning=True) if (rem and in_think) else Delta(content=rem)
                 continue
             if in_tools:
                 tool_buf.append(tid)
+                if tid == TOOL_CALL_END:
+                    calls = parse_hy41_tool_calls(self._tok.decode(tool_buf, skip_special_tokens=False))
+                    tool_buf.clear()
+                    if calls:
+                        yield Delta(call=calls[-1])
+                        continue
+                yield Delta()
                 continue
             pending_ids.append(tid)
-            d = _flush()
-            if d is not None:
-                yield d
-
-        if pending_ids:
-            full = self._tok.decode(pending_ids, skip_special_tokens=False)
-            delta = full[len(emitted_text):]
-            if delta:
-                yield Delta(thought=delta) if in_think else Delta(text=delta)
-
-        if tool_buf:
-            raw_tools = self._tok.decode(tool_buf, skip_special_tokens=False)
-            calls = parse_hy41_tool_calls(raw_tools)
-            if calls:
-                yield tuple(calls)
+            delta = _take_delta()
+            if in_think:
+                yield Delta(reasoning_content=delta, reasoning=True)
+            else:
+                yield Delta(content=delta)

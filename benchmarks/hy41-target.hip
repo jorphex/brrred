@@ -54,7 +54,7 @@ int main(int argc, char **argv) try {
     const auto t_load0 = Clock::now();
     engine::hy41::Hy41Engine eng(model_dir, max_ctx);
     const double load_s = std::chrono::duration<double>(Clock::now() - t_load0).count();
-    std::printf("loaded in %.2f s (max_ctx=%d)\n", load_s, max_ctx);
+    std::fprintf(serve_mode ? stderr : stdout, "loaded in %.2f s (max_ctx=%d)\n", load_s, max_ctx);
     for (int r = 0; r < 3; ++r) {
         size_t free_b = 0, total_b = 0;
         engine::hy41::hip_check(hipSetDevice(r));

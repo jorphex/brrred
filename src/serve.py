@@ -125,6 +125,9 @@ class _Hy41Resident:
         )
         line = self.proc.stdout.readline()
         if line.strip() != "READY":
+            self.proc.kill()
+            self.proc.wait()
+            self.proc = None
             raise RuntimeError(f"HY4.1 worker failed to start: {line!r}")
         self.ready = True
 
@@ -141,17 +144,28 @@ class _Hy41Resident:
             ids_str = ",".join(str(i) for i in request.ids)
             self.proc.stdin.write(f"REQ {request.limit} {self.spec_k} {ids_str}\n")
             self.proc.stdin.flush()
-            while True:
-                line = self.proc.stdout.readline()
-                if not line:
-                    raise RuntimeError("HY4.1 worker terminated unexpectedly")
-                line = line.strip()
-                if line.startswith("TOK "):
-                    yield int(line[4:])
-                elif line.startswith("DONE "):
-                    break
-                elif line.startswith("ERR "):
-                    raise RuntimeError(f"HY4.1 worker error: {line[4:]}")
+            finished = False
+            try:
+                while True:
+                    line = self.proc.stdout.readline()
+                    if not line:
+                        finished = True
+                        raise RuntimeError("HY4.1 worker terminated unexpectedly")
+                    line = line.strip()
+                    if line.startswith("TOK "):
+                        yield int(line[4:])
+                    elif line.startswith("DONE "):
+                        finished = True
+                        break
+                    elif line.startswith("ERR "):
+                        finished = True
+                        raise RuntimeError(f"HY4.1 worker error: {line[4:]}")
+            finally:
+                if not finished and self.proc is not None and self.proc.poll() is None:
+                    while True:
+                        line = self.proc.stdout.readline()
+                        if not line or line.startswith(("DONE ", "ERR ")):
+                            break
 
     def close(self):
         with self.lock:
@@ -488,14 +502,9 @@ class SupervisedModel(ChatModel):
         if self.production:
             tokens = self.session.tokens(request, cancel)
             if self.family == "hy41":
-                from src.chat_model import ToolCalls
                 with closing(tokens):
                     start_think = request.thinking and not bool(request.row.get("continue_final"))
-                    for item in self.tokenizer.iter_deltas(tokens, start_in_think=start_think):
-                        if isinstance(item, tuple):
-                            yield ToolCalls(item)
-                        else:
-                            yield item
+                    yield from self.tokenizer.iter_deltas(tokens, start_in_think=start_think)
                 return
             if self.family in ("swift", "nemochonk"):
                 with closing(tokens):

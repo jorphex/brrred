@@ -320,9 +320,10 @@ class ChatModel:
             hy41_ctx = 131072
             continue_final = bool(body.get("continue_final_message", False))
             tools = body.get("tools") if (use_tools and body.get("tool_choice") != "none") else None
+            no_think = effort in ("off", "low")
             ids = self.tokenizer.encode_chat(
                 messages, tools=tools,
-                reasoning_effort="no_think" if effort == "off" else "high",
+                reasoning_effort="no_think" if no_think else "high",
                 continue_final=continue_final,
             )
             if len(ids) < hy41_ctx and len(ids) + limit > hy41_ctx:
@@ -331,7 +332,7 @@ class ChatModel:
             sampling["depth"] = self.depth
             if continue_final:
                 sampling["continue_final"] = True
-            return ChatRequest(ids, limit, {"ids": ids, "limit": limit, **sampling}, effort != "off", None,
+            return ChatRequest(ids, limit, {"ids": ids, "limit": limit, **sampling}, not no_think, None,
                                stops, body.get("parallel_tool_calls", True), ())
         if swift:
             json_schema = _response_schema(body) if self.production else None
