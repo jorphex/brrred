@@ -299,7 +299,12 @@ class ChatModel:
         sampling = _nemo_sampling(body) if lenient else _sampling(body, swift, extended=self.production)
         raw_images = [] if (self.family == "glimmer" and self.has_vision) else None
         vision_spans = ()
-        if lenient:
+        if hy41:
+            from src.models.hy41.vision import expand_vision_ids, extract_hy41_images
+            raw_msgs = body.get("messages")
+            check(isinstance(raw_msgs, list) and raw_msgs, "expected messages")
+            messages, hy41_imgs = extract_hy41_images(raw_msgs)
+        elif lenient:
             messages = body.get("messages") if use_tools else _nemo_messages(body.get("messages"))
         else:
             cf = bool(body.get("continue_final_message", False)) if (self.production and not swift) else False
@@ -326,6 +331,8 @@ class ChatModel:
                 reasoning_effort="no_think" if no_think else "high",
                 continue_final=continue_final,
             )
+            if hy41_imgs:
+                ids, vision_spans = expand_vision_ids(ids, hy41_imgs)
             if len(ids) < hy41_ctx and len(ids) + limit > hy41_ctx:
                 limit = hy41_ctx - len(ids)
             check(len(ids) + limit <= hy41_ctx, f"HY4.1 prompt plus output limit exceeds {hy41_ctx} tokens")
@@ -333,7 +340,7 @@ class ChatModel:
             if continue_final:
                 sampling["continue_final"] = True
             return ChatRequest(ids, limit, {"ids": ids, "limit": limit, **sampling}, not no_think, None,
-                               stops, body.get("parallel_tool_calls", True), ())
+                               stops, body.get("parallel_tool_calls", True), vision_spans)
         if swift:
             json_schema = _response_schema(body) if self.production else None
             if json_schema is not None:

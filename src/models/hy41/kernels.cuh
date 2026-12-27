@@ -958,6 +958,39 @@ static __global__ void hy41_gemm_mxfp8_wmma(
     }
 }
 
+// Interleaved 3D M-RoPE position lookup (mrope_section=[12,10,10], mrope_interleaved=true):
+//   i in 0..31: axis 1 (H) if i<30 && i%3==1, axis 2 (W) if i<30 && i%3==2, else axis 0 (T).
+static __device__ __forceinline__ int hy41_mrope_pos(
+    const int32_t *__restrict__ d_pos,
+    const int32_t *__restrict__ d_rope_delta,
+    const int32_t *__restrict__ d_pos3,
+    int t, int T, int i) {
+    if (d_pos3) {
+        const int axis = (i < 30 && (i % 3) == 1) ? 1 : ((i < 30 && (i % 3) == 2) ? 2 : 0);
+        return d_pos3[axis * T + t];
+    }
+    return (*d_pos) + t + (d_rope_delta ? *d_rope_delta : 0);
+}
+
+// Scatter visual embeddings [n_vis, 3072] into HC stream tensor x [T, 4, 3072] at tile indices vis_t[n_vis].
+static __global__ void hy41_inject_vis_hc(
+    float *__restrict__ x,            // [T, 12288]
+    const float *__restrict__ vis,    // [n_vis, 3072]
+    const int32_t *__restrict__ vis_t // [n_vis]
+) {
+    const int k = blockIdx.x;
+    const int t = vis_t[k];
+    const float *src = vis + size_t(k) * 3072;
+    float *dst = x + size_t(t) * 12288;
+    for (int d = threadIdx.x; d < 3072; d += blockDim.x) {
+        const float v = src[d];
+        dst[0 * 3072 + d] = v;
+        dst[1 * 3072 + d] = v;
+        dst[2 * 3072 + d] = v;
+        dst[3 * 3072 + d] = v;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Attention: Fast LUT RoPE, FP8 E4M3 KV, Coalesced Transposed W_UK, Split-KV
 // ---------------------------------------------------------------------------
@@ -967,7 +1000,10 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
     uint8_t *__restrict__ kv_cache,
     float *__restrict__ kv_scales,
     const int32_t *__restrict__ d_pos,
-    int cache_cap, bool is_swa, float rms_eps) {
+    int cache_cap, bool is_swa, float rms_eps,
+    const int32_t *__restrict__ d_rope_delta = nullptr,
+    const int32_t *__restrict__ d_pos3 = nullptr,
+    int T_pos3 = 0) {
     const int t = blockIdx.x, tid = threadIdx.x;
     const float *src = kva + size_t(t) * 576;
     const int pos = (*d_pos) + t;
@@ -1009,7 +1045,8 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
     for (int i = tid; i < 512; i += 256) dst[i] = f32_to_fp8_e4m3(s_buf[i] * inv_sc_c);
 
     if (tid < 32) {
-        const float a = float(pos) * (is_swa ? kRopeInvSwa[tid] : kRopeInvMla[tid]);
+        const int rpos = hy41_mrope_pos(d_pos, d_rope_delta, d_pos3, t, T_pos3, tid);
+        const float a = float(rpos) * (is_swa ? kRopeInvSwa[tid] : kRopeInvMla[tid]);
         float s, c;
         __sincosf(a, &s, &c);
         const float x0 = src[512 + 2 * tid], x1 = src[512 + 2 * tid + 1];
@@ -1029,11 +1066,14 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
 
 static __global__ void hy41_q_rope_dpos(
     float *__restrict__ q,
-    int local_NH, const int32_t *__restrict__ d_pos, bool is_swa) {
+    int local_NH, const int32_t *__restrict__ d_pos, bool is_swa,
+    const int32_t *__restrict__ d_rope_delta = nullptr,
+    const int32_t *__restrict__ d_pos3 = nullptr,
+    int T_pos3 = 0) {
     const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
     if (h >= local_NH) return;
-    const int pos = (*d_pos) + t;
-    const float a = float(pos) * (is_swa ? kRopeInvSwa[i] : kRopeInvMla[i]);
+    const int rpos = hy41_mrope_pos(d_pos, d_rope_delta, d_pos3, t, T_pos3, i);
+    const float a = float(rpos) * (is_swa ? kRopeInvSwa[i] : kRopeInvMla[i]);
     float s, c;
     __sincosf(a, &s, &c);
     float *qr = q + (size_t(t) * local_NH + h) * 256 + 192;
@@ -1350,10 +1390,13 @@ static __global__ void hy41_mla_attn_fp8(
 // ---------------------------------------------------------------------------
 static __global__ void hy41_idx_q_rope(
     float *__restrict__ iq, // [T, 16, 128]
-    const int32_t *__restrict__ d_pos) {
+    const int32_t *__restrict__ d_pos,
+    const int32_t *__restrict__ d_rope_delta = nullptr,
+    const int32_t *__restrict__ d_pos3 = nullptr,
+    int T_pos3 = 0) {
     const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x; // 32 threads
-    const int pos = (*d_pos) + t;
-    const float a = float(pos) * kRopeInvMla[i];
+    const int rpos = hy41_mrope_pos(d_pos, d_rope_delta, d_pos3, t, T_pos3, i);
+    const float a = float(rpos) * kRopeInvMla[i];
     float s, c;
     __sincosf(a, &s, &c);
     float *qr = iq + (size_t(t) * 16 + h) * 128 + 64;

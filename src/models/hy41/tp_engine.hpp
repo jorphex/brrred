@@ -61,6 +61,19 @@ struct DevBuf {
     T *data() const { return ptr; }
 };
 
+} // namespace engine::hy41
+
+#include "models/hy41/vision.hpp"
+
+namespace engine::hy41 {
+
+struct ImageInput {
+    int offset = 0; // token offset of first image_token_id in full prompt
+    int gh = 0;     // patch grid height (H / 16)
+    int gw = 0;     // patch grid width  (W / 16)
+    std::vector<float> embeds; // [(gh/2)*(gw/2 + 1), 3072] F32
+};
+
 class Hy41Engine {
 public:
     static constexpr int kLayers = 42;
@@ -193,6 +206,8 @@ public:
 
         DevBuf<int32_t> d_tok_ids;
         DevBuf<int32_t> d_pos;
+        DevBuf<int32_t> d_rope_delta;
+        DevBuf<int32_t> d_pos3; // [3 * kMaxTile] 3D M-RoPE positions for vision prefill
         DevBuf<uint32_t> d_bar_base;
         DevBuf<float> x, cur, pre, post, qa, qr, q, q_abs, kva, lat_out, attn_gate, attn_out, o_part, sub;
         DevBuf<float> mlp_g, mlp_u, sh_part;
@@ -224,7 +239,16 @@ public:
     std::vector<int32_t> history_;
     int max_ctx_ = 131072;
     int pos_ = 0;
+    int rope_delta_ = 0;
     double engram_ms_ = 0.0;
+    std::unique_ptr<Hy41VisionEncoder> vision_;
+
+    void sync_rope_delta() {
+        for (int r = 0; r < 3; ++r) {
+            hip_check(hipSetDevice(r));
+            hip_check(hipMemcpyAsync(ranks_[r].d_rope_delta.data(), &rope_delta_, 4, hipMemcpyHostToDevice, ranks_[r].stream));
+        }
+    }
 
     static void upload_full(const SafetensorsModel &sf, const std::string &name, int dev,
                             hipStream_t st, void *dst, size_t nbytes) {
@@ -277,6 +301,7 @@ public:
     struct KvSnapshot {
         std::vector<int32_t> tokens;
         int pos = 0;
+        int rope_delta = 0;
         std::array<std::vector<uint8_t>, kLayers> kv_cache;
         std::array<std::vector<float>, kLayers> kv_scales;
         std::array<std::vector<uint16_t>, kLayers> idx_pool_k; // raw _Float16 bytes for MLA layers
@@ -401,11 +426,11 @@ public:
                 launch_mxfp8(st, rk.qr.data(), L.q_b_w.data(), L.q_b_s.data(), rk.q.data(), T, QD, 1024, false);
                 launch_mxfp8(st, rk.cur.data(), L.gate_w.data(), L.gate_s.data(), rk.attn_gate.data(), T, QD, kHidden, false);
             }
-            hy41_q_rope_dpos<<<dim3(T, NH), 32, 0, st>>>(rk.q.data(), NH, rk.d_pos.data(), L.is_swa);
+            hy41_q_rope_dpos<<<dim3(T, NH), 32, 0, st>>>(rk.q.data(), NH, rk.d_pos.data(), L.is_swa, rk.d_rope_delta.data());
             launch_bf16(st, rk.cur.data(), L.kv_a_w.data(), nullptr, rk.kva.data(), T, 576, kHidden, false);
             hy41_kv_split_norm_rope_fp8<<<T, 256, 0, st>>>(
                 rk.kva.data(), L.kv_a_ln.data(), L.kv_cache.data(), L.kv_scales.data(),
-                rk.d_pos.data(), L.cache_cap, L.is_swa, kRmsEps);
+                rk.d_pos.data(), L.cache_cap, L.is_swa, kRmsEps, rk.d_rope_delta.data());
             if (!L.is_swa) {
                 const int max_pools = max_ctx_ >> 2;
                 launch_bf16(st, rk.cur.data(), L.idx_tkp_w.data(), nullptr, rk.idx_ikp.data(), T, 128, kHidden, false);
@@ -414,7 +439,7 @@ public:
                     L.idx_ape.data(), L.idx_kn_w.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
                     L.idx_pool_k.data(), rk.d_pos.data(), T, kRmsEps);
                 launch_bf16(st, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false);
-                hy41_idx_q_rope<<<dim3(T, 16), 32, 0, st>>>(rk.idx_iq.data(), rk.d_pos.data());
+                hy41_idx_q_rope<<<dim3(T, 16), 32, 0, st>>>(rk.idx_iq.data(), rk.d_pos.data(), rk.d_rope_delta.data());
                 launch_bf16(st, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false);
                 hy41_idx_score_pools<<<dim3((max_pools + 3) / 4, T), 128, 0, st>>>(
                     rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.d_pos.data());
@@ -539,11 +564,11 @@ public:
             hy41_rms_norm_bf16<<<B, 256, 0, st>>>(rk.qa.data(), DL.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
             launch_mxfp8(st, rk.qr.data(), DL.q_b_w.data(), DL.q_b_s.data(), rk.q.data(), B, QD, 1024, false);
             launch_mxfp8(st, rk.cur.data(), DL.gate_w.data(), DL.gate_s.data(), rk.attn_gate.data(), B, QD, kHidden, false);
-            hy41_q_rope_dpos<<<dim3(B, NH), 32, 0, st>>>(rk.q.data(), NH, rk.d_pos.data(), false);
+            hy41_q_rope_dpos<<<dim3(B, NH), 32, 0, st>>>(rk.q.data(), NH, rk.d_pos.data(), false, rk.d_rope_delta.data());
             launch_bf16(st, rk.cur.data(), DL.kv_a_w.data(), nullptr, rk.kva.data(), B, 576, kHidden, false);
             hy41_kv_split_norm_rope_fp8<<<B, 256, 0, st>>>(
                 rk.kva.data(), DL.kv_a_ln.data(), TL.kv_cache.data(), TL.kv_scales.data(),
-                rk.d_pos.data(), TL.cache_cap, false, kRmsEps);
+                rk.d_pos.data(), TL.cache_cap, false, kRmsEps, rk.d_rope_delta.data());
             hy41_mla_absorb_q_wmma<<<dim3(512 / 64, 1, NH), 128, 0, st>>>(rk.q.data(), DL.w_ukT.data(), rk.q_abs.data(), B, NH);
             hy41_mla_attn_fp8_split<<<dim3(16, NH, B), 32, 0, st>>>(
                 rk.q_abs.data(), rk.q.data(), TL.kv_cache.data(), TL.kv_scales.data(),
@@ -700,6 +725,7 @@ public:
 
         SafetensorsModel sf(model_dir);
         has_dfly_ = sf.has("model.dfly_layers.0.self_attn.q_a_proj.weight");
+        vision_ = std::make_unique<Hy41VisionEncoder>(model_dir);
         engram_host_.load(sf, model_dir);
 
         std::array<std::thread, 3> loaders;
@@ -732,7 +758,15 @@ public:
 
     void reset() {
         pos_ = 0;
+        rope_delta_ = 0;
         history_.clear();
+        sync_rope_delta();
+    }
+
+    bool has_vision() const { return vision_ && vision_->available(); }
+    std::vector<float> encode_image(const uint8_t *rgb, int gh, int gw) {
+        detail::require(vision_ != nullptr, "vision encoder not initialized");
+        return vision_->encode(rgb, gh, gw);
     }
 
     // Save current GPU-0 KV + DSA pools into host-RAM LRU cache (identical across all 3 GPUs!).
@@ -745,6 +779,7 @@ public:
         KvSnapshot snap;
         snap.tokens = history_;
         snap.pos = pos_;
+        snap.rope_delta = rope_delta_;
         snap.lru = ++kv_pool_tick_;
         size_t total_b = 0;
         auto &r0 = ranks_[0];
@@ -836,6 +871,8 @@ public:
             }
             sync_all();
             pos_ = best_common;
+            rope_delta_ = snap.rope_delta;
+            sync_rope_delta();
             history_.assign(snap.tokens.begin(), snap.tokens.begin() + best_common);
             return best_common;
         }
@@ -1108,10 +1145,134 @@ public:
         return forward_tile_with_engram(tok_ids, T, want_next_token, raw, val, nullptr);
     }
 
+    // Prefill with optional multimodal images (injects visual embeddings + exact interleaved 3D M-RoPE).
+    int32_t prefill_with_images(const int32_t *full_ids, int n_p, int cached,
+                                const std::vector<ImageInput> &images, bool want_next_token) {
+        if (images.empty()) return prefill(full_ids + cached, n_p - cached, want_next_token);
+        const int n_rem = n_p - cached;
+        detail::require(n_rem >= 1 && pos_ + n_rem <= max_ctx_, "context window exceeded");
+
+        // Build full 3D M-RoPE position table [3, n_p] matching vLLM HYV4VLForConditionalGeneration::get_mrope_input_positions
+        std::vector<int32_t> pos3_full(size_t(3) * n_p, 0);
+        int start_pos = 0, start_idx = 0;
+        for (const auto &img : images) {
+            const int rows = img.gh >> 1;
+            const int cols = (img.gw >> 1) + 1;
+            const int count = rows * cols;
+            detail::require(img.offset >= start_pos && img.offset + count <= n_p, "image span out of bounds");
+            detail::require(int(img.embeds.size()) == count * kHidden, "image embedding size mismatch");
+            for (int p = start_pos; p < img.offset; ++p) {
+                pos3_full[0 * n_p + p] = start_idx;
+                pos3_full[1 * n_p + p] = start_idx;
+                pos3_full[2 * n_p + p] = start_idx;
+                ++start_idx;
+            }
+            for (int r = 0; r < rows; ++r) {
+                for (int c = 0; c < cols; ++c) {
+                    const int p = img.offset + r * cols + c;
+                    pos3_full[0 * n_p + p] = start_idx;
+                    pos3_full[1 * n_p + p] = start_idx + r;
+                    pos3_full[2 * n_p + p] = start_idx + c;
+                }
+            }
+            start_idx += std::max(rows, cols);
+            start_pos = img.offset + count;
+        }
+        for (int p = start_pos; p < n_p; ++p) {
+            pos3_full[0 * n_p + p] = start_idx;
+            pos3_full[1 * n_p + p] = start_idx;
+            pos3_full[2 * n_p + p] = start_idx;
+            ++start_idx;
+        }
+        int max_pos = 0;
+        for (int32_t v : pos3_full) if (v > max_pos) max_pos = v;
+        rope_delta_ = max_pos + 1 - n_p;
+        sync_rope_delta();
+
+        const int base_pos = pos_;
+        std::vector<int32_t> full_hist = history_;
+        full_hist.insert(full_hist.end(), full_ids + cached, full_ids + n_p);
+
+        std::vector<std::pair<int, int>> tiles;
+        {
+            int off = 0;
+            const int first_t = std::min(64, n_rem);
+            tiles.push_back({off, first_t});
+            off += first_t;
+            while (off < n_rem) {
+                const int t = std::min(kMaxTile, n_rem - off);
+                tiles.push_back({off, t});
+                off += t;
+            }
+        }
+        const int n_tiles = static_cast<int>(tiles.size());
+        struct TileEngram {
+            std::array<std::vector<uint16_t>, 4> raw;
+            std::array<std::vector<uint8_t>, 4> val;
+        };
+        std::vector<TileEngram> prefetched(n_tiles);
+        std::vector<std::array<std::promise<void>, 4>> ready_prom(n_tiles);
+        std::vector<std::array<std::future<void>, 4>> ready_fut(n_tiles);
+        for (int ti = 0; ti < n_tiles; ++ti)
+            for (int m = 0; m < 4; ++m) ready_fut[ti][m] = ready_prom[ti][m].get_future();
+
+        std::thread producer([&]() {
+            for (int ti = 0; ti < n_tiles; ++ti) {
+                const int off = tiles[ti].first;
+                const int T = tiles[ti].second;
+                for (int m = 0; m < 4; ++m) {
+                    prefetched[ti].raw[m].resize(size_t(T) * 16 * 96);
+                    prefetched[ti].val[m].resize(T);
+                    engram_host_.fetch(m, full_hist.data(), base_pos + off, T,
+                                       prefetched[ti].raw[m].data(), prefetched[ti].val[m].data());
+                    ready_prom[ti][m].set_value();
+                }
+            }
+        });
+
+        int32_t next_tok = -1;
+        for (int ti = 0; ti < n_tiles; ++ti) {
+            const int off = tiles[ti].first;
+            const int T = tiles[ti].second;
+            const int abs0 = cached + off;
+            const bool last = (ti + 1 == n_tiles);
+
+            std::vector<int32_t> pos3_tile(size_t(3) * T);
+            for (int a = 0; a < 3; ++a)
+                std::memcpy(pos3_tile.data() + size_t(a) * T, pos3_full.data() + size_t(a) * n_p + abs0, size_t(T) * 4);
+
+            std::vector<float> vis_tile;
+            std::vector<int32_t> vis_t;
+            for (const auto &img : images) {
+                const int count = (img.gh >> 1) * ((img.gw >> 1) + 1);
+                const int lo = std::max(abs0, img.offset);
+                const int hi = std::min(abs0 + T, img.offset + count);
+                if (lo < hi) {
+                    const size_t old_n = vis_t.size();
+                    vis_t.resize(old_n + size_t(hi - lo));
+                    vis_tile.resize((old_n + size_t(hi - lo)) * kHidden);
+                    for (int p = lo; p < hi; ++p) vis_t[old_n + (p - lo)] = p - abs0;
+                    std::memcpy(vis_tile.data() + old_n * kHidden,
+                                img.embeds.data() + size_t(lo - img.offset) * kHidden,
+                                size_t(hi - lo) * kHidden * sizeof(float));
+                }
+            }
+            next_tok = forward_tile_with_engram(
+                full_ids + abs0, T, last && want_next_token,
+                prefetched[ti].raw, prefetched[ti].val, &ready_fut[ti],
+                pos3_tile.data(), vis_t.empty() ? nullptr : &vis_tile, vis_t.empty() ? nullptr : &vis_t);
+        }
+        producer.join();
+        return next_tok;
+    }
+
     int32_t forward_tile_with_engram(const int32_t *tok_ids, int T, bool want_next_token,
                                      const std::array<std::vector<uint16_t>, 4> &h_eng_raw,
                                      const std::array<std::vector<uint8_t>, 4> &h_eng_val,
-                                     std::array<std::future<void>, 4> *eng_futs) {
+                                     std::array<std::future<void>, 4> *eng_futs,
+                                     const int32_t *pos3_tile = nullptr,
+                                     const std::vector<float> *vis_tile = nullptr,
+                                     const std::vector<int32_t> *vis_t = nullptr) {
         detail::require(T >= 1 && T <= kMaxTile, "tile size out of bounds");
         detail::require(pos_ + T <= max_ctx_, "context window exceeded");
         const int pos0 = pos_;
@@ -1120,14 +1281,25 @@ public:
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
             hip_check(hipMemcpyAsync(ranks_[r].d_pos.data(), &pos0, 4, hipMemcpyHostToDevice, ranks_[r].stream));
+            if (pos3_tile) {
+                hip_check(hipMemcpyAsync(ranks_[r].d_pos3.data(), pos3_tile, size_t(3) * T * 4, hipMemcpyHostToDevice, ranks_[r].stream));
+            }
         }
 
-        // 1. Embed on GPU 0 -> broadcast x[T, 12288]
+        // 1. Embed on GPU 0 (+ optional visual embedding injection) -> broadcast x[T, 12288]
         {
             auto &r0 = ranks_[0];
             hip_check(hipSetDevice(0));
             hip_check(hipMemcpyAsync(r0.d_tok_ids.data(), tok_ids, T * sizeof(int32_t), hipMemcpyHostToDevice, r0.stream));
             hy41_embed_init<<<dim3(T, 12), 256, 0, r0.stream>>>(r0.embed_w.data(), r0.d_tok_ids.data(), r0.x.data(), T);
+            if (vis_tile && vis_t && !vis_t->empty()) {
+                DevBuf<float> d_vis(0, vis_tile->size());
+                DevBuf<int32_t> d_vt(0, vis_t->size());
+                hip_check(hipMemcpyAsync(d_vis.data(), vis_tile->data(), vis_tile->size() * 4, hipMemcpyHostToDevice, r0.stream));
+                hip_check(hipMemcpyAsync(d_vt.data(), vis_t->data(), vis_t->size() * 4, hipMemcpyHostToDevice, r0.stream));
+                hy41_inject_vis_hc<<<int(vis_t->size()), 256, 0, r0.stream>>>(r0.x.data(), d_vis.data(), d_vt.data());
+                hip_check(hipStreamSynchronize(r0.stream));
+            }
             const size_t xbytes = size_t(T) * 12288 * sizeof(float);
             hip_check(hipEventRecord(r0.ar_done, r0.stream));
             for (int r = 1; r < 3; ++r) {
@@ -1197,11 +1369,12 @@ public:
                     launch_mxfp8(rk.stream, rk.qr.data(), L.q_b_w.data(), L.q_b_s.data(), rk.q.data(), T, QD, 1024, false);
                     launch_mxfp8(rk.stream, rk.cur.data(), L.gate_w.data(), L.gate_s.data(), rk.attn_gate.data(), T, QD, kHidden, false);
                 }
-                hy41_q_rope_dpos<<<dim3(T, NH), 32, 0, rk.stream>>>(rk.q.data(), NH, rk.d_pos.data(), L.is_swa);
+                const int32_t *p3 = pos3_tile ? rk.d_pos3.data() : nullptr;
+                hy41_q_rope_dpos<<<dim3(T, NH), 32, 0, rk.stream>>>(rk.q.data(), NH, rk.d_pos.data(), L.is_swa, rk.d_rope_delta.data(), p3, T);
                 launch_bf16(rk.stream, rk.cur.data(), L.kv_a_w.data(), nullptr, rk.kva.data(), T, 576, kHidden, false);
                 hy41_kv_split_norm_rope_fp8<<<T, 256, 0, rk.stream>>>(
                     rk.kva.data(), L.kv_a_ln.data(), L.kv_cache.data(), L.kv_scales.data(),
-                    rk.d_pos.data(), L.cache_cap, L.is_swa, kRmsEps);
+                    rk.d_pos.data(), L.cache_cap, L.is_swa, kRmsEps, rk.d_rope_delta.data(), p3, T);
                 const bool use_dsa = (!L.is_swa && (pos0 + T > 2048));
                 if (!L.is_swa) {
                     launch_bf16(rk.stream, rk.cur.data(), L.idx_tkp_w.data(), nullptr, rk.idx_ikp.data(), T, 128, kHidden, false);
@@ -1227,7 +1400,7 @@ public:
                         const int max_pools = max_ctx_ >> 2;
                         const int active_pools = (pos0 + T) >> 2;
                         launch_bf16(rk.stream, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false);
-                        hy41_idx_q_rope<<<dim3(T, 16), 32, 0, rk.stream>>>(rk.idx_iq.data(), rk.d_pos.data());
+                        hy41_idx_q_rope<<<dim3(T, 16), 32, 0, rk.stream>>>(rk.idx_iq.data(), rk.d_pos.data(), rk.d_rope_delta.data(), p3, T);
                         launch_bf16(rk.stream, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false);
                         for (int c0 = 0; c0 < T; c0 += 64) {
                             const int cc = std::min(64, T - c0);
@@ -1592,9 +1765,12 @@ private:
             }
         }
 
-        rk.d_tok_ids  = DevBuf<int32_t>(r, kMaxTile);
-        rk.d_pos      = DevBuf<int32_t>(r, 1);
-        rk.d_bar_base = DevBuf<uint32_t>(r, 1);
+        rk.d_tok_ids    = DevBuf<int32_t>(r, kMaxTile);
+        rk.d_pos        = DevBuf<int32_t>(r, 1);
+        rk.d_rope_delta = DevBuf<int32_t>(r, 1);
+        rk.d_pos3       = DevBuf<int32_t>(r, size_t(3) * kMaxTile);
+        hip_check(hipMemsetAsync(rk.d_rope_delta.data(), 0, 4, st));
+        rk.d_bar_base   = DevBuf<uint32_t>(r, 1);
         rk.x          = DevBuf<float>(r, size_t(kMaxTile) * 12288);
         rk.cur        = DevBuf<float>(r, size_t(kMaxTile) * kHidden);
         rk.pre        = DevBuf<float>(r, size_t(kMaxTile) * 4);

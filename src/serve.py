@@ -140,11 +140,23 @@ class _Hy41Resident:
     def tokens(self, request, cancel=None):
         with self.lock:
             self._ensure_started()
-            ids_str = ",".join(str(i) for i in request.ids)
-            self.proc.stdin.write(f"REQ {request.limit} {self.spec_k} {ids_str}\n")
-            self.proc.stdin.flush()
+            tmpdir = None
             finished = False
             try:
+                if request.images:
+                    tmpdir = tempfile.TemporaryDirectory(prefix="hy41-img-")
+                    for idx, (offset, gh, gw, rgb) in enumerate(request.images):
+                        p = Path(tmpdir.name) / f"img_{idx}.rgb"
+                        p.write_bytes(rgb)
+                        self.proc.stdin.write(f"IMG {offset} {gh} {gw} {p}\n")
+                        self.proc.stdin.flush()
+                        ack = self.proc.stdout.readline().strip()
+                        if ack != "OK":
+                            finished = True
+                            raise RuntimeError(f"HY4.1 worker image error: {ack!r}")
+                ids_str = ",".join(str(i) for i in request.ids)
+                self.proc.stdin.write(f"REQ {request.limit} {self.spec_k} {ids_str}\n")
+                self.proc.stdin.flush()
                 while True:
                     line = self.proc.stdout.readline()
                     if not line:
@@ -165,6 +177,8 @@ class _Hy41Resident:
                         line = self.proc.stdout.readline()
                         if not line or line.startswith(("DONE ", "ERR ")):
                             break
+                if tmpdir is not None:
+                    tmpdir.cleanup()
 
     def close(self):
         with self.lock:
@@ -446,7 +460,8 @@ class SupervisedModel(ChatModel):
             self.glimmer_context = WIDE_CONTEXT
         if production or prefill_chunk == 128:
             self.max_request_bytes = tokenizer.max_bytes = WIDE_BYTES
-        if self.has_vision:
+        if self.has_vision or hy41_production:
+            self.has_vision = True
             self.max_request_bytes = 16 << 20
         if production:
             if hy41_production:

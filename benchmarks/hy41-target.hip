@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -26,6 +27,8 @@ int main(int argc, char **argv) try {
     int spec_k = 5;
     float conf_thresh = 0.72f;
     std::vector<int32_t> prompt_ids;
+    struct PendingImg { int offset, gh, gw; std::string path; };
+    std::vector<PendingImg> cli_images;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -45,6 +48,15 @@ int main(int argc, char **argv) try {
         } else if (a == "--serve") {
             serve_mode = true;
             use_spec = true;
+        } else if (a == "--image" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            auto p1 = spec.find(','), p2 = spec.find(',', p1 + 1), p3 = spec.find(',', p2 + 1);
+            if (p1 != std::string::npos && p2 != std::string::npos && p3 != std::string::npos) {
+                cli_images.push_back({std::atoi(spec.substr(0, p1).c_str()),
+                                      std::atoi(spec.substr(p1 + 1, p2 - p1 - 1).c_str()),
+                                      std::atoi(spec.substr(p2 + 1, p3 - p2 - 1).c_str()),
+                                      spec.substr(p3 + 1)});
+            }
         } else if (a == "--prompt-ids" && i + 1 < argc) {
             std::stringstream ss(argv[++i]);
             std::string tok;
@@ -67,18 +79,45 @@ int main(int argc, char **argv) try {
 
     if (serve_mode) {
         // Resident line-delimited protocol on stdin/stdout:
+        //   IMG <offset> <gh> <gw> <rgb_path>
         //   REQ <max_tokens> <spec_k> <id0>,<id1>,...
         //   QUIT
         // Responses:
-        //   READY
+        //   READY / OK
         //   TOK <id>
         //   DONE <prompt_tokens> <cached_tokens> <gen_tokens> <stop|length>
         std::printf("READY\n");
         std::fflush(stdout);
         std::string line;
+        std::vector<PendingImg> pending_imgs;
+        uint64_t last_img_sig = 0;
+        auto read_rgb_hash = [](const std::string &path, int gh, int gw, std::vector<uint8_t> &buf) -> uint64_t {
+            const size_t need = size_t(gh) * gw * 16 * 16 * 3;
+            buf.resize(need);
+            std::ifstream ifs(path, std::ios::binary);
+            if (!ifs || !ifs.read(reinterpret_cast<char *>(buf.data()), std::streamsize(need)))
+                throw std::runtime_error("failed to read image rgb file: " + path);
+            uint64_t h = 14695981039346656037ULL;
+            for (size_t i = 0; i < need; i += 17) { h ^= buf[i]; h *= 1099511628211ULL; }
+            return h ^ uint64_t(gh * 100003 + gw);
+        };
         while (std::getline(std::cin, line)) {
             if (line == "QUIT") break;
+            if (line.rfind("IMG ", 0) == 0) {
+                std::istringstream iss(line.substr(4));
+                PendingImg pi{};
+                if (!(iss >> pi.offset >> pi.gh >> pi.gw) || !(std::getline(iss >> std::ws, pi.path)) || pi.path.empty()) {
+                    std::printf("ERR malformed image\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                pending_imgs.push_back(std::move(pi));
+                std::printf("OK\n");
+                std::fflush(stdout);
+                continue;
+            }
             if (line.rfind("REQ ", 0) != 0) {
+                pending_imgs.clear();
                 std::printf("ERR unknown command\n");
                 std::fflush(stdout);
                 continue;
@@ -88,6 +127,7 @@ int main(int argc, char **argv) try {
             int req_k = spec_k;
             std::string ids_str;
             if (!(iss >> req_max >> req_k >> ids_str)) {
+                pending_imgs.clear();
                 std::printf("ERR malformed request\n");
                 std::fflush(stdout);
                 continue;
@@ -99,13 +139,50 @@ int main(int argc, char **argv) try {
                 if (!tok.empty()) ids.push_back(std::atoi(tok.c_str()));
             }
             if (ids.empty() || int(ids.size()) >= max_ctx) {
+                pending_imgs.clear();
                 std::printf("ERR prompt length out of bounds\n");
                 std::fflush(stdout);
                 continue;
             }
             const int n_p = int(ids.size());
-            const int cached = eng.reuse_prefix(ids.data(), n_p);
-            const int32_t first_tok = eng.prefill(ids.data() + cached, n_p - cached, true);
+            int cached = 0;
+            int32_t first_tok = -1;
+            if (pending_imgs.empty()) {
+                last_img_sig = 0;
+                cached = eng.reuse_prefix(ids.data(), n_p);
+                first_tok = eng.prefill(ids.data() + cached, n_p - cached, true);
+            } else {
+                std::vector<std::vector<uint8_t>> rgbs(pending_imgs.size());
+                uint64_t sig = 0;
+                for (size_t i = 0; i < pending_imgs.size(); ++i) {
+                    sig ^= read_rgb_hash(pending_imgs[i].path, pending_imgs[i].gh, pending_imgs[i].gw, rgbs[i]) + 0x9e3779b97f4a7c15ULL + (sig << 6) + (sig >> 2);
+                }
+                if (sig == last_img_sig) {
+                    cached = eng.reuse_prefix(ids.data(), n_p);
+                } else {
+                    eng.reset();
+                    cached = 0;
+                }
+                std::vector<engine::hy41::ImageInput> enc_imgs;
+                enc_imgs.reserve(pending_imgs.size());
+                for (size_t i = 0; i < pending_imgs.size(); ++i) {
+                    const auto &pi = pending_imgs[i];
+                    const int count = (pi.gh >> 1) * ((pi.gw >> 1) + 1);
+                    engine::hy41::ImageInput img;
+                    img.offset = pi.offset;
+                    img.gh = pi.gh;
+                    img.gw = pi.gw;
+                    if (pi.offset + count <= cached) {
+                        img.embeds.assign(size_t(count) * 3072, 0.0f); // already in KV cache
+                    } else {
+                        img.embeds = eng.encode_image(rgbs[i].data(), pi.gh, pi.gw);
+                    }
+                    enc_imgs.push_back(std::move(img));
+                }
+                last_img_sig = sig;
+                pending_imgs.clear();
+                first_tok = eng.prefill_with_images(ids.data(), n_p, cached, enc_imgs, true);
+            }
             int emitted = 1;
             std::printf("TOK %d\n", first_tok);
             std::fflush(stdout);
@@ -149,7 +226,30 @@ int main(int argc, char **argv) try {
     eng.reset_engram_ms();
     const auto t_pp0 = Clock::now();
     const int n_p = int(prompt_ids.size());
-    int32_t next_tok = eng.prefill(prompt_ids.data(), n_p, true);
+    int32_t next_tok = -1;
+    if (cli_images.empty()) {
+        next_tok = eng.prefill(prompt_ids.data(), n_p, true);
+    } else {
+        std::vector<engine::hy41::ImageInput> enc_imgs;
+        for (const auto &pi : cli_images) {
+            const size_t need = size_t(pi.gh) * pi.gw * 16 * 16 * 3;
+            std::vector<uint8_t> rgb(need);
+            std::ifstream ifs(pi.path, std::ios::binary);
+            if (!ifs || !ifs.read(reinterpret_cast<char *>(rgb.data()), std::streamsize(need)))
+                throw std::runtime_error("failed to read --image file: " + pi.path);
+            const auto tv0 = Clock::now();
+            engine::hy41::ImageInput img;
+            img.offset = pi.offset;
+            img.gh = pi.gh;
+            img.gw = pi.gw;
+            img.embeds = eng.encode_image(rgb.data(), pi.gh, pi.gw);
+            const double vit_ms = std::chrono::duration<double, std::milli>(Clock::now() - tv0).count();
+            std::printf("VIT %dx%d (%d patches -> %d tokens) encoded in %.1f ms\n",
+                        pi.gh * 16, pi.gw * 16, pi.gh * pi.gw, (pi.gh / 2) * (pi.gw / 2 + 1), vit_ms);
+            enc_imgs.push_back(std::move(img));
+        }
+        next_tok = eng.prefill_with_images(prompt_ids.data(), n_p, 0, enc_imgs, true);
+    }
     const double pp_s = std::chrono::duration<double>(Clock::now() - t_pp0).count();
     std::printf("PP %d tokens in %.3f s -> %.1f tok/s (engram=%.1f ms, first_tok=%d)\n",
                 n_p, pp_s, double(n_p) / pp_s, eng.engram_ms(), next_tok);
