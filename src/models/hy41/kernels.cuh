@@ -8,15 +8,20 @@ namespace engine::hy41 {
 
 using Float8 = float __attribute__((ext_vector_type(8)));
 using Half8  = _Float16 __attribute__((ext_vector_type(8)));
+using Half2  = _Float16 __attribute__((ext_vector_type(2)));
+using Bf16_8 = short __attribute__((ext_vector_type(8)));
 
 // Constant-cache LUTs (initialized once at engine startup via hipMemcpyToSymbol).
-__constant__ float  kFp8Lut[256];
-__constant__ float2 kFp4Pair[256];
-__constant__ float  kRopeInvSwa[32];
-__constant__ float  kRopeInvMla[32];
+__constant__ float    kFp8Lut[256];
+__constant__ _Float16 kFp8Half[256];
+__constant__ float2   kFp4Pair[256];
+__constant__ Half2    kFp4Half2[256];
+__constant__ float    kRopeInvSwa[32];
+__constant__ float    kRopeInvMla[32];
 
 inline void init_constant_luts(int dev) {
     float fp8[256];
+    _Float16 fp8h[256];
     for (int b = 0; b < 256; ++b) {
         const uint32_t sign = uint32_t(b >> 7) << 31;
         const uint32_t exp = (b >> 3) & 0x0Fu;
@@ -31,14 +36,17 @@ inline void init_constant_luts(int dev) {
             std::memcpy(&f, &u, 4);
             fp8[b] = f;
         }
+        fp8h[b] = _Float16(fp8[b]);
     }
     static constexpr float fp4_lut[16] = {
         0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
        -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
     };
     float2 fp4p[256];
+    Half2 fp4h2[256];
     for (int b = 0; b < 256; ++b) {
         fp4p[b] = {fp4_lut[b & 0x0F], fp4_lut[b >> 4]};
+        fp4h2[b] = {_Float16(fp4_lut[b & 0x0F]), _Float16(fp4_lut[b >> 4])};
     }
     float inv_swa[32], inv_mla[32];
     for (int i = 0; i < 32; ++i) {
@@ -47,9 +55,17 @@ inline void init_constant_luts(int dev) {
     }
     (void)hipSetDevice(dev);
     (void)hipMemcpyToSymbol(HIP_SYMBOL(kFp8Lut), fp8, sizeof(fp8));
+    (void)hipMemcpyToSymbol(HIP_SYMBOL(kFp8Half), fp8h, sizeof(fp8h));
     (void)hipMemcpyToSymbol(HIP_SYMBOL(kFp4Pair), fp4p, sizeof(fp4p));
+    (void)hipMemcpyToSymbol(HIP_SYMBOL(kFp4Half2), fp4h2, sizeof(fp4h2));
     (void)hipMemcpyToSymbol(HIP_SYMBOL(kRopeInvSwa), inv_swa, sizeof(inv_swa));
     (void)hipMemcpyToSymbol(HIP_SYMBOL(kRopeInvMla), inv_mla, sizeof(inv_mla));
+}
+
+static __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    __builtin_memcpy(&u, &f, 4);
+    return uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
 
 static __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
@@ -583,8 +599,8 @@ static __global__ void hy41_gemm_bf16_wmma_m16(
     }
 }
 
-// LDS-coalesced RDNA4 WMMA BF16 GEMM: 64 output rows x 64 tokens per block!
-// 100% coalesced global loads into LDS + 8x W reuse (M_tile=64) + 4x X reuse!
+// Native gfx1201 BF16 WMMA GEMM: 64 output rows x 64 tokens per block!
+// ZERO weight conversion (direct uint4 BF16 copy into LDS -> native wmma_f32_16x16x16_bf16_w32_gfx12)!
 // Grid: (ceil(N/64), ceil(M/64)), block: 128 threads.
 static __global__ void hy41_gemm_bf16_wmma(
     const float *__restrict__ X,
@@ -601,8 +617,8 @@ static __global__ void hy41_gemm_bf16_wmma(
     const int bm = blockIdx.y * 64;
     if (bn >= N || bm >= M) return;
 
-    __shared__ _Float16 sW[64][32]; // 4 KB
-    __shared__ _Float16 sX[64][32]; // 4 KB
+    __shared__ uint16_t sW[64][32]; // 4 KB (raw BF16!)
+    __shared__ uint16_t sX[64][32]; // 4 KB (raw BF16!)
 
     Float8 acc0{}, acc1{}, acc2{}, acc3{};
     const int w_col = (tid & 3) * 8;
@@ -612,32 +628,22 @@ static __global__ void hy41_gemm_bf16_wmma(
         for (int pass = 0; pass < 2; ++pass) {
             const int wr = w_row0 + pass * 32;
             const int gn = bn + wr;
-            _Float16 *dst = &sW[wr][w_col];
-            if (gn < N) {
-                uint4 wv;
-                __builtin_memcpy(&wv, W + size_t(gn) * K + k0 + w_col, 16);
-                Half8 wh;
-                wh[0] = _Float16(bf16_to_f32(wv.x & 0xFFFFu)); wh[1] = _Float16(bf16_to_f32(wv.x >> 16));
-                wh[2] = _Float16(bf16_to_f32(wv.y & 0xFFFFu)); wh[3] = _Float16(bf16_to_f32(wv.y >> 16));
-                wh[4] = _Float16(bf16_to_f32(wv.z & 0xFFFFu)); wh[5] = _Float16(bf16_to_f32(wv.z >> 16));
-                wh[6] = _Float16(bf16_to_f32(wv.w & 0xFFFFu)); wh[7] = _Float16(bf16_to_f32(wv.w >> 16));
-                __builtin_memcpy(dst, &wh, 16);
-            } else {
-                Half8 z{};
-                __builtin_memcpy(dst, &z, 16);
-            }
+            uint4 wv = {0, 0, 0, 0};
+            if (gn < N) __builtin_memcpy(&wv, W + size_t(gn) * K + k0 + w_col, 16);
+            __builtin_memcpy(&sW[wr][w_col], &wv, 16);
         }
 #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
             const int xr = w_row0 + pass * 32;
             const int gm = bm + xr;
-            Half8 xh{};
+            uint16_t xb[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             if (gm < M) {
                 Float8 xf;
                 __builtin_memcpy(&xf, X + size_t(gm) * K + k0 + w_col, sizeof(Float8));
-                xh = __builtin_convertvector(xf, Half8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) xb[i] = f32_to_bf16(xf[i]);
             }
-            __builtin_memcpy(&sX[xr][w_col], &xh, 16);
+            __builtin_memcpy(&sX[xr][w_col], xb, 16);
         }
         __syncthreads();
 
@@ -645,16 +651,16 @@ static __global__ void hy41_gemm_bf16_wmma(
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
             const int kc = sub * 16 + half;
-            Half8 wh, xh0, xh1, xh2, xh3;
-            __builtin_memcpy(&wh, &sW[wr][kc], 16);
-            __builtin_memcpy(&xh0, &sX[r][kc], 16);
-            __builtin_memcpy(&xh1, &sX[16 + r][kc], 16);
-            __builtin_memcpy(&xh2, &sX[32 + r][kc], 16);
-            __builtin_memcpy(&xh3, &sX[48 + r][kc], 16);
-            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh0, acc0);
-            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh1, acc1);
-            acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh2, acc2);
-            acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh3, acc3);
+            Bf16_8 wb, xb0, xb1, xb2, xb3;
+            __builtin_memcpy(&wb,  &sW[wr][kc], 16);
+            __builtin_memcpy(&xb0, &sX[r][kc], 16);
+            __builtin_memcpy(&xb1, &sX[16 + r][kc], 16);
+            __builtin_memcpy(&xb2, &sX[32 + r][kc], 16);
+            __builtin_memcpy(&xb3, &sX[48 + r][kc], 16);
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wb, xb0, acc0);
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wb, xb1, acc1);
+            acc2 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wb, xb2, acc2);
+            acc3 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wb, xb3, acc3);
         }
         __syncthreads();
     }
@@ -810,19 +816,15 @@ static __global__ void hy41_gemm_mxfp8_wmma_m16(
             const int gn = bn + wr;
             _Float16 *dst = &sW[wr][w_col];
             if (gn < N) {
-                const float sc = e8m0_to_f32(S[size_t(gn) * nblk + b]);
+                const _Float16 sc_h = _Float16(e8m0_to_f32(S[size_t(gn) * nblk + b]));
+                const Half2 hsc = {sc_h, sc_h};
                 uint2 wv;
                 __builtin_memcpy(&wv, W + size_t(gn) * K + k0 + w_col, 8);
-                Half8 wh;
-                wh[0] = _Float16(kFp8Lut[wv.x & 0xFFu] * sc);
-                wh[1] = _Float16(kFp8Lut[(wv.x >> 8) & 0xFFu] * sc);
-                wh[2] = _Float16(kFp8Lut[(wv.x >> 16) & 0xFFu] * sc);
-                wh[3] = _Float16(kFp8Lut[(wv.x >> 24) & 0xFFu] * sc);
-                wh[4] = _Float16(kFp8Lut[wv.y & 0xFFu] * sc);
-                wh[5] = _Float16(kFp8Lut[(wv.y >> 8) & 0xFFu] * sc);
-                wh[6] = _Float16(kFp8Lut[(wv.y >> 16) & 0xFFu] * sc);
-                wh[7] = _Float16(kFp8Lut[(wv.y >> 24) & 0xFFu] * sc);
-                __builtin_memcpy(dst, &wh, 16);
+                Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
+                dst2[0] = Half2{kFp8Half[wv.x & 0xFFu], kFp8Half[(wv.x >> 8) & 0xFFu]} * hsc;
+                dst2[1] = Half2{kFp8Half[(wv.x >> 16) & 0xFFu], kFp8Half[(wv.x >> 24) & 0xFFu]} * hsc;
+                dst2[2] = Half2{kFp8Half[wv.y & 0xFFu], kFp8Half[(wv.y >> 8) & 0xFFu]} * hsc;
+                dst2[3] = Half2{kFp8Half[(wv.y >> 16) & 0xFFu], kFp8Half[(wv.y >> 24) & 0xFFu]} * hsc;
             } else {
                 Half8 z{};
                 __builtin_memcpy(dst, &z, 16);
@@ -895,19 +897,15 @@ static __global__ void hy41_gemm_mxfp8_wmma(
             const int gn = bn + wr;
             _Float16 *dst = &sW[wr][w_col];
             if (gn < N) {
-                const float sc = e8m0_to_f32(S[size_t(gn) * nblk + b]);
+                const _Float16 sc_h = _Float16(e8m0_to_f32(S[size_t(gn) * nblk + b]));
+                const Half2 hsc = {sc_h, sc_h};
                 uint2 wv;
                 __builtin_memcpy(&wv, W + size_t(gn) * K + k0 + w_col, 8);
-                Half8 wh;
-                wh[0] = _Float16(kFp8Lut[wv.x & 0xFFu] * sc);
-                wh[1] = _Float16(kFp8Lut[(wv.x >> 8) & 0xFFu] * sc);
-                wh[2] = _Float16(kFp8Lut[(wv.x >> 16) & 0xFFu] * sc);
-                wh[3] = _Float16(kFp8Lut[(wv.x >> 24) & 0xFFu] * sc);
-                wh[4] = _Float16(kFp8Lut[wv.y & 0xFFu] * sc);
-                wh[5] = _Float16(kFp8Lut[(wv.y >> 8) & 0xFFu] * sc);
-                wh[6] = _Float16(kFp8Lut[(wv.y >> 16) & 0xFFu] * sc);
-                wh[7] = _Float16(kFp8Lut[(wv.y >> 24) & 0xFFu] * sc);
-                __builtin_memcpy(dst, &wh, 16);
+                Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
+                dst2[0] = Half2{kFp8Half[wv.x & 0xFFu], kFp8Half[(wv.x >> 8) & 0xFFu]} * hsc;
+                dst2[1] = Half2{kFp8Half[(wv.x >> 16) & 0xFFu], kFp8Half[(wv.x >> 24) & 0xFFu]} * hsc;
+                dst2[2] = Half2{kFp8Half[wv.y & 0xFFu], kFp8Half[(wv.y >> 8) & 0xFFu]} * hsc;
+                dst2[3] = Half2{kFp8Half[(wv.y >> 16) & 0xFFu], kFp8Half[(wv.y >> 24) & 0xFFu]} * hsc;
             } else {
                 Half8 z{};
                 __builtin_memcpy(dst, &z, 16);
@@ -1155,17 +1153,17 @@ static __global__ void hy41_mla_attn_fp8_wmma(
             _Float16 *dst = &sK[kr][kc];
             if (kj < j_max) {
                 const int slot = is_swa ? (kj % cache_cap) : kj;
-                const float sc_c = kv_scales[size_t(slot) * 2 + 0];
+                const _Float16 sc_h = _Float16(kv_scales[size_t(slot) * 2 + 0]);
+                const Half2 hsc = {sc_h, sc_h};
                 uint4 kv4;
                 __builtin_memcpy(&kv4, kv + size_t(slot) * 576 + kc, 16);
                 uint32_t words[4] = {kv4.x, kv4.y, kv4.z, kv4.w};
+                Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    dst[j * 4 + 0] = _Float16(kFp8Lut[w & 0xFFu] * sc_c);
-                    dst[j * 4 + 1] = _Float16(kFp8Lut[(w >> 8) & 0xFFu] * sc_c);
-                    dst[j * 4 + 2] = _Float16(kFp8Lut[(w >> 16) & 0xFFu] * sc_c);
-                    dst[j * 4 + 3] = _Float16(kFp8Lut[(w >> 24) & 0xFFu] * sc_c);
+                    dst2[j * 2 + 0] = Half2{kFp8Half[w & 0xFFu], kFp8Half[(w >> 8) & 0xFFu]} * hsc;
+                    dst2[j * 2 + 1] = Half2{kFp8Half[(w >> 16) & 0xFFu], kFp8Half[(w >> 24) & 0xFFu]} * hsc;
                 }
             } else {
                 Half8 z{};
@@ -1362,6 +1360,96 @@ static __global__ void hy41_idx_q_rope(
     const float x0 = qr[2 * i], x1 = qr[2 * i + 1];
     qr[2 * i]     = x0 * c - x1 * s;
     qr[2 * i + 1] = x0 * s + x1 * c;
+}
+
+// Parallel prefill indexer step 1: compute iv[t, 128] & ig[t, 128] for all T tokens in parallel (Grid: T, Block: 128)!
+static __global__ void hy41_idx_prefill_iv_ig(
+    const float *__restrict__ ikp,       // [T, 128]
+    const uint16_t *__restrict__ tkn_w,  // [128] BF16
+    const float *__restrict__ kv_w,      // [128, 128] F32
+    const float *__restrict__ kg_w,      // [128, 128] F32
+    float *__restrict__ iv_tile,         // [T, 128]
+    float *__restrict__ ig_tile,         // [T, 128]
+    float *__restrict__ iv_ring,         // [16, 128]
+    float *__restrict__ ig_ring,         // [16, 128]
+    int pos0, int T, float rms_eps) {
+    const int t = blockIdx.x, d = threadIdx.x;
+    __shared__ float s_ik[128], smem[4];
+    const float v = ikp[size_t(t) * 128 + d];
+    float ss = v * v;
+    for (int off = 16; off; off >>= 1) ss += __shfl_xor(ss, off, 32);
+    if ((d & 31) == 0) smem[d >> 5] = ss;
+    __syncthreads();
+    if (d == 0) smem[0] = rsqrtf((smem[0] + smem[1] + smem[2] + smem[3]) / 128.0f + rms_eps);
+    __syncthreads();
+    s_ik[d] = v * smem[0] * bf16_to_f32(tkn_w[d]);
+    __syncthreads();
+    float av = 0.0f, ag = 0.0f;
+    const float *kvr = kv_w + size_t(d) * 128;
+    const float *kgr = kg_w + size_t(d) * 128;
+    for (int k = 0; k < 128; ++k) {
+        const float x = s_ik[k];
+        av = fmaf(kvr[k], x, av);
+        ag = fmaf(kgr[k], x, ag);
+    }
+    iv_tile[size_t(t) * 128 + d] = av;
+    ig_tile[size_t(t) * 128 + d] = ag;
+    if (t >= T - 16) {
+        const int rslot = (pos0 + t) & 15;
+        iv_ring[rslot * 128 + d] = av;
+        ig_ring[rslot * 128 + d] = ag;
+    }
+}
+
+// Parallel prefill indexer step 2: finalize all completed 4-token pools in [pos0..pos0+T-1] in parallel!
+static __global__ void hy41_idx_prefill_pools(
+    const float *__restrict__ iv_tile,
+    const float *__restrict__ ig_tile,
+    const float *__restrict__ iv_ring,
+    const float *__restrict__ ig_ring,
+    const float *__restrict__ ape,
+    const float *__restrict__ kn_w,
+    _Float16 *__restrict__ pool_k,
+    int pos0, int g_start, float rms_eps) {
+    const int g = g_start + blockIdx.x;
+    const int d = threadIdx.x;
+    __shared__ float s_pool[128], smem[4];
+    float l[4], v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int p = g * 4 + j;
+        if (p >= pos0) {
+            const int t = p - pos0;
+            l[j] = ig_tile[size_t(t) * 128 + d] + ape[j * 128 + d];
+            v[j] = iv_tile[size_t(t) * 128 + d];
+        } else {
+            const int rslot = p & 15;
+            l[j] = ig_ring[rslot * 128 + d] + ape[j * 128 + d];
+            v[j] = iv_ring[rslot * 128 + d];
+        }
+    }
+    const float mx = fmaxf(fmaxf(l[0], l[1]), fmaxf(l[2], l[3]));
+    const float e0 = __expf(l[0] - mx), e1 = __expf(l[1] - mx), e2 = __expf(l[2] - mx), e3 = __expf(l[3] - mx);
+    const float pv = (e0 * v[0] + e1 * v[1] + e2 * v[2] + e3 * v[3]) / (e0 + e1 + e2 + e3);
+    float pss = pv * pv;
+    for (int off = 16; off; off >>= 1) pss += __shfl_xor(pss, off, 32);
+    if ((d & 31) == 0) smem[d >> 5] = pss;
+    __syncthreads();
+    if (d == 0) smem[0] = rsqrtf((smem[0] + smem[1] + smem[2] + smem[3]) / 128.0f + rms_eps);
+    __syncthreads();
+    s_pool[d] = pv * smem[0] * kn_w[d];
+    __syncthreads();
+    if (d < 64) {
+        pool_k[size_t(g) * 128 + d] = _Float16(s_pool[d]);
+    } else if (d < 96) {
+        const int i = d - 64;
+        const float a = float(g * 4) * kRopeInvMla[i];
+        float s, c;
+        __sincosf(a, &s, &c);
+        const float x0 = s_pool[64 + 2 * i], x1 = s_pool[64 + 2 * i + 1];
+        pool_k[size_t(g) * 128 + 64 + 2 * i]     = _Float16(x0 * c - x1 * s);
+        pool_k[size_t(g) * 128 + 64 + 2 * i + 1] = _Float16(x0 * s + x1 * c);
+    }
 }
 
 // Compute ik -> iv, ig into 16-slot ring (for rollback safety) and finalize any completed 4-token pool into idx_pool_k!
@@ -2031,7 +2119,6 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
         const int z_passes = (cnt > 16) ? 4 : 2;
         for (int b0 = 0; b0 < 48; b0 += 4) {
             const int k0 = b0 * 32;
-            // 1. Coalesced load sZ[cnt][128]
             for (int p = 0; p < z_passes; ++p) {
                 const int zr = z_r0 + p * 8;
                 Half8 zh{};
@@ -2043,22 +2130,21 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
                 }
                 __builtin_memcpy(&sZ[zr][z_col], &zh, 16);
             }
-            // 2. Single-pass coalesced load Gate sW[32][128] (4 consecutive threads = 64B!)
             {
                 const size_t row = size_t(le) * 3072 + bd + w_r;
-                const float sc = e8m0_to_f32(gu_scale[row * 48 + b0 + w_b]);
+                const _Float16 sc_h = _Float16(e8m0_to_f32(gu_scale[row * 48 + b0 + w_b]));
+                const Half2 hsc = {sc_h, sc_h};
                 uint4 wb;
                 __builtin_memcpy(&wb, gu_packed + row * 768 + (b0 + w_b) * 16, 16);
-                _Float16 *dst = &sW[w_r][w_b * 32];
+                Half2 *dst2 = reinterpret_cast<Half2 *>(&sW[w_r][w_b * 32]);
                 uint32_t words[4] = {wb.x, wb.y, wb.z, wb.w};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    float2 p0 = kFp4Pair[w & 0xFFu], p1 = kFp4Pair[(w >> 8) & 0xFFu],
-                           p2 = kFp4Pair[(w >> 16) & 0xFFu], p3 = kFp4Pair[(w >> 24) & 0xFFu];
-                    Half8 h8 = {_Float16(p0.x * sc), _Float16(p0.y * sc), _Float16(p1.x * sc), _Float16(p1.y * sc),
-                                _Float16(p2.x * sc), _Float16(p2.y * sc), _Float16(p3.x * sc), _Float16(p3.y * sc)};
-                    __builtin_memcpy(dst + j * 8, &h8, 16);
+                    dst2[j * 4 + 0] = kFp4Half2[w & 0xFFu] * hsc;
+                    dst2[j * 4 + 1] = kFp4Half2[(w >> 8) & 0xFFu] * hsc;
+                    dst2[j * 4 + 2] = kFp4Half2[(w >> 16) & 0xFFu] * hsc;
+                    dst2[j * 4 + 3] = kFp4Half2[(w >> 24) & 0xFFu] * hsc;
                 }
             }
             __syncthreads();
@@ -2075,22 +2161,21 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
             }
             __syncthreads();
 
-            // 3. Single-pass coalesced load Up sW[32][128]
             {
                 const size_t row = size_t(le) * 3072 + 1536 + bd + w_r;
-                const float sc = e8m0_to_f32(gu_scale[row * 48 + b0 + w_b]);
+                const _Float16 sc_h = _Float16(e8m0_to_f32(gu_scale[row * 48 + b0 + w_b]));
+                const Half2 hsc = {sc_h, sc_h};
                 uint4 wb;
                 __builtin_memcpy(&wb, gu_packed + row * 768 + (b0 + w_b) * 16, 16);
-                _Float16 *dst = &sW[w_r][w_b * 32];
+                Half2 *dst2 = reinterpret_cast<Half2 *>(&sW[w_r][w_b * 32]);
                 uint32_t words[4] = {wb.x, wb.y, wb.z, wb.w};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    float2 p0 = kFp4Pair[w & 0xFFu], p1 = kFp4Pair[(w >> 8) & 0xFFu],
-                           p2 = kFp4Pair[(w >> 16) & 0xFFu], p3 = kFp4Pair[(w >> 24) & 0xFFu];
-                    Half8 h8 = {_Float16(p0.x * sc), _Float16(p0.y * sc), _Float16(p1.x * sc), _Float16(p1.y * sc),
-                                _Float16(p2.x * sc), _Float16(p2.y * sc), _Float16(p3.x * sc), _Float16(p3.y * sc)};
-                    __builtin_memcpy(dst + j * 8, &h8, 16);
+                    dst2[j * 4 + 0] = kFp4Half2[w & 0xFFu] * hsc;
+                    dst2[j * 4 + 1] = kFp4Half2[(w >> 8) & 0xFFu] * hsc;
+                    dst2[j * 4 + 2] = kFp4Half2[(w >> 16) & 0xFFu] * hsc;
+                    dst2[j * 4 + 3] = kFp4Half2[(w >> 24) & 0xFFu] * hsc;
                 }
             }
             __syncthreads();
@@ -2173,19 +2258,19 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
             }
             {
                 const size_t row = size_t(le) * 1536 + bd + w_r;
-                const float sd = e8m0_to_f32(dn_scale[row * 48 + b0 + w_b]);
+                const _Float16 sd_h = _Float16(e8m0_to_f32(dn_scale[row * 48 + b0 + w_b]));
+                const Half2 hsd = {sd_h, sd_h};
                 uint4 wb;
                 __builtin_memcpy(&wb, dn_packed + row * 768 + (b0 + w_b) * 16, 16);
-                _Float16 *dst = &sD[w_r][w_b * 32];
+                Half2 *dst2 = reinterpret_cast<Half2 *>(&sD[w_r][w_b * 32]);
                 uint32_t words[4] = {wb.x, wb.y, wb.z, wb.w};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    float2 p0 = kFp4Pair[w & 0xFFu], p1 = kFp4Pair[(w >> 8) & 0xFFu],
-                           p2 = kFp4Pair[(w >> 16) & 0xFFu], p3 = kFp4Pair[(w >> 24) & 0xFFu];
-                    Half8 h8 = {_Float16(p0.x * sd), _Float16(p0.y * sd), _Float16(p1.x * sd), _Float16(p1.y * sd),
-                                _Float16(p2.x * sd), _Float16(p2.y * sd), _Float16(p3.x * sd), _Float16(p3.y * sd)};
-                    __builtin_memcpy(dst + j * 8, &h8, 16);
+                    dst2[j * 4 + 0] = kFp4Half2[w & 0xFFu] * hsd;
+                    dst2[j * 4 + 1] = kFp4Half2[(w >> 8) & 0xFFu] * hsd;
+                    dst2[j * 4 + 2] = kFp4Half2[(w >> 16) & 0xFFu] * hsd;
+                    dst2[j * 4 + 3] = kFp4Half2[(w >> 24) & 0xFFu] * hsd;
                 }
             }
             __syncthreads();

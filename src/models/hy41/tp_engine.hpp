@@ -177,8 +177,10 @@ public:
         DevBuf<float> dfly_arg_val;     // [1]
         DevBuf<int32_t> dfly_arg_idx;   // [1]
 
-        // DSA Compressed Indexer scratch (~14 MB/GPU)
+        // DSA Compressed Indexer scratch (~15 MB/GPU)
         DevBuf<float> idx_ikp;    // [kMaxTile, 128]
+        DevBuf<float> idx_iv_tile;// [kMaxTile, 128]
+        DevBuf<float> idx_ig_tile;// [kMaxTile, 128]
         DevBuf<float> idx_iq;     // [kMaxTile, 2048]
         DevBuf<float> idx_hw;     // [kMaxTile, 16]
         DevBuf<float> idx_scores; // [64, max_ctx/4]
@@ -892,7 +894,7 @@ public:
         std::vector<int32_t> full_hist = history_;
         full_hist.insert(full_hist.end(), tok_ids, tok_ids + n_p);
 
-        // Tile schedule: first tile 64 tokens (low cold Engram stall), then 1024-token body tiles (97% MoE 32-tok WMMA fill)!
+        // Tile schedule: first tile 64 tokens (low cold Engram stall), then 1024-token body tiles!
         std::vector<std::pair<int, int>> tiles;
         {
             int off = 0;
@@ -1058,10 +1060,24 @@ public:
                 const bool use_dsa = (!L.is_swa && (pos0 + T > 2048));
                 if (!L.is_swa) {
                     launch_bf16(rk.stream, rk.cur.data(), L.idx_tkp_w.data(), nullptr, rk.idx_ikp.data(), T, 128, kHidden, false);
-                    hy41_idx_update_pools<<<1, 128, 0, rk.stream>>>(
-                        rk.idx_ikp.data(), L.idx_tkn_w.data(), L.idx_kv_w.data(), L.idx_kg_w.data(),
-                        L.idx_ape.data(), L.idx_kn_w.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
-                        L.idx_pool_k.data(), rk.d_pos.data(), T, kRmsEps);
+                    if (T <= 16) {
+                        hy41_idx_update_pools<<<1, 128, 0, rk.stream>>>(
+                            rk.idx_ikp.data(), L.idx_tkn_w.data(), L.idx_kv_w.data(), L.idx_kg_w.data(),
+                            L.idx_ape.data(), L.idx_kn_w.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
+                            L.idx_pool_k.data(), rk.d_pos.data(), T, kRmsEps);
+                    } else {
+                        hy41_idx_prefill_iv_ig<<<T, 128, 0, rk.stream>>>(
+                            rk.idx_ikp.data(), L.idx_tkn_w.data(), L.idx_kv_w.data(), L.idx_kg_w.data(),
+                            rk.idx_iv_tile.data(), rk.idx_ig_tile.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
+                            pos0, T, kRmsEps);
+                        const int g_start = pos0 >> 2;
+                        const int g_end = (pos0 + T) >> 2;
+                        if (g_end > g_start) {
+                            hy41_idx_prefill_pools<<<g_end - g_start, 128, 0, rk.stream>>>(
+                                rk.idx_iv_tile.data(), rk.idx_ig_tile.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
+                                L.idx_ape.data(), L.idx_kn_w.data(), L.idx_pool_k.data(), pos0, g_start, kRmsEps);
+                        }
+                    }
                     if (use_dsa) {
                         const int max_pools = max_ctx_ >> 2;
                         const int active_pools = (pos0 + T) >> 2;
@@ -1482,6 +1498,8 @@ private:
         rk.arg_val = DevBuf<float>(r, kDflyBlock);
         rk.arg_idx = DevBuf<int32_t>(r, kDflyBlock);
         rk.idx_ikp       = DevBuf<float>(r, size_t(kMaxTile) * 128);
+        rk.idx_iv_tile   = DevBuf<float>(r, size_t(kMaxTile) * 128);
+        rk.idx_ig_tile   = DevBuf<float>(r, size_t(kMaxTile) * 128);
         rk.idx_iq        = DevBuf<float>(r, size_t(kMaxTile) * 2048);
         rk.idx_hw        = DevBuf<float>(r, size_t(kMaxTile) * 16);
         rk.idx_scores    = DevBuf<float>(r, size_t(64) * (max_ctx_ >> 2));
