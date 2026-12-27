@@ -1015,13 +1015,25 @@ public:
         return vision_->encode(rgb, gh, gw);
     }
 
+    void set_kv_pool_limit_gb(size_t gb) { kv_pool_limit_bytes_ = gb << 30; }
+
     // Save current GPU-0 KV + DSA pools into host-RAM LRU cache (identical across all 3 GPUs!).
+    // Replaces any existing snapshot that is a strict prefix of this conversation (prevents self-eviction across tool rounds!).
     void save_kv_snapshot(uint64_t img_sig = 0) {
         img_sig_ = img_sig;
         if (pos_ < 128 || kv_pool_limit_bytes_ == 0) return;
-        // Skip if an identical or longer prefix is already cached
-        for (auto &s : kv_pool_) {
-            if (s.img_sig == img_sig && s.tokens == history_) { s.lru = ++kv_pool_tick_; return; }
+        // Skip if an identical or longer snapshot already covers this exact history
+        int replace_idx = -1;
+        for (int i = 0; i < int(kv_pool_.size()); ++i) {
+            auto &s = kv_pool_[i];
+            if (s.img_sig != img_sig) continue;
+            if (s.tokens == history_) { s.lru = ++kv_pool_tick_; return; }
+            if (s.tokens.size() < history_.size() &&
+                std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())) {
+                // Keep replacing the longest ancestor prefix of the same conversation
+                if (replace_idx < 0 || s.tokens.size() > kv_pool_[replace_idx].tokens.size())
+                    replace_idx = i;
+            }
         }
         KvSnapshot snap;
         snap.tokens = history_;
@@ -1057,7 +1069,11 @@ public:
         snap.swa_ckpts = live_swa_ckpts_;
         for (const auto &ck : snap.swa_ckpts) total_b += ck.bytes;
         snap.bytes = total_b;
-        while (!kv_pool_.empty() && (kv_pool_bytes_ + total_b > kv_pool_limit_bytes_ || kv_pool_.size() >= 16)) {
+        if (replace_idx >= 0) {
+            kv_pool_bytes_ -= kv_pool_[replace_idx].bytes;
+            kv_pool_.erase(kv_pool_.begin() + replace_idx);
+        }
+        while (!kv_pool_.empty() && (kv_pool_bytes_ + total_b > kv_pool_limit_bytes_ || kv_pool_.size() >= 32)) {
             auto it = std::min_element(kv_pool_.begin(), kv_pool_.end(), [](const KvSnapshot &a, const KvSnapshot &b) { return a.lru < b.lru; });
             kv_pool_bytes_ -= it->bytes;
             kv_pool_.erase(it);
@@ -1323,6 +1339,10 @@ public:
         pos_ = a + n_acc + 1;
         swa_valid_from_ = std::max(swa_valid_from_, (a + B_ver) - kSwaCacheCap);
         history_.resize(size_t(pos_));
+        if ((a / kSwaCkptStep) < (pos_ / kSwaCkptStep)) {
+            const int ck_p = (pos_ / kSwaCkptStep) * kSwaCkptStep;
+            if (ck_p - kSwaWindow >= swa_valid_from_) capture_swa_checkpoint(ck_p);
+        }
         hip_check(hipSetDevice(0));
         hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data() + size_t(n_acc) * kHidden,
                                  kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
@@ -1388,6 +1408,7 @@ public:
         }
         pos_ += 1;
         swa_valid_from_ = std::max(swa_valid_from_, pos_ - kSwaCacheCap);
+        if (pos_ >= kSwaCkptStep && (pos_ % kSwaCkptStep) == 0) capture_swa_checkpoint(pos_);
         return best_id;
     }
 

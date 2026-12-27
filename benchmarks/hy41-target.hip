@@ -30,6 +30,7 @@ int main(int argc, char **argv) try {
     bool serve_mode = false;
     int spec_k = 5;
     float conf_thresh = 0.72f;
+    size_t cache_ram_gb = 4;
     std::vector<int32_t> prompt_ids;
     struct PendingImg { int offset, gh, gw; std::string path; };
     std::vector<PendingImg> cli_images;
@@ -49,6 +50,8 @@ int main(int argc, char **argv) try {
             spec_k = std::atoi(argv[++i]);
         } else if (a == "--conf-thresh" && i + 1 < argc) {
             conf_thresh = float(std::atof(argv[++i]));
+        } else if (a == "--cache-ram-gb" && i + 1 < argc) {
+            cache_ram_gb = size_t(std::max(0, std::atoi(argv[++i])));
         } else if (a == "--serve") {
             serve_mode = true;
             use_spec = true;
@@ -72,6 +75,7 @@ int main(int argc, char **argv) try {
 
     const auto t_load0 = Clock::now();
     engine::hy41::Hy41Engine eng(model_dir, max_ctx);
+    eng.set_kv_pool_limit_gb(cache_ram_gb);
     const double load_s = std::chrono::duration<double>(Clock::now() - t_load0).count();
     std::fprintf(serve_mode ? stderr : stdout, "loaded in %.2f s (max_ctx=%d)\n", load_s, max_ctx);
     for (int r = 0; r < 3; ++r) {

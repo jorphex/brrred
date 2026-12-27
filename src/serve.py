@@ -95,11 +95,12 @@ def _tokens(stream, family, request, *, session_request=None, cached=None):
 class _Hy41Resident:
     """Resident 3-GPU native HY4.1 Flash MXFP4 + DFly 2.1 subprocess."""
 
-    def __init__(self, binary: Path, model_dir: Path, *, max_ctx: int = 131072, spec_k: int = 5):
+    def __init__(self, binary: Path, model_dir: Path, *, max_ctx: int = 131072, spec_k: int = 5, cache_ram_gb: int = 4):
         self.binary = binary
         self.model_dir = model_dir
         self.max_ctx = max_ctx
         self.spec_k = spec_k
+        self.cache_ram_gb = cache_ram_gb or 4
         self.lock = threading.Lock()
         self.proc = None
         self.ready = False
@@ -119,7 +120,8 @@ class _Hy41Resident:
         env["GPU_MAX_HW_QUEUES"] = "1"
         env["HSA_USERPTR_FOR_PAGED_MEM"] = "0"
         self.proc = subprocess.Popen(
-            [str(self.binary), str(self.model_dir), "--ctx", str(self.max_ctx), "--spec-k", str(self.spec_k), "--serve"],
+            [str(self.binary), str(self.model_dir), "--ctx", str(self.max_ctx),
+             "--spec-k", str(self.spec_k), "--cache-ram-gb", str(self.cache_ram_gb), "--serve"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -446,8 +448,8 @@ class SupervisedModel(ChatModel):
               "--max-concurrent > 1 requires Glimmer production mode")
         check(mmproj is None or (production and family == "glimmer" and max_concurrent > 1),
               "--mmproj requires Glimmer production mode with --max-concurrent > 1")
-        check(type(cache_ram_gb) is int and 0 <= cache_ram_gb <= 64 and (not cache_ram_gb or nemochonk_production),
-              "cache RAM budget requires NemoChonk production mode (0..64 GiB)")
+        check(type(cache_ram_gb) is int and 0 <= cache_ram_gb <= 64 and (not cache_ram_gb or nemochonk_production or hy41_production),
+              "cache RAM budget requires NemoChonk or HY4.1 production mode (0..64 GiB)")
         check(lora is None or nemochonk_production, "--lora requires NemoChonk production mode")
         check(sample_depth is None or production and family == "glimmer" and
               type(sample_depth) is int and sample_depth in SAMPLE_DEPTHS,
@@ -548,7 +550,7 @@ class SupervisedModel(ChatModel):
             self.max_request_bytes = 16 << 20
         if production:
             if hy41_production:
-                self.session = _Hy41Resident(binary, model, max_ctx=131072, spec_k=depth)
+                self.session = _Hy41Resident(binary, model, max_ctx=131072, spec_k=depth, cache_ram_gb=cache_ram_gb or 4)
                 return
             from src.models.glimmer.client import Production
             self.command[1] = f"{family}-production"
@@ -769,8 +771,8 @@ def main(argv=None):
         parser.error("--cache-slots requires --serve-production")
     if args.cache_generated and not args.serve_production:
         parser.error("--cache-generated requires --serve-production")
-    if args.cache_ram_gb and (not nemochonk_production or not 0 <= args.cache_ram_gb <= 64):
-        parser.error("--cache-ram-gb requires NemoChonk --serve-production and a value in 0..64")
+    if args.cache_ram_gb and (not (nemochonk_production or hy41_production) or not 0 <= args.cache_ram_gb <= 64):
+        parser.error("--cache-ram-gb requires NemoChonk or HY4.1 --serve-production and a value in 0..64")
     if args.lora is not None and not nemochonk_production:
         parser.error("--lora requires NemoChonk --serve-production")
     if args.lora is not None and not args.lora.is_file():
