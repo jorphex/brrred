@@ -29,7 +29,6 @@ from src.models.glimmer.frames import CACHE_SLOTS, CHECKPOINT_STEPS, SAMPLE_DEPT
 from src.models.glimmer.layout import draft_layout, target
 from src.models.nemochonk.chat import NemoChonkTokenizer
 from src.models.nemochonk.layout import target as nemochonk_target
-from src.models.hy41.chat import Hy41Tokenizer
 from src.supervisor import discover_amd_gpus
 
 DEFAULT_BINARIES = {
@@ -423,6 +422,7 @@ class SupervisedModel(ChatModel):
             tokenizer = NemoChonkTokenizer(meta)
             self.files = {}
         elif family == "hy41":
+            from src.models.hy41.chat import Hy41Tokenizer
             tokenizer = Hy41Tokenizer(model)
             self.files = {}
         else:

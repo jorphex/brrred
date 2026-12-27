@@ -6,9 +6,6 @@ import json
 from pathlib import Path
 import re
 
-import jinja2
-from tokenizers import Tokenizer
-
 from src.models.glimmer.channels import Delta
 
 BOS = 120000
@@ -52,6 +49,9 @@ class Hy41Tokenizer:
     """Tokenizer and official Jinja2 chat template wrapper for HY4.1 Flash."""
 
     def __init__(self, model_dir: Path):
+        import jinja2
+        from tokenizers import Tokenizer
+
         self.model_dir = Path(model_dir)
         self._tok = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         env = jinja2.Environment(

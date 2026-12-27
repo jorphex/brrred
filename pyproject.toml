@@ -15,6 +15,7 @@ dependencies = [
     "jinja2>=3.1",
     "numpy>=1.26",
     "pillow>=10.0",
+    "tokenizers>=0.19",
     "uvicorn>=0.29",
 ]
 
