@@ -308,7 +308,15 @@ void run_production(const char *path,const char *draft_path) {
     require(src.count==52,"Glimmer production model");
     verify_devices(visibility);
     if(tp2) {
-        TpTarget target(path,src,conc);
+        std::string lora_path;
+        float lora_scale=1.f;
+        if(const char *lp=std::getenv("ENGINE_GLIMMER_LORA"); lp && *lp) {
+            lora_path=lp;
+            if(const char *ls=std::getenv("ENGINE_GLIMMER_LORA_SCALE"); ls && *ls) {
+                lora_scale=std::stof(ls);
+            }
+        }
+        TpTarget target(path,src,conc,lora_path,lora_scale);
         TpDraft draft(target,draft_path,weights);
         draft.allocate_rings();
         std::unique_ptr<GlimmerVision> vision;

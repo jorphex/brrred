@@ -1,6 +1,7 @@
 #pragma once
 #ifdef ENGINE_GLIMMER_LONG
 #include "draft.cuh"
+#include "lora.hpp"
 #include <atomic>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -1269,6 +1270,113 @@ inline bool sample_candidates_tp(const float *records, std::mt19937 &rng, swift:
     return true;
 }
 
+// LoRA GPU kernels (HIP-graph compatible; zero-cost no-op when pair == nullptr).
+static __global__ void lora_embed_add_dev(const int *__restrict__ ids, const float *__restrict__ a,
+                                          const float *__restrict__ b, float *__restrict__ x,
+                                          int rank, float scale) {
+    const int j = blockIdx.x * 256 + threadIdx.x;
+    const int tok = blockIdx.y;
+    if (j >= hidden) return;
+    const int id = ids[tok];
+    const float *ar = a + size_t(id) * rank;
+    const float *br = b + size_t(j) * rank;
+    float acc = 0.f;
+    for (int r = 0; r < rank; ++r) acc += ar[r] * br[r];
+    x[size_t(tok) * hidden + j] += acc * scale;
+}
+
+static __global__ void lora_embed_add_batch(TokenRows ids, const float *__restrict__ a,
+                                            const float *__restrict__ b, float *__restrict__ x,
+                                            int rank, float scale) {
+    const int j = blockIdx.x * 256 + threadIdx.x;
+    const int tok = blockIdx.y;
+    if (j >= hidden) return;
+    const int id = ids.id[tok];
+    const float *ar = a + size_t(id) * rank;
+    const float *br = b + size_t(j) * rank;
+    float acc = 0.f;
+    for (int r = 0; r < rank; ++r) acc += ar[r] * br[r];
+    x[size_t(tok) * hidden + j] += acc * scale;
+}
+
+static __global__ void lora_a_act(const Activation *__restrict__ x, const float *__restrict__ a,
+                                  float *__restrict__ mid, int in_dim, int rank) {
+    const int r = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x;
+    const int blocks = in_dim / 256;
+    const Activation *xt = x + size_t(tok) * blocks;
+    const float *ar = a + size_t(r) * in_dim;
+    const int g = tid >> 5, rem = tid & 31, j = rem >> 3, i = rem & 7;
+    float acc = 0.f;
+    for (int b = 0; b < blocks; ++b) {
+        const uint32_t w = xt[b].lane[i][g >> 2].word[g & 3];
+        const int8_t q = int8_t((w >> (8 * j)) & 0xffu);
+        acc += (xt[b].d * float(q)) * ar[b * 256 + tid];
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
+    __shared__ float parts[8];
+    if ((tid & 31) == 0) parts[tid >> 5] = acc;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < 8) ? parts[tid] : 0.f;
+        v += __shfl_xor(v, 4);
+        v += __shfl_xor(v, 2);
+        v += __shfl_xor(v, 1);
+        if (tid == 0) mid[size_t(tok) * rank + r] = v;
+    }
+}
+
+static __global__ void lora_a_half_strips(const _Float16 *__restrict__ half_strips, const float *__restrict__ a,
+                                          float *__restrict__ mid, int in_dim, int rank) {
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    const int r = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31;
+    const int chunk = tok / 64, tile = (tok / 16) % 4, row = tok % 16;
+    const int blocks = in_dim / 256;
+    const int slice = lane & 7, p = lane >> 3, out_lane = 16 * (slice & 1) + row;
+    const float *ar = a + size_t(r) * in_dim;
+    float acc = 0.f;
+    for (int blk = wave; blk < blocks; blk += 8) {
+        const int at = tp_half_index(chunk, blocks, blk, slice >> 1, p, tile, out_lane);
+        Half8 hv;
+        __builtin_memcpy(&hv, __builtin_assume_aligned(half_strips + at, 16), sizeof(hv));
+        const int base = blk * 256 + slice;
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = base + (2 * p + g) * 32 + 8 * j;
+                const float val = float(hv[4 * g + 2 * (j % 2) + j / 2]);
+                acc += val * ar[col];
+            }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
+    __shared__ float parts[8];
+    if (lane == 0) parts[wave] = acc;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < 8) ? parts[tid] : 0.f;
+        v += __shfl_xor(v, 4);
+        v += __shfl_xor(v, 2);
+        v += __shfl_xor(v, 1);
+        if (tid == 0) mid[size_t(tok) * rank + r] = v;
+    }
+}
+
+template<typename OutT>
+static __global__ void lora_b_add(const float *__restrict__ mid, const float *__restrict__ b,
+                                  OutT *__restrict__ out, int out_dim, int rank, float scale) {
+    const int j = blockIdx.x * 256 + threadIdx.x;
+    const int tok = blockIdx.y;
+    if (j >= out_dim) return;
+    const float *mt = mid + size_t(tok) * rank;
+    const float *bj = b + size_t(j) * rank;
+    float acc = 0.f;
+    for (int r = 0; r < rank; ++r) acc += mt[r] * bj[r];
+    const size_t idx = size_t(tok) * out_dim + j;
+    out[idx] = OutT(float(out[idx]) + acc * scale);
+}
+
 // Per-rank TP=2 state on GPU `ordinal`.
 struct TpRank {
     int ordinal;
@@ -1279,14 +1387,16 @@ struct TpRank {
     struct Layer {
         Device::Gamma pre, qnorm, knorm, post, pre_ff, post_ff;
         Device::Matrix q, k, v, gate, o, ff_gate, up, down;
+        std::unique_ptr<LoraPair> lora_q, lora_k, lora_v, lora_gate, lora_o, lora_ff_gate, lora_up, lora_down;
     };
     std::vector<Layer> layers;
     Device::Gamma final_norm;
     Device::Matrix output_shard;
     std::unique_ptr<Buffer<Q4>> lookup;
+    std::unique_ptr<LoraPair> lora_emb;
 
     Buffer<_Float16> keys, vals;
-    Buffer<float> x, work, branch_a, branch_b, q, k, v, gate, context, attention, g, up, output;
+    Buffer<float> x, work, branch_a, branch_b, q, k, v, gate, context, attention, g, up, output, lora_mid;
     Buffer<_Float16> branch_a_h, branch_b_h;
     Buffer<float> rotation;
     Buffer<_Float16> half_strips;
@@ -1325,6 +1435,7 @@ struct TpRank {
           context(B * tp_heads * dim),
           attention(B * tp_heads * flash_stride(target_capacity, B)),
           g(B * tp_ff), up(B * tp_ff), output(max_batch_decode * v_cnt),
+          lora_mid(size_t(B) * max_lora_rank),
           branch_a_h(max_batch_decode * hidden), branch_b_h(max_batch_decode * hidden),
           rotation(size_t(target_capacity) * dim),
           half_strips(ord == 0 ? B * features : B * tp_ff),
@@ -1415,6 +1526,37 @@ struct TpRank {
         }
     }
 
+    template<typename OutT>
+    void apply_lora_q8(const std::unique_ptr<LoraPair> &lora, OutT *out, int width) {
+        if (!lora) return;
+        auto s = stream.get();
+        lora_a_act<<<dim3(lora->rank, width), 256, 0, s>>>(packed.data(), lora->a.data(), lora_mid.data(), lora->in_dim, lora->rank);
+        lora_b_add<OutT><<<dim3((lora->out_dim + 255) / 256, width), 256, 0, s>>>(
+            lora_mid.data(), lora->b.data(), out, lora->out_dim, lora->rank, lora->scale);
+    }
+
+    template<typename OutT>
+    void apply_lora_half(const std::unique_ptr<LoraPair> &lora, OutT *out, int width) {
+        if (!lora) return;
+        auto s = stream.get();
+        lora_a_half_strips<<<dim3(lora->rank, width), 256, 0, s>>>(
+            half_strips.data(), lora->a.data(), lora_mid.data(), lora->in_dim, lora->rank);
+        lora_b_add<OutT><<<dim3((lora->out_dim + 255) / 256, width), 256, 0, s>>>(
+            lora_mid.data(), lora->b.data(), out, lora->out_dim, lora->rank, lora->scale);
+    }
+
+    void apply_lora_embed_dev(int width) {
+        if (!lora_emb) return;
+        lora_embed_add_dev<<<dim3((hidden + 255) / 256, width), 256, 0, stream.get()>>>(
+            d_tokens.data(), lora_emb->a.data(), lora_emb->b.data(), x.data(), lora_emb->rank, lora_emb->scale);
+    }
+
+    void apply_lora_embed_batch(const TokenRows &batch, int width) {
+        if (!lora_emb) return;
+        lora_embed_add_batch<<<dim3((hidden + 255) / 256, width), 256, 0, stream.get()>>>(
+            batch, lora_emb->a.data(), lora_emb->b.data(), x.data(), lora_emb->rank, lora_emb->scale);
+    }
+
     template<typename OutT = float>
     void mul_decode(const Device::Matrix &w, Buffer<OutT> &dest, int cols, int width, int out_rows) {
         const int blocks = cols / 256;
@@ -1470,7 +1612,8 @@ public:
 
     // Draft-compatible Device on rank 0 (minimal KV, shares rank 0 taps and full output matrix).
     // Instead of a separate Device, TpDraft talks directly to TpTarget!
-    TpTarget(const char *path, Source &src, int n_slots = 1) : num_slots(n_slots) {
+    TpTarget(const char *path, Source &src, int n_slots = 1,
+             const std::string &lora_path = "", float lora_scale = 1.f) : num_slots(n_slots) {
         require(n_slots >= 1 && n_slots <= 4, "Glimmer TP slot count");
         int can01 = 0, can10 = 0;
         check(hipDeviceCanAccessPeer(&can01, 0, 1));
@@ -1568,11 +1711,30 @@ public:
                         up.upload_rows(mm.at<Q4>(o.ff_gate), hidden, k * tp_ff, tp_ff),
                         up.upload_rows(mm.at<Q4>(o.up), hidden, k * tp_ff, tp_ff),
                         up.upload_cols(mm.at<Q4>(o.down), ff, hidden, k * (tp_ff / 256), tp_ff / 256),
+                        {}, {}, {}, {}, {}, {}, {}, {},
                     });
                 }
                 r[k]->final_norm = up.upload_raw(mm.at<float>(fn_off), hidden);
                 r[k]->output_shard = up.upload_rows(mm.at<Q4>(out_off), hidden, r[k]->v_off, r[k]->v_cnt);
                 up.finish();
+                if (!lora_path.empty()) {
+                    LoraAdapter lora(lora_path, lora_scale);
+                    auto s = r[k]->stream.get();
+                    r[k]->lora_emb = lora.load_embed(s, "token_embd.weight", vocab, hidden);
+                    for (int i = 0; i < 52; ++i) {
+                        const std::string p = "blk." + std::to_string(i) + ".";
+                        auto &ly = r[k]->layers[i];
+                        ly.lora_q = lora.load_pair(s, p + "attn_q.weight", hidden, heads * dim, 0, hidden, k * tp_heads * dim, tp_heads * dim);
+                        ly.lora_k = lora.load_pair(s, p + "attn_k.weight", hidden, kv, 0, hidden, k * tp_kv, tp_kv);
+                        ly.lora_v = lora.load_pair(s, p + "attn_v.weight", hidden, kv, 0, hidden, k * tp_kv, tp_kv);
+                        ly.lora_gate = lora.load_pair(s, p + "attn_gate.weight", hidden, heads * dim, 0, hidden, k * tp_heads * dim, tp_heads * dim);
+                        ly.lora_o = lora.load_pair(s, p + "attn_output.weight", heads * dim, hidden, k * tp_heads * dim, tp_heads * dim, 0, hidden);
+                        ly.lora_ff_gate = lora.load_pair(s, p + "ffn_gate.weight", hidden, ff, 0, hidden, k * tp_ff, tp_ff);
+                        ly.lora_up = lora.load_pair(s, p + "ffn_up.weight", hidden, ff, 0, hidden, k * tp_ff, tp_ff);
+                        ly.lora_down = lora.load_pair(s, p + "ffn_down.weight", ff, hidden, k * tp_ff, tp_ff, 0, hidden);
+                    }
+                    if (k == 0) lora.verify_all_matched();
+                }
             } catch (...) {
                 err[k] = std::current_exception();
             }
@@ -1652,6 +1814,7 @@ public:
                 check(hipMemsetAsync(r[k]->error.data(), 0, sizeof(int), s));
                 lookup_rows_dev<<<dim3(hidden / 256, width), 256, 0, s>>>(
                     r[k]->lookup->data(), r[k]->x.data(), r[k]->d_tokens.data());
+                r[k]->apply_lora_embed_dev(width);
                 norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, r[k]->x.data(), hidden, 1e-5f, false);
                 norm_pack_hidden<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, nullptr,
                                                        r[k]->layers[0].pre->data(), r[k]->packed.data(), r[k]->error.data());
@@ -1676,6 +1839,10 @@ public:
                         r[k]->mul_decode(l.v, r[k]->v, hidden, width, tp_kv);
                         r[k]->mul_decode(l.gate, r[k]->gate, hidden, width, tp_heads * dim);
                     }
+                    r[k]->apply_lora_q8(l.lora_q, r[k]->q.data(), width);
+                    r[k]->apply_lora_q8(l.lora_k, r[k]->k.data(), width);
+                    r[k]->apply_lora_q8(l.lora_v, r[k]->v.data(), width);
+                    r[k]->apply_lora_q8(l.lora_gate, r[k]->gate.data(), width);
                     qk_norm_rope_store_kv_tp_batch<<<dim3(tp_heads + 1, width), dim, 0, s>>>(
                         r[k]->q.data(), r[k]->k.data(), r[k]->v.data(), l.qnorm->data(), l.knorm->data(),
                         r[k]->rotation.data(), r[k]->keys.data() + kv_base, r[k]->vals.data() + kv_base,
@@ -1695,6 +1862,7 @@ public:
                     apply_gate_quantize<<<width * (tp_heads * dim / 256), 32, 0, s>>>(
                         r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data());
                     r[k]->mul_decode<_Float16>(l.o, r[k]->branch_a_h, tp_heads * dim, width, hidden);
+                    r[k]->apply_lora_q8(l.lora_o, r[k]->branch_a_h.data(), width);
                     p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
                     p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
                         r[k]->x.data(), r[k]->branch_a_h.data(), r[peer]->branch_a_h.data(),
@@ -1706,9 +1874,12 @@ public:
                         r[k]->mul_decode(l.ff_gate, r[k]->g, hidden, width, tp_ff);
                         r[k]->mul_decode(l.up, r[k]->up, hidden, width, tp_ff);
                     }
+                    r[k]->apply_lora_q8(l.lora_ff_gate, r[k]->g.data(), width);
+                    r[k]->apply_lora_q8(l.lora_up, r[k]->up.data(), width);
                     activate_quantize<<<width * (tp_ff / 256), 32, 0, s>>>(
                         r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data());
                     r[k]->mul_decode<_Float16>(l.down, r[k]->branch_b_h, tp_ff, width, hidden);
+                    r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b_h.data(), width);
                     p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
                     if (i + 1 < 52) {
                         p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
@@ -1833,6 +2004,7 @@ public:
             check(hipMemcpyAsync(r[k]->d_batch_pos.data(), h_ctrl->batch_pos, size_t(width) * sizeof(int), hipMemcpyHostToDevice, s));
             check(hipMemcpyAsync(r[k]->d_batch_slot.data(), h_ctrl->batch_slot, size_t(width) * sizeof(int), hipMemcpyHostToDevice, s));
             lookup_rows_dev<<<dim3(hidden / 256, width), 256, 0, s>>>(r[k]->lookup->data(), r[k]->x.data(), r[k]->d_tokens.data());
+            r[k]->apply_lora_embed_dev(width);
             norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, r[k]->x.data(), hidden, 1e-5f, false);
             norm_pack_hidden<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, nullptr, r[k]->layers[0].pre->data(),
                                                    r[k]->packed.data(), r[k]->error.data());
@@ -1849,6 +2021,10 @@ public:
                 r[k]->mul_decode(l.k, r[k]->k, hidden, width, tp_kv);
                 r[k]->mul_decode(l.v, r[k]->v, hidden, width, tp_kv);
                 r[k]->mul_decode(l.gate, r[k]->gate, hidden, width, tp_heads * dim);
+                r[k]->apply_lora_q8(l.lora_q, r[k]->q.data(), width);
+                r[k]->apply_lora_q8(l.lora_k, r[k]->k.data(), width);
+                r[k]->apply_lora_q8(l.lora_v, r[k]->v.data(), width);
+                r[k]->apply_lora_q8(l.lora_gate, r[k]->gate.data(), width);
                 qk_norm_rope_store_kv_tp_batch<<<dim3(tp_heads + 1, width), dim, 0, s>>>(
                     r[k]->q.data(), r[k]->k.data(), r[k]->v.data(), l.qnorm->data(), l.knorm->data(),
                     r[k]->rotation.data(), r[k]->keys.data() + kv_base, r[k]->vals.data() + kv_base,
@@ -1866,6 +2042,7 @@ public:
                 apply_gate_quantize<<<width * (tp_heads * dim / 256), 32, 0, s>>>(
                     r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data());
                 r[k]->mul_decode<_Float16>(l.o, r[k]->branch_a_h, tp_heads * dim, width, hidden);
+                r[k]->apply_lora_q8(l.lora_o, r[k]->branch_a_h.data(), width);
             }
             ++barrier_seq;
             for (int k = 0; k < 2; ++k) {
@@ -1879,9 +2056,12 @@ public:
                     l.post->data(), l.pre_ff->data(), r[k]->packed.data(), r[k]->error.data());
                 r[k]->mul_decode(l.ff_gate, r[k]->g, hidden, width, tp_ff);
                 r[k]->mul_decode(l.up, r[k]->up, hidden, width, tp_ff);
+                r[k]->apply_lora_q8(l.lora_ff_gate, r[k]->g.data(), width);
+                r[k]->apply_lora_q8(l.lora_up, r[k]->up.data(), width);
                 activate_quantize<<<width * (tp_ff / 256), 32, 0, s>>>(
                     r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data());
                 r[k]->mul_decode<_Float16>(l.down, r[k]->branch_b_h, tp_ff, width, hidden);
+                r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b_h.data(), width);
             }
             ++barrier_seq;
             for (int k = 0; k < 2; ++k) {
@@ -1960,6 +2140,7 @@ public:
                     check(hipStreamBeginCapture(s, hipStreamCaptureModeThreadLocal));
                     check(hipMemsetAsync(r[k]->error.data(), 0, sizeof(int), s));
                     lookup_rows_dev<<<dim3(hidden / 256, width), 256, 0, s>>>(r[k]->lookup->data(), r[k]->x.data(), r[k]->d_tokens.data());
+                    r[k]->apply_lora_embed_dev(width);
                     norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, r[k]->x.data(), hidden, 1e-5f, false);
                     norm_pack_hidden<<<width, 256, 0, s>>>(r[k]->x.data(), nullptr, nullptr, r[k]->layers[0].pre->data(),
                                                            r[k]->packed.data(), r[k]->error.data());
@@ -1987,6 +2168,10 @@ public:
                             qkvg_tp<8><<<dim3(1, 2 * (tp_q_tiles + tp_kv_tiles)), 128, 0, s>>>(
                                 {l.q->data(), r[k]->q.data()}, {l.k->data(), r[k]->k.data()},
                                 {l.v->data(), r[k]->v.data()}, {l.gate->data(), r[k]->gate.data()}, r[k]->packed.data());
+                        r[k]->apply_lora_q8(l.lora_q, r[k]->q.data(), width);
+                        r[k]->apply_lora_q8(l.lora_k, r[k]->k.data(), width);
+                        r[k]->apply_lora_q8(l.lora_v, r[k]->v.data(), width);
+                        r[k]->apply_lora_q8(l.lora_gate, r[k]->gate.data(), width);
                         qk_norm_rope_store_kv_tp_dyn<<<dim3(tp_heads + 1, width), dim, 0, s>>>(
                             r[k]->q.data(), r[k]->k.data(), r[k]->v.data(), l.qnorm->data(), l.knorm->data(),
                             r[k]->rotation.data(), r[k]->keys.data() + kv_base, r[k]->vals.data() + kv_base,
@@ -2005,6 +2190,7 @@ public:
                         apply_gate_quantize<<<width * (tp_heads * dim / 256), 32, 0, s>>>(
                             r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data());
                         r[k]->mul_decode<_Float16>(l.o, r[k]->branch_a_h, tp_heads * dim, width, hidden);
+                        r[k]->apply_lora_q8(l.lora_o, r[k]->branch_a_h.data(), width);
                         p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
                         p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
                             r[k]->x.data(), r[k]->branch_a_h.data(), r[peer]->branch_a_h.data(),
@@ -2018,9 +2204,12 @@ public:
                         else
                             ff_gate_up_tp<8><<<dim3(1, 2 * tp_ff_tiles), 128, 0, s>>>(
                                 {l.ff_gate->data(), r[k]->g.data()}, {l.up->data(), r[k]->up.data()}, r[k]->packed.data());
+                        r[k]->apply_lora_q8(l.lora_ff_gate, r[k]->g.data(), width);
+                        r[k]->apply_lora_q8(l.lora_up, r[k]->up.data(), width);
                         activate_quantize<<<width * (tp_ff / 256), 32, 0, s>>>(
                             r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data());
                         r[k]->mul_decode<_Float16>(l.down, r[k]->branch_b_h, tp_ff, width, hidden);
+                        r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b_h.data(), width);
                         p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
                         if (i + 1 < 52) {
                             p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
@@ -2103,6 +2292,7 @@ public:
             auto s = r[k]->stream.get();
             check(hipMemsetAsync(r[k]->error.data(), 0, sizeof(int), s));
             lookup_rows<<<dim3(hidden / 256, width), 256, 0, s>>>(r[k]->lookup->data(), r[k]->x.data(), batch);
+            r[k]->apply_lora_embed_batch(batch, width);
             if (!vision_spans[active_slot].empty()) {
                 for (const auto &vs : vision_spans[active_slot]) {
                     const int lo = std::max(pos, vs.start);
@@ -2177,6 +2367,10 @@ public:
                         l.v->data(), r[k]->v.data(), tp_kv / 16,
                         l.gate->data(), r[k]->gate.data(), tp_heads * dim / 16,
                         r[k]->half_strips.data(), hidden / 256, width);
+                    r[k]->apply_lora_half(l.lora_q, r[k]->q.data(), width);
+                    r[k]->apply_lora_half(l.lora_k, r[k]->k.data(), width);
+                    r[k]->apply_lora_half(l.lora_v, r[k]->v.data(), width);
+                    r[k]->apply_lora_half(l.lora_gate, r[k]->gate.data(), width);
                 } else {
                     norm_rows<<<width, 256, 0, s>>>(r[k]->x.data(), l.pre->data(), r[k]->work.data(), hidden, 1e-5f, false);
                     quantize<<<width * (hidden / 256), 32, 0, s>>>(r[k]->work.data(), r[k]->packed.data(), r[k]->error.data());
@@ -2190,6 +2384,16 @@ public:
                         r[k]->mul_decode(l.v, r[k]->v, hidden, width, tp_kv);
                         r[k]->mul_decode(l.gate, r[k]->gate, hidden, width, tp_heads * dim);
                     }
+                    r[k]->apply_lora_q8(l.lora_q, r[k]->q.data(), width);
+                    r[k]->apply_lora_q8(l.lora_k, r[k]->k.data(), width);
+                    r[k]->apply_lora_q8(l.lora_v, r[k]->v.data(), width);
+                    r[k]->apply_lora_q8(l.lora_gate, r[k]->gate.data(), width);
+                }
+                if (fused_decode) {
+                    r[k]->apply_lora_q8(l.lora_q, r[k]->q.data(), width);
+                    r[k]->apply_lora_q8(l.lora_k, r[k]->k.data(), width);
+                    r[k]->apply_lora_q8(l.lora_v, r[k]->v.data(), width);
+                    r[k]->apply_lora_q8(l.lora_gate, r[k]->gate.data(), width);
                 }
                 qk_norm_rope_store_kv_tp<<<dim3(tp_heads + 1, width), dim, 0, s>>>(
                     r[k]->q.data(), r[k]->k.data(), r[k]->v.data(), l.qnorm->data(), l.knorm->data(),
@@ -2205,10 +2409,12 @@ public:
                     muse::apply_gate_pack_half(s, r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(),
                                                r[k]->half_strips.data(), tp_heads * dim / 256, width, r[k]->error.data());
                     r[k]->mul_prefill_half(l.o, r[k]->branch_a, tp_heads * dim, width, hidden);
+                    r[k]->apply_lora_half(l.lora_o, r[k]->branch_a.data(), width);
                 } else {
                     apply_gate_quantize<<<width * (tp_heads * dim / 256), 32, 0, s>>>(
                         r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data());
                     r[k]->mul_decode(l.o, r[k]->branch_a, tp_heads * dim, width, hidden);
+                    r[k]->apply_lora_q8(l.lora_o, r[k]->branch_a.data(), width);
                 }
             }
 
@@ -2230,9 +2436,12 @@ public:
                         l.ff_gate->data(), r[k]->g.data(), tp_ff / 16,
                         l.up->data(), r[k]->up.data(), tp_ff / 16,
                         r[k]->half_strips.data(), hidden / 256, width);
+                    r[k]->apply_lora_half(l.lora_ff_gate, r[k]->g.data(), width);
+                    r[k]->apply_lora_half(l.lora_up, r[k]->up.data(), width);
                     muse::activate_pack_half(s, r[k]->g.data(), r[k]->up.data(), r[k]->half_strips.data(),
                                              tp_ff / 256, width, r[k]->error.data());
                     r[k]->mul_prefill_half(l.down, r[k]->branch_b, tp_ff, width, hidden);
+                    r[k]->apply_lora_half(l.lora_down, r[k]->branch_b.data(), width);
                 }
             } else {
                 ++barrier_seq;
@@ -2259,9 +2468,12 @@ public:
                             r[k]->mul_decode(l.ff_gate, r[k]->g, hidden, width, tp_ff);
                             r[k]->mul_decode(l.up, r[k]->up, hidden, width, tp_ff);
                         }
+                        r[k]->apply_lora_q8(l.lora_ff_gate, r[k]->g.data(), width);
+                        r[k]->apply_lora_q8(l.lora_up, r[k]->up.data(), width);
                         activate_quantize<<<width * (tp_ff / 256), 32, 0, s>>>(
                             r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data());
                         r[k]->mul_decode(l.down, r[k]->branch_b, tp_ff, width, hidden);
+                        r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b.data(), width);
                     } else {
                         p2p_sum2_post_norm_res<<<width, 256, 0, s>>>(
                             r[k]->x.data(), r[k]->branch_a.data(), r[peer]->branch_a.data(), l.post->data());
@@ -2269,9 +2481,12 @@ public:
                         quantize<<<width * (hidden / 256), 32, 0, s>>>(r[k]->work.data(), r[k]->packed.data(), r[k]->error.data());
                         r[k]->mul_decode(l.ff_gate, r[k]->g, hidden, width, tp_ff);
                         r[k]->mul_decode(l.up, r[k]->up, hidden, width, tp_ff);
+                        r[k]->apply_lora_q8(l.lora_ff_gate, r[k]->g.data(), width);
+                        r[k]->apply_lora_q8(l.lora_up, r[k]->up.data(), width);
                         activate_quantize<<<width * (tp_ff / 256), 32, 0, s>>>(
                             r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data());
                         r[k]->mul_decode(l.down, r[k]->branch_b, tp_ff, width, hidden);
+                        r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b.data(), width);
                     }
                 }
             }
