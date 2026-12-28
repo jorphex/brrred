@@ -3128,7 +3128,8 @@ public:
             host[active_slot][s].rows = 0;
         }
     }
-    std::vector<HostCheckpoint> take_host_checkpoints(int cp_step, int cp_floor, int cp_max, int anchor_pos) {
+    std::vector<HostCheckpoint> take_host_checkpoints(int cp_step, int cp_floor, int cp_max, int anchor_pos,
+                                                      int keep_below = 0) {
         sync();
         std::vector<HostCheckpoint> out;
         if (cp_step > 0 && cp_max > 0) {
@@ -3138,12 +3139,25 @@ public:
                 if (idx < 0 || idx >= host_slots) continue;
                 auto &entry = host[active_slot][idx];
                 if (entry.data && entry.rows == pos && (pos <= 32768 || pos % 16384 == 0)) {
-                    out.push_back(std::move(entry));
-                    entry.rows = 0;
+                    if (keep_below > 0 && pos <= keep_below) {
+                        HostCheckpoint copy;
+                        copy.data.reset(new _Float16[ring_elements]);
+                        std::memcpy(copy.data.get(), entry.data.get(), ring_elements * sizeof(_Float16));
+                        copy.rows = entry.rows;
+                        out.push_back(std::move(copy));
+                    } else {
+                        out.push_back(std::move(entry));
+                        entry.rows = 0;
+                    }
                 }
             }
         }
-        clear_host();
+        for (int s = 0; s < host_slots; ++s) {
+            if (keep_below == 0 || host[active_slot][s].rows > keep_below) {
+                host[active_slot][s].data.reset();
+                host[active_slot][s].rows = 0;
+            }
+        }
         return out;
     }
     void restore_host_checkpoints(int cp_step, std::vector<HostCheckpoint> &&cps) {

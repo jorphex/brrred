@@ -365,7 +365,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
     std::unordered_map<uint32_t, std::vector<typename Target::VisionSpan>> pending_vision;
     int prefill_rr=0, decode_budget=0;
 
-    auto spill_slot=[&](int idx) {
+    auto spill_slot=[&](int idx,int keep_below=0) {
         auto &sl=slots[idx];
         if(sl.anchor_pos<prefill_rows || int(sl.cached_tokens.size())<sl.anchor_pos) return;
         target.select_slot(idx);
@@ -373,7 +373,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         SpillEntry entry;
         entry.prefix.assign(sl.cached_tokens.begin(),sl.cached_tokens.begin()+sl.anchor_pos);
         entry.data=draft.spill(sl.anchor_pos);
-        entry.cps=draft.take_host_checkpoints(cp_step,sl.cp_floor,sl.cp_max,sl.anchor_pos);
+        entry.cps=draft.take_host_checkpoints(cp_step,sl.cp_floor,sl.cp_max,sl.anchor_pos,keep_below);
         entry.bytes=entry.data.elements*sizeof(_Float16)+entry.cps.size()*ring_bytes;
         // Deduplicate: drop any older entry that is a strict prefix of this one (or identical).
         for(size_t i=0;i<inactive.size();) {
@@ -549,7 +549,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
 
         auto &sl=slots[best_dst];
         if(best_kind!=1 && sl.anchor_pos>=2048 && best_keep<sl.anchor_pos) {
-            spill_slot(best_dst);
+            spill_slot(best_dst,best_kind==2 ? best_keep : 0);
         }
 
         target.select_slot(best_dst);
