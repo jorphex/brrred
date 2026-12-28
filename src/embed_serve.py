@@ -19,13 +19,14 @@ from src.core.tokens import Tokenizer
 from src.supervisor import discover_amd_gpus, resolve_gpus, rocm_env
 
 DEFAULT_BINARY = Path(__file__).resolve().parents[1] / "build-prod" / "engine-qwen3-embed"
+DEFAULT_CPU_BINARY = Path(__file__).resolve().parents[1] / "build-prod" / "engine-qwen3-embed-cpu"
 MODEL_ID = "qwen3-embedding-8b"
 EMBED_DIM = 4096
 MAX_SEQ = 4096
 
 
 class EmbedWorker:
-    def __init__(self, binary: Path, model: Path, gpu_bdf: str):
+    def __init__(self, binary: Path, model: Path, gpu_bdf: str | None = None, *, cpu: bool = False):
         meta, _ = read_shards(model, headers_only=True)
         self.tokenizer = Tokenizer(dict(meta, **{"tokenizer.ggml.add_eos_token": False}))
         # A document can fit the GPU token budget while exceeding the fixture's byte limit.
@@ -33,8 +34,11 @@ class EmbedWorker:
         self.eos_id = int(meta["tokenizer.ggml.eos_token_id"])
         self.binary = binary
         self.model = model
-        bdfs, visible, _ = resolve_gpus(gpu_bdf, 1)
-        self.env = rocm_env(bdfs, visible)
+        if cpu:
+            self.env = os.environ.copy()
+        else:
+            bdfs, visible, _ = resolve_gpus(gpu_bdf, 1)
+            self.env = rocm_env(bdfs, visible)
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
 
@@ -157,16 +161,18 @@ def create_embed_app(worker: EmbedWorker, *, api_key: str | None = None, lifespa
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, help="path to Qwen3-Embedding-8B-Q8_0.gguf")
-    parser.add_argument("--binary", type=Path, default=DEFAULT_BINARY, help="path to engine-qwen3-embed")
+    parser.add_argument("--binary", type=Path, default=None, help="path to engine-qwen3-embed[-cpu]")
+    parser.add_argument("--cpu", action="store_true", help="run embeddings on CPU (0 MiB GPU VRAM)")
     parser.add_argument("--gpu", metavar="BDF", help="GPU PCI address (auto-discovered if omitted)")
     parser.add_argument("--host", default="127.0.0.1", help="TCP bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8092, help="TCP listen port (default 8092)")
     parser.add_argument("--no-auth", action="store_true", help="disable bearer auth")
     args = parser.parse_args(argv)
 
-    gpu = args.gpu or discover_amd_gpus(1)
+    binary = args.binary or (DEFAULT_CPU_BINARY if args.cpu else DEFAULT_BINARY)
+    gpu = None if args.cpu else (args.gpu or discover_amd_gpus(1))
     key = None if args.no_auth else (os.environ.pop("ENGINE_API_KEY", "") or None)
-    worker = EmbedWorker(args.binary.absolute(), args.model.absolute(), gpu)
+    worker = EmbedWorker(binary.absolute(), args.model.absolute(), gpu, cpu=args.cpu)
 
     @asynccontextmanager
     async def lifespan(_app):
