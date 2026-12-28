@@ -448,8 +448,10 @@ class SupervisedModel(ChatModel):
               "--max-concurrent > 1 requires Glimmer production mode")
         check(mmproj is None or (production and family == "glimmer" and max_concurrent > 1),
               "--mmproj requires Glimmer production mode with --max-concurrent > 1")
-        check(type(cache_ram_gb) is int and 0 <= cache_ram_gb <= 64 and (not cache_ram_gb or nemochonk_production or hy41_production),
-              "cache RAM budget requires NemoChonk or HY4.1 production mode (0..64 GiB)")
+        glimmer_concurrent = production and family == "glimmer" and max_concurrent > 1
+        check(type(cache_ram_gb) is int and 0 <= cache_ram_gb <= 64 and
+              (not cache_ram_gb or nemochonk_production or hy41_production or glimmer_concurrent),
+              "cache RAM budget requires NemoChonk, HY4.1, or concurrent Glimmer production mode (0..64 GiB)")
         check(lora is None or nemochonk_production, "--lora requires NemoChonk production mode")
         check(sample_depth is None or production and family == "glimmer" and
               type(sample_depth) is int and sample_depth in SAMPLE_DEPTHS,
@@ -689,7 +691,7 @@ def main(argv=None):
 
     cache_group = parser.add_argument_group("caching")
     cache_group.add_argument("--cache-ram-gb", type=int, default=0,
-                             help="NemoChonk host-RAM LRU cache pool budget in GiB (0..64, overrides --cache-slots)")
+                             help="host-RAM LRU cache pool budget in GiB (0..64, overrides --cache-slots)")
     cache_group.add_argument("--cache-slots", type=int, choices=CACHE_SLOTS,
                              help="production cache slots including the active slot (default 1)")
     cache_group.add_argument("--checkpoint-step", type=int, choices=CHECKPOINT_STEPS,
@@ -771,8 +773,10 @@ def main(argv=None):
         parser.error("--cache-slots requires --serve-production")
     if args.cache_generated and not args.serve_production:
         parser.error("--cache-generated requires --serve-production")
-    if args.cache_ram_gb and (not (nemochonk_production or hy41_production) or not 0 <= args.cache_ram_gb <= 64):
-        parser.error("--cache-ram-gb requires NemoChonk or HY4.1 --serve-production and a value in 0..64")
+    glimmer_concurrent = args.serve_production and args.family == "glimmer" and args.max_concurrent > 1
+    if args.cache_ram_gb and (not (nemochonk_production or hy41_production or glimmer_concurrent) or
+                              not 0 <= args.cache_ram_gb <= 64):
+        parser.error("--cache-ram-gb requires NemoChonk, HY4.1, or concurrent Glimmer --serve-production (0..64)")
     if args.lora is not None and not nemochonk_production:
         parser.error("--lora requires NemoChonk --serve-production")
     if args.lora is not None and not args.lora.is_file():

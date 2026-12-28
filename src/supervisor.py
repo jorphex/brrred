@@ -312,8 +312,8 @@ def serve_production(family, control, binary, model, draft, gpus, maximum, *,
             env[f"{prefix}_CACHE_SLOTS"] = str(cache_slots)
         if cache_generated:
             env[f"{prefix}_CACHE_GENERATED"] = "1"
-        if family == "nemochonk" and cache_ram_gb > 0:
-            env["ENGINE_NEMOCHONK_CACHE_RAM_GB"] = str(cache_ram_gb)
+        if cache_ram_gb > 0 and (family == "nemochonk" or (family == "glimmer" and max_concurrent > 1)):
+            env[f"{prefix}_CACHE_RAM_GB"] = str(cache_ram_gb)
         if family == "nemochonk" and os.environ.get("ENGINE_NEMOCHONK_EP_SPLIT"):
             env["ENGINE_NEMOCHONK_EP_SPLIT"] = os.environ["ENGINE_NEMOCHONK_EP_SPLIT"]
         if family == "nemochonk" and lora is not None:

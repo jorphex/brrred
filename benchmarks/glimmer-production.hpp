@@ -31,6 +31,15 @@ inline int cache_slots(const char *value) {
     return value[0]-'0';
 }
 
+inline int cache_ram_gb(const char *value) {
+    if(!value || !*value) return 0;
+    int gb=0;
+    const auto end=value+std::strlen(value);
+    const auto result=std::from_chars(value,end,gb);
+    require(result.ec==std::errc{} && result.ptr==end && gb>=0 && gb<=64,"Glimmer cache RAM budget");
+    return gb;
+}
+
 inline int max_concurrent(const char *value) {
     if(!value) return 1;
     require(value[0]>='1' && value[0]<='4' && !value[1],"Glimmer max concurrent slots");
@@ -296,13 +305,14 @@ void serve(int fd,int max_reply,Target &target,Draft &draft,Check check,int step
 //                    'F' + u32(req_id) + u8(cancelled)
 template<class Target,class Draft,class Check,class Vision=void>
 void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check check,int n_slots,
-                      int step=0,int cache_slots_arg=1,Vision *vision=nullptr) {
+                      int step=0,int cache_slots_arg=1,Vision *vision=nullptr,int cache_ram_gb_arg=0) {
     using Clock=std::chrono::steady_clock;
     auto ignore=[](const char*,int,const Row &){};
-    // Use 2048-token periodic checkpoints whenever checkpointing is enabled so medium system prompts cache immediately.
-    const int cp_step=step>0?2048:0;
-    // Host-RAM LRU spill pool for inactive conversations (8+ slots on top of the n_slots GPU-resident slots).
+    const int cp_step=step;
+    // Host-RAM LRU spill pool for inactive conversations (RAM-budgeted when --cache-ram-gb > 0, else slot-capped).
     const int max_inactive=std::max(8,cache_slots_arg*2);
+    const size_t ram_budget=cache_ram_gb_arg>0 ? (size_t(cache_ram_gb_arg)<<30) : 0;
+    const size_t ring_bytes=Draft::spill_ring_bytes;
 
     auto send_tagged=[&](char tag,uint32_t req_id,const void *extra=nullptr,size_t extra_len=0) {
         std::string body;
@@ -328,8 +338,11 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
     struct SpillEntry {
         std::vector<int> prefix;
         typename Draft::Spill data;
+        std::vector<typename Draft::SpillCheckpoint> cps;
+        size_t bytes=0;
     };
     std::vector<SpillEntry> inactive;
+    size_t inactive_bytes=0;
 
     struct Slot {
         bool active=false;
@@ -360,7 +373,31 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         SpillEntry entry;
         entry.prefix.assign(sl.cached_tokens.begin(),sl.cached_tokens.begin()+sl.anchor_pos);
         entry.data=draft.spill(sl.anchor_pos);
-        if(int(inactive.size())>=max_inactive) inactive.pop_back();
+        entry.cps=draft.take_host_checkpoints(cp_step,sl.cp_floor,sl.cp_max,sl.anchor_pos);
+        entry.bytes=entry.data.elements*sizeof(_Float16)+entry.cps.size()*ring_bytes;
+        // Deduplicate: drop any older entry that is a strict prefix of this one (or identical).
+        for(size_t i=0;i<inactive.size();) {
+            const auto &old=inactive[i].prefix;
+            if(old.size()<=entry.prefix.size() && std::equal(old.begin(),old.end(),entry.prefix.begin())) {
+                inactive_bytes-=inactive[i].bytes;
+                inactive.erase(inactive.begin()+i);
+            } else {
+                ++i;
+            }
+        }
+        if(ram_budget>0) {
+            if(entry.bytes>ram_budget) return;
+            while(!inactive.empty() && inactive_bytes+entry.bytes>ram_budget) {
+                inactive_bytes-=inactive.back().bytes;
+                inactive.pop_back();
+            }
+        } else {
+            while(int(inactive.size())>=max_inactive) {
+                inactive_bytes-=inactive.back().bytes;
+                inactive.pop_back();
+            }
+        }
+        inactive_bytes+=entry.bytes;
         inactive.insert(inactive.begin(),std::move(entry));
     };
 
@@ -448,7 +485,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
 
         // Candidate match kinds:
         // 0=cold, 1=idle own anchor, 2=idle own periodic cp, 3=GPU D2D clone from any slot, 4=host-RAM spill
-        int best_dst=-1, best_keep=-1, best_kind=0, best_src=-1, best_cp=-1, best_spill=-1;
+        int best_dst=-1, best_keep=-1, best_kind=0, best_src=-1, best_cp=-1, best_spill=-1, best_spill_cp=-1;
         int fallback_dst=-1, min_anchor=std::numeric_limits<int>::max();
         for(int i=0;i<n_slots;++i) {
             if(slots[i].active) continue;
@@ -457,12 +494,12 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
             if(sl.cached_tokens.empty()) continue;
             const int m=match_len(sl.cached_tokens,req.tokens,cache_limit);
             if(sl.anchor_pos>0 && m>=sl.anchor_pos && sl.anchor_pos>best_keep) {
-                best_dst=i; best_keep=sl.anchor_pos; best_kind=1; best_src=i; best_cp=-1; best_spill=-1;
+                best_dst=i; best_keep=sl.anchor_pos; best_kind=1; best_src=i; best_cp=-1; best_spill=-1; best_spill_cp=-1;
             }
             if(cp_step && sl.cp_max>0) {
-                const int cand=std::min(m,sl.cp_max)/cp_step*cp_step;
+                const int cand=draft.highest_host_cp(i,std::min(m,sl.cp_max),cp_step);
                 if(cand>sl.cp_floor && cand>best_keep) {
-                    best_dst=i; best_keep=cand; best_kind=2; best_src=i; best_cp=cand/cp_step-1; best_spill=-1;
+                    best_dst=i; best_keep=cand; best_kind=2; best_src=i; best_cp=cand/cp_step-1; best_spill=-1; best_spill_cp=-1;
                 }
             }
         }
@@ -474,26 +511,41 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
             if(sl.cached_tokens.empty()) continue;
             const int m=match_len(sl.cached_tokens,req.tokens,cache_limit);
             if(sl.anchor_pos>0 && m>=sl.anchor_pos && sl.anchor_pos>best_keep) {
-                best_dst=fallback_dst; best_keep=sl.anchor_pos; best_kind=3; best_src=s; best_cp=-1; best_spill=-1;
+                best_dst=fallback_dst; best_keep=sl.anchor_pos; best_kind=3; best_src=s; best_cp=-1; best_spill=-1; best_spill_cp=-1;
             }
             if(cp_step && sl.cp_max>0) {
-                const int cand=std::min(m,sl.cp_max)/cp_step*cp_step;
+                const int cand=draft.highest_host_cp(s,std::min(m,sl.cp_max),cp_step);
                 if(cand>sl.cp_floor && cand>best_keep) {
-                    best_dst=fallback_dst; best_keep=cand; best_kind=3; best_src=s; best_cp=cand/cp_step-1; best_spill=-1;
+                    best_dst=fallback_dst; best_keep=cand; best_kind=3; best_src=s; best_cp=cand/cp_step-1; best_spill=-1; best_spill_cp=-1;
                 }
             }
         }
 
-        // Check host-RAM inactive spill pool.
+        // Check host-RAM inactive spill pool (both exact full-prefix matches and periodic checkpoint prefixes).
         for(int i=0;i<int(inactive.size());++i) {
             const auto &ids=inactive[i].prefix;
             const int n=int(ids.size());
-            if(n>best_keep && n<=cache_limit && std::equal(ids.begin(),ids.end(),req.tokens.begin())) {
-                best_dst=fallback_dst; best_keep=n; best_kind=4; best_src=-1; best_cp=-1; best_spill=i;
+            const int m=match_len(ids,req.tokens,cache_limit);
+            if(n>best_keep && n<=cache_limit && m>=n) {
+                best_dst=fallback_dst; best_keep=n; best_kind=4; best_src=-1; best_cp=-1; best_spill=i; best_spill_cp=-1;
+            }
+            for(int c=0;c<int(inactive[i].cps.size());++c) {
+                const int r=inactive[i].cps[c].rows;
+                if(r>best_keep && r<=m) {
+                    best_dst=fallback_dst; best_keep=r; best_kind=4; best_src=-1; best_cp=-1; best_spill=i; best_spill_cp=c;
+                }
             }
         }
 
         if(best_dst<0) { best_dst=fallback_dst; best_keep=0; best_kind=0; }
+
+        // Extract matched spill entry before spill_slot() mutates/evicts inactive[].
+        std::optional<SpillEntry> matched_spill;
+        if(best_kind==4) {
+            matched_spill=std::move(inactive[best_spill]);
+            inactive_bytes-=matched_spill->bytes;
+            inactive.erase(inactive.begin()+best_spill);
+        }
 
         auto &sl=slots[best_dst];
         if(best_kind!=1 && sl.anchor_pos>=2048 && best_keep<sl.anchor_pos) {
@@ -515,19 +567,61 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
             sl.cp_floor=std::min(sl.cp_floor,best_keep);
             sl.cp_max=best_keep;
         } else if(best_kind==3) {
+            draft.clear_host();
             draft.clone_prefix_from(best_src,best_keep,best_cp);
             sl.anchor_pos=best_keep;
-            sl.cp_floor=best_keep;
-            sl.cp_max=best_keep;
+            if(cp_step && best_cp>=0 && best_keep%cp_step==0) {
+                draft.save_host_from_host(best_keep/cp_step-1,draft.host_ring_ptr(best_src,best_cp),best_keep);
+                sl.cp_floor=best_keep-cp_step;
+                sl.cp_max=best_keep;
+            } else {
+                sl.cp_floor=best_keep;
+                sl.cp_max=best_keep;
+            }
         } else if(best_kind==4) {
-            draft.load_spill(inactive[best_spill].data,best_keep);
-            inactive.erase(inactive.begin()+best_spill);
-            sl.anchor_pos=best_keep;
-            sl.cp_floor=best_keep;
-            sl.cp_max=best_keep;
+            if(best_spill_cp>=0) {
+                // Partial checkpoint hit: load prefix and re-insert full entry at MRU front.
+                const auto &ring_cp=matched_spill->cps[best_spill_cp];
+                draft.clear_host();
+                draft.load_spill_prefix(matched_spill->data,ring_cp.data.get(),best_keep);
+                sl.anchor_pos=best_keep;
+                if(cp_step && best_keep%cp_step==0) {
+                    draft.save_host_from_host(best_keep/cp_step-1,ring_cp.data.get(),best_keep);
+                    sl.cp_floor=best_keep-cp_step;
+                    sl.cp_max=best_keep;
+                } else {
+                    sl.cp_floor=best_keep;
+                    sl.cp_max=best_keep;
+                }
+                if(ram_budget>0) {
+                    while(!inactive.empty() && inactive_bytes+matched_spill->bytes>ram_budget) {
+                        inactive_bytes-=inactive.back().bytes;
+                        inactive.pop_back();
+                    }
+                } else {
+                    while(int(inactive.size())>=max_inactive) {
+                        inactive_bytes-=inactive.back().bytes;
+                        inactive.pop_back();
+                    }
+                }
+                if(ram_budget==0 || matched_spill->bytes<=ram_budget) {
+                    inactive_bytes+=matched_spill->bytes;
+                    inactive.insert(inactive.begin(),std::move(*matched_spill));
+                }
+            } else {
+                // Full spill hit: move entry and its checkpoints back to the GPU slot.
+                draft.load_spill(matched_spill->data,best_keep);
+                int max_cp=0;
+                for(const auto &cp:matched_spill->cps) if(cp.rows>max_cp) max_cp=cp.rows;
+                draft.restore_host_checkpoints(cp_step,std::move(matched_spill->cps));
+                sl.anchor_pos=best_keep;
+                sl.cp_floor=0;
+                sl.cp_max=max_cp;
+            }
         } else {
             target.reset();
             draft.reset();
+            draft.clear_host();
             sl.anchor_pos=0;
             sl.cp_floor=0;
             sl.cp_max=0;

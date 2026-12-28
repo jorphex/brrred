@@ -300,6 +300,7 @@ void run_production(const char *path,const char *draft_path) {
     const int limit=production::reply_limit(std::getenv("ENGINE_GLIMMER_MAX_OUTPUT_TOKENS"));
     const int step=production::checkpoint_step(std::getenv("ENGINE_GLIMMER_CHECKPOINT_STEP"));
     const int slots=production::cache_slots(std::getenv("ENGINE_GLIMMER_CACHE_SLOTS"));
+    const int cache_ram_gb=production::cache_ram_gb(std::getenv("ENGINE_GLIMMER_CACHE_RAM_GB"));
     const int conc=production::max_concurrent(std::getenv("ENGINE_GLIMMER_MAX_CONCURRENT"));
     const bool cache_generated=production::cache_generated(std::getenv("ENGINE_GLIMMER_CACHE_GENERATED"));
     resident::start_production();
@@ -323,7 +324,7 @@ void run_production(const char *path,const char *draft_path) {
                     "Glimmer production release");
             engine::hip::check(engine::hip::cleanup_status);
         };
-        if(conc>1) production::serve_concurrent(STDIN_FILENO,limit,target,draft,check_fn,conc,step,slots,vision.get());
+        if(conc>1) production::serve_concurrent(STDIN_FILENO,limit,target,draft,check_fn,conc,step,slots,vision.get(),cache_ram_gb);
         else production::serve(STDIN_FILENO,limit,target,draft,check_fn,step,cache_generated,slots);
         return;
     }

@@ -3062,6 +3062,8 @@ public:
     }
     void restore_rings() { require(saved_rows[active_slot] == encoded, "Glimmer TP ring checkpoint mismatch"); copy_rings(true); }
 
+    using SpillCheckpoint = HostCheckpoint;
+    static constexpr size_t spill_ring_bytes = ring_elements * sizeof(_Float16);
     struct Spill {
         std::unique_ptr<_Float16[]> data;
         size_t elements = 0;
@@ -3088,6 +3090,91 @@ public:
         encoded = saved_rows[active_slot] = anchor;
         restore_rings();
         sync();
+    }
+    void load_spill_prefix(const Spill &slot, const _Float16 *ring_data, int keep) {
+        require(slot.data && ring_data && keep > 0 && keep <= slot.rows && keep % prefill_rows == 0 &&
+                slot.elements == spill_elements(slot.rows), "Glimmer TP spill prefix mismatch");
+        Prefix p = target.prefix;
+        p.restore(keep);
+        saved_rows[active_slot] = 0;
+        check(hipSetDevice(0));
+        auto s0 = target.r[0]->stream.get();
+        check(hipMemcpyWithStream(checkpoint[active_slot]->data(), ring_data,
+                                  ring_elements * sizeof(_Float16), hipMemcpyHostToDevice, s0));
+        const _Float16 *host_data = slot.data.get() + ring_elements;
+        const size_t t_base = size_t(active_slot) * tp_slot_kv_elems;
+        const size_t stride = size_t(slot.rows) * tp_kv;
+        const size_t cnt = size_t(keep) * tp_kv;
+        for (int rk = 0; rk < 2; ++rk) {
+            check(hipSetDevice(rk));
+            auto sr = target.r[rk]->stream.get();
+            for (auto *buf : {&target.r[rk]->keys, &target.r[rk]->vals})
+                for (int i = 3; i < 52; i += 4) {
+                    auto *dev = buf->data() + t_base + size_t(cache_rows(i, target_capacity)) * tp_kv;
+                    check(hipMemcpyWithStream(dev, host_data, cnt * sizeof(_Float16), hipMemcpyHostToDevice, sr));
+                    host_data += stride;
+                }
+        }
+        check(hipSetDevice(0));
+        sync();
+        target.prefix = p;
+        encoded = saved_rows[active_slot] = keep;
+        restore_rings();
+        sync();
+    }
+    void clear_host() {
+        for (int s = 0; s < host_slots; ++s) {
+            host[active_slot][s].data.reset();
+            host[active_slot][s].rows = 0;
+        }
+    }
+    std::vector<HostCheckpoint> take_host_checkpoints(int cp_step, int cp_floor, int cp_max, int anchor_pos) {
+        sync();
+        std::vector<HostCheckpoint> out;
+        if (cp_step > 0 && cp_max > 0) {
+            for (int pos = cp_step; pos <= cp_max && pos < anchor_pos; pos += cp_step) {
+                if (pos <= cp_floor) continue;
+                const int idx = pos / cp_step - 1;
+                if (idx < 0 || idx >= host_slots) continue;
+                auto &entry = host[active_slot][idx];
+                if (entry.data && entry.rows == pos && (pos <= 32768 || pos % 16384 == 0)) {
+                    out.push_back(std::move(entry));
+                    entry.rows = 0;
+                }
+            }
+        }
+        clear_host();
+        return out;
+    }
+    void restore_host_checkpoints(int cp_step, std::vector<HostCheckpoint> &&cps) {
+        clear_host();
+        if (cp_step <= 0) return;
+        for (auto &cp : cps) {
+            if (!cp.data || cp.rows <= 0 || cp.rows % cp_step != 0) continue;
+            const int idx = cp.rows / cp_step - 1;
+            if (idx >= 0 && idx < host_slots) host[active_slot][idx] = std::move(cp);
+        }
+    }
+    void save_host_from_host(int slot, const _Float16 *ring_data, int rows) {
+        require(slot >= 0 && slot < host_slots && ring_data && rows > 0, "Glimmer TP host copy slot");
+        auto &entry = host[active_slot][slot];
+        if (!entry.data) entry.data.reset(new _Float16[ring_elements]);
+        std::memcpy(entry.data.get(), ring_data, ring_elements * sizeof(_Float16));
+        entry.rows = rows;
+    }
+    const _Float16 *host_ring_ptr(int src_slot, int cp_idx) const {
+        require(src_slot >= 0 && src_slot < target.num_slots && cp_idx >= 0 && cp_idx < host_slots,
+                "Glimmer TP host ptr");
+        return host[src_slot][cp_idx].data.get();
+    }
+    int highest_host_cp(int src_slot, int limit, int cp_step) const {
+        if (cp_step <= 0 || limit < cp_step) return 0;
+        for (int pos = (limit / cp_step) * cp_step; pos >= cp_step; pos -= cp_step) {
+            const int idx = pos / cp_step - 1;
+            if (idx >= 0 && idx < host_slots && host[src_slot][idx].data && host[src_slot][idx].rows == pos)
+                return pos;
+        }
+        return 0;
     }
     void save_host(int slot) {
         require(slot >= 0 && slot < host_slots, "Glimmer TP host checkpoint slot");
