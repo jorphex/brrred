@@ -212,6 +212,8 @@ public:
         DevBuf<float> dfly_slot_logits; // [kVocabCount[r]]
         DevBuf<float> dfly_arg_val;     // [1]
         DevBuf<int32_t> dfly_arg_idx;   // [1]
+        DevBuf<int32_t> dfly_top_g;     // [kDflyLayers * 511] target DSA top_g snapshot for O(1) DFly long-ctx!
+        DevBuf<int32_t> dfly_top_g_ver; // [kDflyLayers * kDflyBlock * 511] per-verify-token snapshot
 
         // DSA Compressed Indexer scratch (~15 MB/GPU)
         DevBuf<float> idx_ikp;    // [kMaxTile, 128]
@@ -767,6 +769,17 @@ public:
                 hy41_idx_score_pools<<<dim3(std::min((max_pools + 3) / 4, 256), T), 128, 0, st>>>(
                     rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.d_pos.data());
                 hy41_idx_top511<<<T, 256, 0, st>>>(rk.idx_scores.data(), rk.idx_top_g.data(), max_pools, rk.d_pos.data());
+                if (has_dfly_) {
+                    for (int d = 0; d < kDflyLayers; ++d) {
+                        if (kDflyTargetKv[d] == il) {
+                            hip_check(hipMemcpyAsync(
+                                rk.dfly_top_g_ver.data() + size_t(d) * kDflyBlock * 511,
+                                rk.idx_top_g.data(), size_t(T) * 511 * 4,
+                                hipMemcpyDeviceToDevice, st));
+                            break;
+                        }
+                    }
+                }
             }
             if (T == 1) {
                 hy41_mla_absorb_q_coal<<<dim3(512 / 4, NH, 1), 128, 0, st>>>(rk.q.data(), L.w_ukT.data(), rk.q_abs.data(), NH);
@@ -896,7 +909,8 @@ public:
             hy41_mla_attn_fp8_split<<<dim3(16, NH, B), 32, 0, st>>>(
                 rk.q_abs.data(), rk.q.data(), TL.kv_cache.data(), TL.kv_scales.data(),
                 rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
-                NH, rk.d_pos.data(), TL.cache_cap, false, kSwaWindow);
+                NH, rk.d_pos.data(), TL.cache_cap, false, kSwaWindow,
+                rk.dfly_top_g.data() + size_t(d) * 511, true);
             hy41_mla_attn_combine<<<dim3(NH, B), 256, 0, st>>>(
                 rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
                 DL.sinks.data(), rk.lat_out.data(), NH);
@@ -1445,9 +1459,19 @@ public:
             const int ck_p = (pos_ / kSwaCkptStep) * kSwaCkptStep;
             if (ck_p - kSwaWindow >= swa_valid_from_) capture_swa_checkpoint(ck_p);
         }
-        hip_check(hipSetDevice(0));
-        hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data() + size_t(n_acc) * kHidden,
-                                 kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
+        for (int r = 0; r < 3; ++r) {
+            hip_check(hipSetDevice(r));
+            if (r == 0) {
+                hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data() + size_t(n_acc) * kHidden,
+                                         kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
+            }
+            for (int d = 0; d < kDflyLayers; ++d) {
+                hip_check(hipMemcpyAsync(
+                    ranks_[r].dfly_top_g.data() + size_t(d) * 511,
+                    ranks_[r].dfly_top_g_ver.data() + (size_t(d) * kDflyBlock + size_t(n_acc)) * 511,
+                    511 * 4, hipMemcpyDeviceToDevice, ranks_[r].stream));
+            }
+        }
 
         ++spec_steps_;
         spec_accepted_ += n_acc;
@@ -1504,9 +1528,19 @@ public:
             best_id = sample_row(h_logits_.data());
         }
         if (has_dfly_) {
-            hip_check(hipSetDevice(0));
-            hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data(),
-                                     kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
+            for (int r = 0; r < 3; ++r) {
+                hip_check(hipSetDevice(r));
+                if (r == 0) {
+                    hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data(),
+                                             kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
+                }
+                for (int d = 0; d < kDflyLayers; ++d) {
+                    hip_check(hipMemcpyAsync(
+                        ranks_[r].dfly_top_g.data() + size_t(d) * 511,
+                        ranks_[r].dfly_top_g_ver.data() + size_t(d) * kDflyBlock * 511,
+                        511 * 4, hipMemcpyDeviceToDevice, ranks_[r].stream));
+                }
+            }
         }
         pos_ += 1;
         swa_valid_from_ = std::max(swa_valid_from_, pos_ - kSwaCacheCap);
@@ -1876,18 +1910,35 @@ public:
                             const int cc = std::min(64, T - c0);
                             const int cp = pos0 + c0;
                             if (cp + cc <= 2048) continue;
-                            hy41_idx_score_pools<<<dim3(std::min((active_pools + 3) / 4, 256), cc), 128, 0, rk.stream>>>(
-                                rk.idx_iq.data() + size_t(c0) * 2048, rk.idx_hw.data() + size_t(c0) * 16,
-                                L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.idx_d_pos_tmp.data() + ci);
+                            if (cc >= 8) {
+                                hy41_idx_score_pools_wmma<<<dim3(std::min((active_pools + 63) / 64, 128), (cc + 15) / 16), 128, 0, rk.stream>>>(
+                                    rk.idx_iq.data() + size_t(c0) * 2048, rk.idx_hw.data() + size_t(c0) * 16,
+                                    L.idx_pool_k.data(), rk.idx_scores.data(), cc, active_pools, max_pools, rk.idx_d_pos_tmp.data() + ci);
+                            } else {
+                                hy41_idx_score_pools<<<dim3(std::min((active_pools + 3) / 4, 256), cc), 128, 0, rk.stream>>>(
+                                    rk.idx_iq.data() + size_t(c0) * 2048, rk.idx_hw.data() + size_t(c0) * 16,
+                                    L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.idx_d_pos_tmp.data() + ci);
+                            }
                             hy41_idx_top511<<<cc, 256, 0, rk.stream>>>(
                                 rk.idx_scores.data(), rk.idx_top_g.data() + size_t(c0) * 511, max_pools, rk.idx_d_pos_tmp.data() + ci);
+                        }
+                        if (has_dfly_) {
+                            for (int d = 0; d < kDflyLayers; ++d) {
+                                if (kDflyTargetKv[d] == il) {
+                                    hip_check(hipMemcpyAsync(
+                                        rk.dfly_top_g.data() + size_t(d) * 511,
+                                        rk.idx_top_g.data() + size_t(T - 1) * 511,
+                                        511 * 4, hipMemcpyDeviceToDevice, rk.stream));
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
                 hy41_mla_absorb_q_wmma<<<dim3(512 / 64, (T + 15) / 16, NH), 128, 0, rk.stream>>>(
                     rk.q.data(), L.w_ukT.data(), rk.q_abs.data(), T, NH);
                 if (use_dsa) {
-                    hy41_mla_attn_fp8_sparse<<<dim3(T, NH), 32, 0, rk.stream>>>(
+                    hy41_mla_attn_fp8_sparse_wmma<<<T, 128, 0, rk.stream>>>(
                         rk.q_abs.data(), rk.q.data(), L.kv_cache.data(), L.kv_scales.data(), L.sinks.data(),
                         rk.idx_top_g.data(), rk.lat_out.data(), NH, rk.d_pos.data());
                 } else if (T >= 8) {
@@ -2024,9 +2075,19 @@ public:
             best_id = sample_row(h_logits_.data());
         }
         if (has_dfly_) {
-            hip_check(hipSetDevice(0));
-            hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data(),
-                                     kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
+            for (int r = 0; r < 3; ++r) {
+                hip_check(hipSetDevice(r));
+                if (r == 0) {
+                    hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data(),
+                                             kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
+                }
+                for (int d = 0; d < kDflyLayers; ++d) {
+                    hip_check(hipMemcpyAsync(
+                        ranks_[r].dfly_top_g.data() + size_t(d) * 511,
+                        ranks_[r].dfly_top_g_ver.data() + size_t(d) * kDflyBlock * 511,
+                        511 * 4, hipMemcpyDeviceToDevice, ranks_[r].stream));
+                }
+            }
         }
         return best_id;
     }
@@ -2449,6 +2510,14 @@ private:
             rk.dfly_slot_logits = DevBuf<float>(r, kVocabCount[r]);
             rk.dfly_arg_val     = DevBuf<float>(r, 1);
             rk.dfly_arg_idx     = DevBuf<int32_t>(r, 1);
+            rk.dfly_top_g       = DevBuf<int32_t>(r, size_t(kDflyLayers) * 511);
+            rk.dfly_top_g_ver   = DevBuf<int32_t>(r, size_t(kDflyLayers) * kDflyBlock * 511);
+            {
+                std::vector<int32_t> init_tg(size_t(kDflyLayers) * 511);
+                for (int d = 0; d < kDflyLayers; ++d)
+                    for (int i = 0; i < 511; ++i) init_tg[size_t(d) * 511 + i] = i;
+                up.upload_host(init_tg.data(), rk.dfly_top_g.data(), init_tg.size() * 4);
+            }
         }
         up.finish();
     }

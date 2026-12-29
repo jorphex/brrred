@@ -1681,6 +1681,106 @@ static __global__ void hy41_idx_score_pools(
     }
 }
 
+// RDNA4 WMMA DSA pool scorer for Prefill (cc >= 8): 16 tokens x 64 pools/block (4 waves x 16 pools), grid-stride!
+// Grid: (min(ceil(active_pools / 64), 128), ceil(cc / 16)), block: 128 threads.
+static __global__ void hy41_idx_score_pools_wmma(
+    const float *__restrict__ iq,      // [cc, 16, 128]
+    const float *__restrict__ hw,      // [cc, 16]
+    const _Float16 *__restrict__ pk,   // [max_ctx/4, 128]
+    float *__restrict__ scores,        // [cc, max_pools]
+    int cc, int active_pools, int max_pools, const int32_t *__restrict__ d_pos) {
+    const int t0 = blockIdx.y * 16;
+    if (t0 >= cc) return;
+    const int pos0 = *d_pos;
+    const int t_cnt = min(16, cc - t0);
+    if (((pos0 + t0 + t_cnt - 1) >> 2) <= 511) return;
+
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int r = lane & 15;
+    const int half = (lane >> 4) * 8;
+    const int t_idx = t0 + r;
+    const bool t_ok = (r < t_cnt);
+    const int grp_t = (pos0 + t_idx) >> 2;
+    const float hscale = 0.0220970869f;
+
+    __shared__ _Float16 sK[4][16][128]; // 16 KB
+    __shared__ _Float16 sQ[16][128];    // 4 KB
+    __shared__ float sHw[16][16];       // 1 KB
+
+    // Load sHw[16][16] once (128 threads x 2 floats)
+    {
+        for (int p = 0; p < 2; ++p) {
+            const int idx = tid + p * 128;
+            const int tr = idx >> 4;
+            const int hh = idx & 15;
+            sHw[tr][hh] = (tr < t_cnt) ? (hw[size_t(t0 + tr) * 16 + hh] * hscale) : 0.0f;
+        }
+    }
+
+    for (int g_blk = blockIdx.x * 64; g_blk < active_pools; g_blk += gridDim.x * 64) {
+        // Load 64 pools x 128 FP16 into sK[4][16][128] (128 threads x 8 Half8)
+        {
+            const int w = tid >> 5;
+            const int gr0 = (tid & 31) >> 4; // 0..1
+            const int gc = (tid & 15) * 8;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int gr = gr0 + p * 2;
+                const int g = g_blk + w * 16 + gr;
+                Half8 kh{};
+                if (g < active_pools) {
+                    __builtin_memcpy(&kh, pk + size_t(g) * 128 + gc, 16);
+                }
+                __builtin_memcpy(&sK[w][gr][gc], &kh, 16);
+            }
+        }
+        Float8 tot_acc{};
+        for (int h = 0; h < 16; ++h) {
+            // Load sQ[16][128] for head h (128 threads x 2 Half8)
+            const int qc = (tid & 15) * 8;
+            const int qr0 = tid >> 4; // 0..7
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int qr = qr0 + p * 8;
+                Half8 qh{};
+                if (qr < t_cnt) {
+                    Float8 qf;
+                    __builtin_memcpy(&qf, iq + (size_t(t0 + qr) * 16 + h) * 128 + qc, sizeof(Float8));
+                    qh = __builtin_convertvector(qf, Half8);
+                }
+                __builtin_memcpy(&sQ[qr][qc], &qh, 16);
+            }
+            __syncthreads();
+
+            Float8 d_acc{};
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int dc = c * 16 + half;
+                Half8 kh, qh;
+                __builtin_memcpy(&kh, &sK[wave][r][dc], 16);
+                __builtin_memcpy(&qh, &sQ[r][dc], 16);
+                d_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kh, qh, d_acc);
+            }
+            const float hw_th = sHw[r][h];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                tot_acc[i] = fmaf(fmaxf(d_acc[i], 0.0f), hw_th, tot_acc[i]);
+            }
+            __syncthreads();
+        }
+        if (t_ok && grp_t > 511) {
+            const int g_base = g_blk + wave * 16 + half;
+            float *dst = scores + size_t(t_idx) * max_pools + g_base;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (g_base + i < grp_t) dst[i] = tot_acc[i];
+            }
+        }
+    }
+}
+
 static __device__ __forceinline__ uint32_t idx_f2key(float f) {
     uint32_t b = __float_as_uint(f);
     return b ^ ((b >> 31) ? 0xFFFFFFFFu : 0x80000000u);
@@ -1748,8 +1848,10 @@ static __global__ void hy41_idx_top511(
     }
 }
 
-// Sparse FP8 MLA attention for prefill when pos >= 2048 (attends to top 511 pools * 4 + current group <= 2048 keys!).
-static __global__ void hy41_mla_attn_fp8_sparse(
+// Head-tiled RDNA4 WMMA Sparse FP8 MLA attention for prefill when pos >= 2048!
+// 1 block = 1 token t x all local_NH heads (<= 11 <= 16): reads each selected KV row 1x instead of 11x!
+// Grid: (T), block: 128 threads (4 waves cooperating on 512 latent dims).
+static __global__ void hy41_mla_attn_fp8_sparse_wmma(
     const float *__restrict__ q_abs,
     const float *__restrict__ q_full,
     const uint8_t *__restrict__ kv,
@@ -1758,67 +1860,193 @@ static __global__ void hy41_mla_attn_fp8_sparse(
     const int32_t *__restrict__ top_g, // [T, 511]
     float *__restrict__ lat_out,
     int local_NH, const int32_t *__restrict__ d_pos) {
-    const int t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
-    if (h >= local_NH) return;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int r = lane & 15;
+    const int half = (lane >> 4) * 8;
     const int pos = (*d_pos) + t;
     const int grp = pos >> 2;
     const bool sparse = (grp > 511);
     const int n_keys = sparse ? (511 * 4 + (pos & 3) + 1) : (pos + 1);
     const int32_t *tg = top_g + size_t(t) * 511;
-    const float scale = 0.0625f;
 
-    const float4 *qa4 = reinterpret_cast<const float4 *>(q_abs + (size_t(t) * local_NH + h) * 512) + lane * 4;
-    const float4 q0 = qa4[0], q1 = qa4[1], q2 = qa4[2], q3 = qa4[3];
-    const float *qr = q_full + (size_t(t) * local_NH + h) * 256 + 192;
-    const float qr0 = qr[2 * lane], qr1 = qr[2 * lane + 1];
+    __shared__ _Float16 sQ[16][512];  // 16 KB
+    __shared__ _Float16 sQr[16][64];  // 2 KB
+    __shared__ _Float16 sK[16][520];  // 16.25 KB
+    __shared__ _Float16 sKr[16][64];  // 2 KB
+    __shared__ float sS[4][16][16];   // 4 KB
 
-    float m_max = sinks[h];
-    float l_sum = 1.0f;
-    float a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0,a8=0,a9=0,a10=0,a11=0,a12=0,a13=0,a14=0,a15=0;
-
-    for (int idx = 0; idx < n_keys; ++idx) {
-        const int slot = sparse ? ((idx < 2044) ? (tg[idx >> 2] * 4 + (idx & 3)) : (grp * 4 + (idx - 2044))) : idx;
-        const uint8_t *kj = kv + size_t(slot) * 576;
-        const float sc_c = kv_scales[size_t(slot) * 2 + 0];
-        const float sc_k = kv_scales[size_t(slot) * 2 + 1];
-        const uint4 kv4 = reinterpret_cast<const uint4 *>(kj)[lane];
-        const float k0 = kFp8Lut[kv4.x & 0xFFu], k1 = kFp8Lut[(kv4.x >> 8) & 0xFFu],
-                    k2 = kFp8Lut[(kv4.x >> 16) & 0xFFu], k3 = kFp8Lut[(kv4.x >> 24) & 0xFFu];
-        const float k4 = kFp8Lut[kv4.y & 0xFFu], k5 = kFp8Lut[(kv4.y >> 8) & 0xFFu],
-                    k6 = kFp8Lut[(kv4.y >> 16) & 0xFFu], k7 = kFp8Lut[(kv4.y >> 24) & 0xFFu];
-        const float k8 = kFp8Lut[kv4.z & 0xFFu], k9 = kFp8Lut[(kv4.z >> 8) & 0xFFu],
-                    k10 = kFp8Lut[(kv4.z >> 16) & 0xFFu], k11 = kFp8Lut[(kv4.z >> 24) & 0xFFu];
-        const float k12 = kFp8Lut[kv4.w & 0xFFu], k13 = kFp8Lut[(kv4.w >> 8) & 0xFFu],
-                    k14 = kFp8Lut[(kv4.w >> 16) & 0xFFu], k15 = kFp8Lut[(kv4.w >> 24) & 0xFFu];
-        float dot_c = fmaf(q0.x, k0, fmaf(q0.y, k1, fmaf(q0.z, k2, q0.w * k3)))
-                    + fmaf(q1.x, k4, fmaf(q1.y, k5, fmaf(q1.z, k6, q1.w * k7)))
-                    + fmaf(q2.x, k8, fmaf(q2.y, k9, fmaf(q2.z, k10, q2.w * k11)))
-                    + fmaf(q3.x, k12, fmaf(q3.y, k13, fmaf(q3.z, k14, q3.w * k15)));
-        const uint16_t kp2 = reinterpret_cast<const uint16_t *>(kj + 512)[lane];
-        float dot_k = qr0 * kFp8Lut[kp2 & 0xFFu] + qr1 * kFp8Lut[kp2 >> 8];
-        float dot = dot_c * sc_c + dot_k * sc_k;
-        for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
-        const float sc = dot * scale;
-        const float next_m = fmaxf(m_max, sc);
-        const float alpha = __expf(m_max - next_m);
-        const float w = __expf(sc - next_m);
-        const float ws = w * sc_c;
-        m_max = next_m;
-        l_sum = l_sum * alpha + w;
-        a0 = a0*alpha + ws*k0; a1 = a1*alpha + ws*k1; a2 = a2*alpha + ws*k2; a3 = a3*alpha + ws*k3;
-        a4 = a4*alpha + ws*k4; a5 = a5*alpha + ws*k5; a6 = a6*alpha + ws*k6; a7 = a7*alpha + ws*k7;
-        a8 = a8*alpha + ws*k8; a9 = a9*alpha + ws*k9; a10 = a10*alpha + ws*k10; a11 = a11*alpha + ws*k11;
-        a12 = a12*alpha + ws*k12; a13 = a13*alpha + ws*k13; a14 = a14*alpha + ws*k14; a15 = a15*alpha + ws*k15;
+    // Load sQ[16][512] across local_NH heads of token t
+    {
+        const int qc = (tid & 63) * 8;
+        const int hr0 = tid >> 6; // 0..1
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const int hr = hr0 + p * 2;
+            Half8 qh{};
+            if (hr < local_NH) {
+                Float8 qf;
+                __builtin_memcpy(&qf, q_abs + (size_t(t) * local_NH + hr) * 512 + qc, sizeof(Float8));
+                qh = __builtin_convertvector(qf, Half8);
+            }
+            __builtin_memcpy(&sQ[hr][qc], &qh, 16);
+        }
     }
-    const float inv = 1.0f / l_sum;
-    float4 *out4 = reinterpret_cast<float4 *>(lat_out + (size_t(t) * local_NH + h) * 512) + lane * 4;
-    out4[0] = {a0*inv, a1*inv, a2*inv, a3*inv};
-    out4[1] = {a4*inv, a5*inv, a6*inv, a7*inv};
-    out4[2] = {a8*inv, a9*inv, a10*inv, a11*inv};
-    out4[3] = {a12*inv, a13*inv, a14*inv, a15*inv};
+    // Load sQr[16][64] across local_NH heads of token t
+    {
+        const int hr = tid >> 3;
+        const int qc = (tid & 7) * 8;
+        Half8 qh{};
+        if (hr < local_NH) {
+            Float8 qf;
+            __builtin_memcpy(&qf, q_full + (size_t(t) * local_NH + hr) * 256 + 192 + qc, sizeof(Float8));
+            qh = __builtin_convertvector(qf, Half8);
+        }
+        __builtin_memcpy(&sQr[hr][qc], &qh, 16);
+    }
+    __syncthreads();
+
+    const bool h_ok = (r < local_NH);
+    float m_max = h_ok ? sinks[r] : -1e30f;
+    float l_sum = 1.0f;
+    Float8 O[8] = {};
+    const int d_base = wave * 128;
+
+    for (int k0 = 0; k0 < n_keys; k0 += 16) {
+        // Gather & dequant 16 selected KV rows ONCE for all local_NH heads!
+        const int kc = (tid & 31) * 16;
+        const int kr0 = tid >> 5; // 0..3
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int kr = kr0 + p * 4;
+            const int idx = k0 + kr;
+            _Float16 *dst = &sK[kr][kc];
+            if (idx < n_keys) {
+                const int slot = sparse ? ((idx < 2044) ? (tg[idx >> 2] * 4 + (idx & 3)) : (grp * 4 + (idx - 2044))) : idx;
+                const _Float16 sc_h = _Float16(kv_scales[size_t(slot) * 2 + 0]);
+                const Half2 hsc = {sc_h, sc_h};
+                uint4 kv4;
+                __builtin_memcpy(&kv4, kv + size_t(slot) * 576 + kc, 16);
+                uint32_t words[4] = {kv4.x, kv4.y, kv4.z, kv4.w};
+                Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t w = words[j];
+                    dst2[j * 2 + 0] = Half2{kFp8Half[w & 0xFFu], kFp8Half[(w >> 8) & 0xFFu]} * hsc;
+                    dst2[j * 2 + 1] = Half2{kFp8Half[(w >> 16) & 0xFFu], kFp8Half[(w >> 24) & 0xFFu]} * hsc;
+                }
+            } else {
+                Half8 z{};
+                __builtin_memcpy(dst, &z, 16);
+                __builtin_memcpy(dst + 8, &z, 16);
+            }
+        }
+        if (tid < 64) {
+            const int kr = tid >> 2;
+            const int krc = (tid & 3) * 16;
+            const int idx = k0 + kr;
+            _Float16 *dst = &sKr[kr][krc];
+            if (idx < n_keys) {
+                const int slot = sparse ? ((idx < 2044) ? (tg[idx >> 2] * 4 + (idx & 3)) : (grp * 4 + (idx - 2044))) : idx;
+                const float sc_k = kv_scales[size_t(slot) * 2 + 1];
+                uint4 kv4;
+                __builtin_memcpy(&kv4, kv + size_t(slot) * 576 + 512 + krc, 16);
+                uint32_t words[4] = {kv4.x, kv4.y, kv4.z, kv4.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t w = words[j];
+                    dst[j * 4 + 0] = _Float16(kFp8Lut[w & 0xFFu] * sc_k);
+                    dst[j * 4 + 1] = _Float16(kFp8Lut[(w >> 8) & 0xFFu] * sc_k);
+                    dst[j * 4 + 2] = _Float16(kFp8Lut[(w >> 16) & 0xFFu] * sc_k);
+                    dst[j * 4 + 3] = _Float16(kFp8Lut[(w >> 24) & 0xFFu] * sc_k);
+                }
+            } else {
+                Half8 z{};
+                __builtin_memcpy(dst, &z, 16);
+                __builtin_memcpy(dst + 8, &z, 16);
+            }
+        }
+        __syncthreads();
+
+        Float8 s_acc{};
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const int dc = d_base + c * 16 + half;
+            Half8 kh, qh;
+            __builtin_memcpy(&kh, &sK[r][dc], 16);
+            __builtin_memcpy(&qh, &sQ[r][dc], 16);
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kh, qh, s_acc);
+        }
+        if (wave == 0) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int dc = c * 16 + half;
+                Half8 kh, qh;
+                __builtin_memcpy(&kh, &sKr[r][dc], 16);
+                __builtin_memcpy(&qh, &sQr[r][dc], 16);
+                s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kh, qh, s_acc);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sS[wave][r][half + i] = s_acc[i];
+        __syncthreads();
+
+        float sc[8];
+        float tmax = -1e30f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int idx = k0 + half + i;
+            if (!h_ok || idx >= n_keys) {
+                sc[i] = -1e30f;
+            } else {
+                sc[i] = (sS[0][r][half + i] + sS[1][r][half + i] + sS[2][r][half + i] + sS[3][r][half + i]) * 0.0625f;
+                tmax = fmaxf(tmax, sc[i]);
+            }
+        }
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 16, 32));
+        const float next_m = fmaxf(m_max, tmax);
+        const float alpha = __expf(m_max - next_m);
+        l_sum *= alpha;
+        m_max = next_m;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) O[c] *= alpha;
+
+        Half8 ph;
+        float row_l = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float w = (sc[i] > -1e20f) ? __expf(sc[i] - next_m) : 0.0f;
+            ph[i] = _Float16(w);
+            row_l += w;
+        }
+        row_l += __shfl_xor(row_l, 16, 32);
+        l_sum += row_l;
+
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const int d_col = d_base + c * 16 + r;
+            Half8 vh;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) vh[i] = sK[half + i][d_col];
+            O[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vh, ph, O[c]);
+        }
+        __syncthreads();
+    }
+
+    if (h_ok) {
+        const float inv = 1.0f / l_sum;
+        float *out = lat_out + (size_t(t) * local_NH + r) * 512 + d_base + half;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) out[c * 16 + i] = O[c][i] * inv;
+        }
+    }
 }
 
-// Coalesced uint4 Split-KV FlashDecoding for T >= 1 decode/verify/draft (supports optional DSA top_g when pos >= 2048!).
+// Coalesced uint4 Split-KV FlashDecoding for T >= 1 decode/verify/draft (supports optional DSA top_g or DFly sink+recency cap!).
 static __global__ void hy41_mla_attn_fp8_split(
     const float *__restrict__ q_abs,
     const float *__restrict__ q_full,
@@ -1828,19 +2056,21 @@ static __global__ void hy41_mla_attn_fp8_split(
     float *__restrict__ part_m,
     float *__restrict__ part_l,
     int local_NH, const int32_t *__restrict__ d_pos, int cache_cap, bool is_swa, int window,
-    const int32_t *__restrict__ top_g = nullptr) {
+    const int32_t *__restrict__ top_g = nullptr,
+    bool shared_top_g = false) {
     const int sp = blockIdx.x, h = blockIdx.y, t = blockIdx.z, lane = threadIdx.x;
     if (h >= local_NH) return;
     const int pos = (*d_pos) + t;
     const int grp = pos >> 2;
     const bool sparse = (!is_swa && top_g != nullptr && grp > 511);
+    const int tail_start = shared_top_g ? ((((*d_pos) - 1) >> 2) * 4) : (grp * 4);
     const int j_start = sparse ? 0 : (is_swa ? max(0, pos - window + 1) : 0);
-    const int j_end = sparse ? (511 * 4 + (pos & 3) + 1) : (pos + 1);
+    const int j_end = sparse ? (511 * 4 + (pos - tail_start + 1)) : (pos + 1);
     const int len = j_end - j_start;
     const int chunk = (len + 15) / 16;
     const int a = j_start + sp * chunk;
     const int b = min(j_end, a + chunk);
-    const int32_t *tg = sparse ? (top_g + size_t(t) * 511) : nullptr;
+    const int32_t *tg = sparse ? (shared_top_g ? top_g : (top_g + size_t(t) * 511)) : nullptr;
 
     float m_max = -1e30f;
     float l_sum = 0.0f;
@@ -1854,7 +2084,7 @@ static __global__ void hy41_mla_attn_fp8_split(
         const float qr0 = qr[2 * lane], qr1 = qr[2 * lane + 1];
 
         for (int j = a; j < b; ++j) {
-            const int slot = sparse ? ((j < 2044) ? (tg[j >> 2] * 4 + (j & 3)) : (grp * 4 + (j - 2044)))
+            const int slot = sparse ? ((j < 2044) ? (tg[j >> 2] * 4 + (j & 3)) : (tail_start + (j - 2044)))
                                     : (is_swa ? (j % cache_cap) : j);
             const uint8_t *kj = kv + size_t(slot) * 576;
             const float sc_c = kv_scales[size_t(slot) * 2 + 0];
