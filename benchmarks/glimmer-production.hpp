@@ -335,8 +335,32 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         send_frame(fd,body);
     };
 
+    struct VisionSig {
+        int start=0, count=0;
+        uint64_t hash=0;
+        bool operator==(const VisionSig &o) const {
+            return start==o.start && count==o.count && hash==o.hash;
+        }
+    };
+    struct PendingImage {
+        int start=0, hp=0, wp=0, count=0;
+        uint64_t hash=0;
+        std::vector<uint8_t> rgb;
+    };
+    auto fnv64=[](const uint8_t *p,size_t n) -> uint64_t {
+        uint64_t h=0xcbf29ce484222325ULL;
+        for(size_t i=0;i<n;++i) { h^=p[i]; h*=0x100000001b3ULL; }
+        return h;
+    };
+    auto vision_prefix=[](const std::vector<VisionSig> &vs,int limit) {
+        std::vector<VisionSig> out;
+        for(const auto &v:vs) if(v.start+v.count<=limit) out.push_back(v);
+        return out;
+    };
+
     struct SpillEntry {
         std::vector<int> prefix;
+        std::vector<VisionSig> vision;
         typename Draft::Spill data;
         std::vector<typename Draft::SpillCheckpoint> cps;
         size_t bytes=0;
@@ -357,12 +381,14 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         int anchor=-1;
         std::mt19937 rng;
         std::vector<int> cached_tokens; // tokens valid up to anchor_pos / periodic checkpoints
+        std::vector<VisionSig> cached_vision;
+        std::vector<VisionSig> req_vision_sigs;
         int anchor_pos=0;               // ring checkpoint saved in GPU checkpoint[idx]
         int cp_floor=0;                 // earlier periodic checkpoints below cp_floor are stale
         int cp_max=0;                   // highest periodic checkpoint saved in host[idx][*]
     };
     std::vector<Slot> slots(n_slots);
-    std::unordered_map<uint32_t, std::vector<typename Target::VisionSpan>> pending_vision;
+    std::unordered_map<uint32_t, std::vector<PendingImage>> pending_vision;
     int prefill_rr=0, decode_budget=0;
 
     auto spill_slot=[&](int idx,int keep_below=0) {
@@ -372,13 +398,15 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         draft.select_slot(idx);
         SpillEntry entry;
         entry.prefix.assign(sl.cached_tokens.begin(),sl.cached_tokens.begin()+sl.anchor_pos);
+        entry.vision=vision_prefix(sl.cached_vision,sl.anchor_pos);
         entry.data=draft.spill(sl.anchor_pos);
         entry.cps=draft.take_host_checkpoints(cp_step,sl.cp_floor,sl.cp_max,sl.anchor_pos,keep_below);
         entry.bytes=entry.data.elements*sizeof(_Float16)+entry.cps.size()*ring_bytes;
-        // Deduplicate: drop any older entry that is a strict prefix of this one (or identical).
+        // Deduplicate: drop any older entry that is a strict prefix of this one (with matching vision).
         for(size_t i=0;i<inactive.size();) {
             const auto &old=inactive[i].prefix;
-            if(old.size()<=entry.prefix.size() && std::equal(old.begin(),old.end(),entry.prefix.begin())) {
+            if(old.size()<=entry.prefix.size() && std::equal(old.begin(),old.end(),entry.prefix.begin()) &&
+               inactive[i].vision==vision_prefix(entry.vision,int(old.size()))) {
                 inactive_bytes-=inactive[i].bytes;
                 inactive.erase(inactive.begin()+i);
             } else {
@@ -407,6 +435,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         if(cancelled) {
             if(sl.anchor_pos==0) {
                 sl.cached_tokens.clear();
+                sl.cached_vision.clear();
                 sl.cp_floor=sl.cp_max=0;
             }
             target.select_slot(idx);
@@ -426,10 +455,30 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         send_tagged('F',rid,&flag,1);
     };
 
-    auto match_len=[](const std::vector<int> &a,const std::vector<int> &b,int limit) {
+    auto match_len=[](const std::vector<int> &a,const std::vector<VisionSig> &va,
+                      const std::vector<int> &b,const std::vector<VisionSig> &vb,int limit) {
         const int bound=std::min({int(a.size()),int(b.size()),limit});
         int m=0;
         while(m<bound && a[m]==b[m]) ++m;
+        size_t ci=0, ri=0;
+        while(ci<va.size() || ri<vb.size()) {
+            const bool has_c=(ci<va.size() && va[ci].start<m);
+            const bool has_r=(ri<vb.size() && vb[ri].start<m);
+            if(!has_c && !has_r) break;
+            if(has_c && has_r && va[ci]==vb[ri]) {
+                if(va[ci].start+va[ci].count>m) {
+                    m=std::min(m,(va[ci].start/prefill_rows)*prefill_rows);
+                    break;
+                }
+                ++ci; ++ri;
+            } else {
+                int diff=m;
+                if(has_c) diff=std::min(diff,va[ci].start);
+                if(has_r) diff=std::min(diff,vb[ri].start);
+                m=std::min(m,(diff/prefill_rows)*prefill_rows);
+                break;
+            }
+        }
         return m;
     };
 
@@ -459,12 +508,15 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
                 std::memcpy(&wp,body.data()+13,4);
                 const size_t rgb_bytes=size_t(hp)*14*size_t(wp)*14*3;
                 require(body.size()==17+rgb_bytes,"Glimmer vision frame size");
-                auto d_emb=vision->encode_rgb(reinterpret_cast<const uint8_t *>(body.data()+17),int(hp),int(wp));
-                typename Target::VisionSpan span;
-                span.start=int(v_off);
-                span.count=int((hp/2)*(wp/2));
-                span.d_emb=std::move(d_emb);
-                pending_vision[rid].push_back(std::move(span));
+                const auto *rgb_ptr=reinterpret_cast<const uint8_t *>(body.data()+17);
+                PendingImage pi;
+                pi.start=int(v_off);
+                pi.hp=int(hp);
+                pi.wp=int(wp);
+                pi.count=int((hp/2)*(wp/2));
+                pi.hash=fnv64(rgb_ptr,rgb_bytes);
+                pi.rgb.assign(rgb_ptr,rgb_ptr+rgb_bytes);
+                pending_vision[rid].push_back(std::move(pi));
                 return true;
             } else {
                 require(false,"Glimmer vision unsupported in this build");
@@ -472,16 +524,18 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         }
         require(tag=='R',"Glimmer concurrent command tag");
         Request req=parse_request(std::string_view(body).substr(5),max_reply);
-        std::vector<typename Target::VisionSpan> req_vision;
+        std::vector<PendingImage> req_imgs;
+        std::vector<VisionSig> req_sigs;
         if(auto vit=pending_vision.find(rid); vit!=pending_vision.end()) {
-            req_vision=std::move(vit->second);
+            req_imgs=std::move(vit->second);
             pending_vision.erase(vit);
+            std::sort(req_imgs.begin(),req_imgs.end(),
+                      [](const PendingImage &a,const PendingImage &b){ return a.start<b.start; });
+            req_sigs.reserve(req_imgs.size());
+            for(const auto &pi:req_imgs) req_sigs.push_back({pi.start,pi.count,pi.hash});
         }
         const int boundary=checkpoint(req);
-        int cache_limit=boundary;
-        for(const auto &vs:req_vision) {
-            cache_limit=std::min(cache_limit,(vs.start/prefill_rows)*prefill_rows);
-        }
+        const int cache_limit=boundary;
 
         // Candidate match kinds:
         // 0=cold, 1=idle own anchor, 2=idle own periodic cp, 3=GPU D2D clone from any slot, 4=host-RAM spill
@@ -492,7 +546,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
             if(slots[i].anchor_pos<min_anchor) { min_anchor=slots[i].anchor_pos; fallback_dst=i; }
             const auto &sl=slots[i];
             if(sl.cached_tokens.empty()) continue;
-            const int m=match_len(sl.cached_tokens,req.tokens,cache_limit);
+            const int m=match_len(sl.cached_tokens,sl.cached_vision,req.tokens,req_sigs,cache_limit);
             if(sl.anchor_pos>0 && m>=sl.anchor_pos && sl.anchor_pos>best_keep) {
                 best_dst=i; best_keep=sl.anchor_pos; best_kind=1; best_src=i; best_cp=-1; best_spill=-1; best_spill_cp=-1;
             }
@@ -509,7 +563,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         for(int s=0;s<n_slots;++s) {
             const auto &sl=slots[s];
             if(sl.cached_tokens.empty()) continue;
-            const int m=match_len(sl.cached_tokens,req.tokens,cache_limit);
+            const int m=match_len(sl.cached_tokens,sl.cached_vision,req.tokens,req_sigs,cache_limit);
             if(sl.anchor_pos>0 && m>=sl.anchor_pos && sl.anchor_pos>best_keep) {
                 best_dst=fallback_dst; best_keep=sl.anchor_pos; best_kind=3; best_src=s; best_cp=-1; best_spill=-1; best_spill_cp=-1;
             }
@@ -525,7 +579,7 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
         for(int i=0;i<int(inactive.size());++i) {
             const auto &ids=inactive[i].prefix;
             const int n=int(ids.size());
-            const int m=match_len(ids,req.tokens,cache_limit);
+            const int m=match_len(ids,inactive[i].vision,req.tokens,req_sigs,cache_limit);
             if(n>best_keep && n<=cache_limit && m>=n) {
                 best_dst=fallback_dst; best_keep=n; best_kind=4; best_src=-1; best_cp=-1; best_spill=i; best_spill_cp=-1;
             }
@@ -627,8 +681,22 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
             sl.cp_max=0;
         }
 
+        // Lazy ViT encode: only encode images whose span extends past best_keep.
+        std::vector<typename Target::VisionSpan> req_vision;
+        if constexpr (!std::is_void_v<Vision>) {
+            for(const auto &pi:req_imgs) {
+                if(pi.start+pi.count<=best_keep) continue;
+                typename Target::VisionSpan span;
+                span.start=pi.start;
+                span.count=pi.count;
+                span.d_emb=vision->encode_rgb(pi.rgb.data(),pi.hp,pi.wp);
+                req_vision.push_back(std::move(span));
+            }
+        }
         target.set_vision(best_dst,std::move(req_vision));
         sl.cached_tokens.assign(req.tokens.begin(),req.tokens.begin()+best_keep);
+        sl.cached_vision=vision_prefix(req_sigs,best_keep);
+        sl.req_vision_sigs=std::move(req_sigs);
         sl.active=true;
         sl.prefilling=true;
         sl.draft_valid=(req.n_logprobs==0);
@@ -684,10 +752,12 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
                 sl.cp_max=pos;
                 sl.anchor_pos=pos;
                 sl.cached_tokens.assign(sl.r.tokens.begin(),sl.r.tokens.begin()+pos);
+                sl.cached_vision=vision_prefix(sl.req_vision_sigs,pos);
             } else if(pos==sl.boundary && pos>0 && pos>sl.keep) {
                 draft.save_rings();
                 sl.anchor_pos=pos;
                 sl.cached_tokens.assign(sl.r.tokens.begin(),sl.r.tokens.begin()+pos);
+                sl.cached_vision=vision_prefix(sl.req_vision_sigs,pos);
             }
             const int width=prompt_width(prompt-pos,true);
             const int end=pos+width;
