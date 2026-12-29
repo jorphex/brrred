@@ -153,6 +153,13 @@ static __global__ void pack_q8_kernel(const float *__restrict__ x, Activation *_
     pack_lane(x[i], dst, i);
 }
 
+static __global__ void pack_q8_kernel_gated(const float *__restrict__ x, Activation *__restrict__ dst,
+                                            const float *__restrict__ gate) {
+    if (gate && *gate == 0.f) return;
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    pack_lane(x[i], dst, i);
+}
+
 static __global__ void activate_and_pack_q8(const float *__restrict__ x, Activation *__restrict__ dst) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     pack_lane(activate_capped_relu2(x[i]), dst, i);
@@ -238,7 +245,10 @@ static __global__ void lora_a_q8(const Activation *__restrict__ x_q, const float
 }
 
 static __global__ void lora_b_add(const float *__restrict__ mid, const float *__restrict__ b,
-                                  float *__restrict__ out, int out_dim, int rank, float scale) {
+                                  float *__restrict__ out, int out_dim, int rank, float scale,
+                                  const float *__restrict__ gate = nullptr) {
+    const float g = gate ? *gate : 1.f;
+    if (g == 0.f) return;
     const int d = blockIdx.x * 256 + threadIdx.x;
     const int t = blockIdx.y;
     if (d >= out_dim) return;
@@ -246,7 +256,7 @@ static __global__ void lora_b_add(const float *__restrict__ mid, const float *__
     const float *bd = b + size_t(d) * rank;
     float acc = 0.f;
     for (int rk = 0; rk < rank; ++rk) acc = fmaf(bd[rk], mt[rk], acc);
-    out[size_t(t) * out_dim + d] += scale * acc;
+    out[size_t(t) * out_dim + d] += (scale * g) * acc;
 }
 
 // ---------------- Q8_0 Dense Projections (Decode GEMV + Prefill INT8 WMMA) ----------------

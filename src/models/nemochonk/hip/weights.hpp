@@ -28,6 +28,7 @@ private:
     uint64_t file_size = 0;
     std::map<std::string, Entry> entries;
     std::map<std::string, float> meta_f32;
+    std::map<std::string, bool> meta_bool;
     std::map<std::string, std::string> meta_str;
     std::vector<char> staging;
 
@@ -132,6 +133,8 @@ public:
                 alignment = c.read<uint32_t>();
             } else if (type == 6 && key == "adapter.lora.alpha") {
                 meta_f32[key] = c.read<float>();
+            } else if (type == 7 && key == "adapter.lora.think_only") {
+                meta_bool[key] = (c.read<uint8_t>() != 0);
             } else if (type == 8 && (key == "general.type" || key == "general.architecture" || key == "adapter.type")) {
                 meta_str[key] = c.str();
             } else {
@@ -180,6 +183,11 @@ public:
     float get_f32(const std::string &key, float fallback) const {
         const auto it = meta_f32.find(key);
         return it == meta_f32.end() ? fallback : it->second;
+    }
+
+    bool get_bool(const std::string &key, bool fallback = false) const {
+        const auto it = meta_bool.find(key);
+        return it == meta_bool.end() ? fallback : it->second;
     }
 
     std::vector<std::string> tensor_names() const {

@@ -29,6 +29,7 @@ class LoraAdapter {
     Weights w;
     float alpha = -1.f;
     float user_scale = 1.f;
+    bool think_only = false;
     std::set<std::string> matched;
 
 public:
@@ -44,7 +45,10 @@ public:
         if (!arch.empty() && arch != "nemochonk")
             throw std::runtime_error("LoRA architecture mismatch (expected nemochonk): " + arch);
         alpha = w.get_f32("adapter.lora.alpha", -1.f);
+        think_only = w.get_bool("adapter.lora.think_only", false);
     }
+
+    bool is_think_only() const { return think_only; }
 
     // Load and optionally slice a (lora_a, lora_b) pair for base tensor `base` (e.g. "blk.8.attn_output.weight").
     // GGUF dims: lora_a = [in_full, rank], lora_b = [rank, out_full] -> row-major A[rank, in_full], B[out_full, rank].
@@ -106,12 +110,12 @@ public:
 };
 
 static inline void apply_lora(hipStream_t s, const LoraPair *lora, const Activation *x_q,
-                              float *mid, float *out, int n) {
+                              float *mid, float *out, int n, const float *gate = nullptr) {
     if (!lora) return;
     lora_a_q8<<<dim3(lora->rank, n), 256, 0, s>>>(x_q, lora->a.data(), mid, lora->in_dim, lora->rank);
     engine::hip::check(hipGetLastError());
     lora_b_add<<<dim3((lora->out_dim + 255) / 256, n), 256, 0, s>>>(
-        mid, lora->b.data(), out, lora->out_dim, lora->rank, lora->scale);
+        mid, lora->b.data(), out, lora->out_dim, lora->rank, lora->scale, gate);
     engine::hip::check(hipGetLastError());
 }
 
