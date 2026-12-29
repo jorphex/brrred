@@ -116,6 +116,35 @@ static __device__ __forceinline__ float hy_sig(float x) {
     return 1.0f / (1.0f + __expf(-x));
 }
 
+// Fast load-time BF16 -> MXFP8 (E4M3 + E8M0 block-32) quantizer: 1 wave = 32 elements, 8 waves/block!
+static __global__ void hy41_quant_bf16_to_mxfp8(
+    const uint16_t *__restrict__ src_bf16,
+    uint8_t *__restrict__ dst_w,
+    uint8_t *__restrict__ dst_s,
+    size_t n_blocks) {
+    const size_t blk = size_t(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (blk >= n_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const float v = bf16_to_f32(src_bf16[blk * 32 + lane]);
+    float am = fabsf(v);
+    for (int off = 16; off; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
+    uint8_t sb = 0;
+    uint8_t qb = 0;
+    if (am > 0.0f) {
+        const float need = am * (1.0f / 448.0f);
+        uint32_t u;
+        __builtin_memcpy(&u, &need, 4);
+        int e = int((u >> 23) & 0xFFu);
+        if (u & 0x7FFFFFu) ++e;
+        if (e < 113) e = 113; // keep >= 2^-14 so _Float16(e8m0_to_f32(sb)) in WMMA never underflows!
+        if (e > 254) e = 254;
+        sb = uint8_t(e);
+        qb = f32_to_fp8_e4m3(v / e8m0_to_f32(sb));
+    }
+    dst_w[blk * 32 + lane] = qb;
+    if (lane == 0) dst_s[blk] = sb;
+}
+
 // ---------------------------------------------------------------------------
 // RDNA4 BAR Spin-Barrier & peer copy
 // ---------------------------------------------------------------------------

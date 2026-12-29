@@ -63,6 +63,50 @@ struct DevBuf {
     T *data() const { return ptr; }
 };
 
+template <typename T>
+struct DevView {
+    T *ptr = nullptr;
+    T *data() const { return ptr; }
+};
+
+template <typename T>
+struct PinnedBuf {
+    T *h_ptr = nullptr;
+    T *d_ptr = nullptr;
+    size_t count = 0;
+    int dev = 0;
+
+    PinnedBuf() = default;
+    PinnedBuf(int device, size_t n) : count(n), dev(device) {
+        if (n > 0) {
+            hip_check(hipSetDevice(dev), "PinnedBuf setDevice");
+            hip_check(hipHostMalloc(&h_ptr, n * sizeof(T), hipHostMallocMapped), "PinnedBuf hipHostMalloc");
+            hip_check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ptr), h_ptr, 0), "PinnedBuf getDevPtr");
+        }
+    }
+    PinnedBuf(PinnedBuf &&o) noexcept : h_ptr(o.h_ptr), d_ptr(o.d_ptr), count(o.count), dev(o.dev) {
+        o.h_ptr = nullptr; o.d_ptr = nullptr; o.count = 0;
+    }
+    PinnedBuf &operator=(PinnedBuf &&o) noexcept {
+        if (this != &o) {
+            reset();
+            h_ptr = o.h_ptr; d_ptr = o.d_ptr; count = o.count; dev = o.dev;
+            o.h_ptr = nullptr; o.d_ptr = nullptr; o.count = 0;
+        }
+        return *this;
+    }
+    void reset() {
+        if (h_ptr) {
+            (void)hipSetDevice(dev);
+            (void)hipHostFree(h_ptr);
+            h_ptr = nullptr; d_ptr = nullptr; count = 0;
+        }
+    }
+    ~PinnedBuf() { reset(); }
+    T *host() const { return h_ptr; }
+    T *data() const { return d_ptr; }
+};
+
 } // namespace engine::hy41
 
 #include "models/hy41/vision.hpp"
@@ -114,8 +158,8 @@ public:
         0, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1,
         0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0
     };
-    static constexpr int kExpBegin[3] = {0, 166, 339};
-    static constexpr int kExpEnd[3]   = {166, 339, 512};
+    static constexpr int kExpBegin[3] = {0, 170, 341};
+    static constexpr int kExpEnd[3]   = {170, 341, 512};
     static constexpr int kMlaHBegin[3] = {0, 10, 21};
     static constexpr int kMlaHCount[3] = {10, 11, 11};
     static constexpr int kSwaHBegin[3] = {0, 21, 42};
@@ -156,7 +200,8 @@ public:
         DevBuf<float> hc_attn_sc, hc_attn_b, hc_mlp_sc, hc_mlp_b;
         DevBuf<uint16_t> in_ln, post_attn_ln;
 
-        DevBuf<uint16_t> q_a_w, q_a_ln, kv_a_w, kv_a_ln, w_ukT, w_uv, post_proj_ln;
+        DevBuf<uint16_t> q_a_ln, kv_a_ln, w_ukT, w_uv, post_proj_ln;
+        DevBuf<uint8_t> q_a_w, q_a_s, kv_a_w, kv_a_s;
         DevBuf<float> sinks;
         DevBuf<uint16_t> q_b_bf16, gate_bf16, o_bf16;
         DevBuf<uint8_t> q_b_w, q_b_s, gate_w, gate_s, o_w, o_s;
@@ -174,7 +219,8 @@ public:
 
         DevBuf<uint16_t> d_gate_w, d_up_w, d_down_w, post_fc2_ln;
 
-        DevBuf<uint16_t> router_w, r_down_w, r_up_w, combine_ln;
+        DevBuf<uint16_t> router_w, combine_ln;
+        DevBuf<uint8_t> r_down_w, r_down_s, r_up_w, r_up_s;
         DevBuf<float> router_b;
         DevBuf<uint8_t> exp_gu_p, exp_gu_s, exp_dn_p, exp_dn_s;
         DevBuf<uint16_t> sh_gate_w, sh_up_w, sh_down_w;
@@ -188,10 +234,10 @@ public:
         hipGraphExec_t verify_exec[kDflyBlock + 1] = {}; // indexed by T_ver = 2..8
         hipGraphExec_t dfly_exec = nullptr;
 
-        DevBuf<uint16_t> embed_w;
+        PinnedBuf<uint16_t> embed_w;
         DevBuf<float> hc_head_fn, hc_head_sc, hc_head_b;
         DevBuf<uint16_t> final_norm;
-        DevBuf<uint16_t> lm_head;
+        DevBuf<uint8_t> lm_head, lm_head_s;
 
         // DFly 2.1 weights (TP=3 sharded across GPUs -> ~450 MiB/GPU!)
         std::array<DflyLayerGpu, kDflyLayers> dfly_layers;
@@ -233,17 +279,20 @@ public:
         DevBuf<int32_t> d_rope_delta;
         DevBuf<int32_t> d_pos3; // [3 * kMaxTile] 3D M-RoPE positions for vision prefill
         DevBuf<uint32_t> d_bar_base;
-        DevBuf<float> x, cur, pre, post, qa, qr, q, q_abs, kva, lat_out, attn_gate, attn_out, o_part, sub;
-        DevBuf<float> mlp_g, mlp_u, sh_part;
+        DevBuf<float> x, cur, pre, post, qa, qr, q, kva, attn_gate, o_part, sub;
+        DevBuf<float> sh_part;
         DevBuf<float> r_logits, top_w, z, h_mid_dec, zout_part, zout_sum;
-        DevBuf<_Float16> h_mid;
+        DevBuf<uint8_t> scratch_pool; // 92 MiB aliased arena for disjoint Attention/MLP prefill buffers
+        DevView<float> q_abs, lat_out, attn_out, mlp_g, mlp_u;
+        DevView<_Float16> h_mid;
         DevBuf<int32_t> top_idx, e_off, e_tok, e_active_ids, e_num_active;
         DevBuf<float> attn_part_acc, attn_part_m, attn_part_l; // Split-KV decode scratch
 
-        // Ping-pong P2P buffers: FP16 for T=1 decode, Q8_0 (1.0625 B/elem) for prefill!
+        // Ping-pong P2P buffers: FP16 for T=1 decode, Q8_0 (1.0625 B/elem) for prefill, + 6.3 MiB bcast staging!
         DevBuf<_Float16> p2p_buf[2];
         DevBuf<int8_t> p2p_q8[2];
         DevBuf<_Float16> p2p_sc[2];
+        DevBuf<uint8_t> p2p_bcast;
 
         // Engram scratch (GPU 0 only: 4 slots for upfront decode upload, or slot 0 for prefill)
         DevBuf<uint16_t> eng_raw; // [4 * kMaxTile * 16 * 96] (for decode: 4 * 16 * 96)
@@ -742,7 +791,7 @@ public:
                 rk.x.data(), L.hc_attn_fn.data(), L.hc_attn_sc.data(), L.hc_attn_b.data(),
                 rk.pre.data(), rk.post.data(), kRmsEps, kHcEps, kHcMag);
             hy41_hc_pre_apply<<<T, 256, 0, st>>>(rk.x.data(), rk.pre.data(), L.in_ln.data(), rk.cur.data(), kRmsEps);
-            launch_bf16(st, rk.cur.data(), L.q_a_w.data(), nullptr, rk.qa.data(), T, 1024, kHidden, false);
+            launch_mxfp8(st, rk.cur.data(), L.q_a_w.data(), L.q_a_s.data(), rk.qa.data(), T, 1024, kHidden, false);
             hy41_rms_norm_bf16<<<T, 256, 0, st>>>(rk.qa.data(), L.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
             if (L.attn_bf16) {
                 launch_bf16(st, rk.qr.data(), L.q_b_bf16.data(), nullptr, rk.q.data(), T, QD, 1024, false);
@@ -752,7 +801,7 @@ public:
                 launch_mxfp8(st, rk.cur.data(), L.gate_w.data(), L.gate_s.data(), rk.attn_gate.data(), T, QD, kHidden, false);
             }
             hy41_q_rope_dpos<<<dim3(T, NH), 32, 0, st>>>(rk.q.data(), NH, rk.d_pos.data(), L.is_swa, rk.d_rope_delta.data());
-            launch_bf16(st, rk.cur.data(), L.kv_a_w.data(), nullptr, rk.kva.data(), T, 576, kHidden, false);
+            launch_mxfp8(st, rk.cur.data(), L.kv_a_w.data(), L.kv_a_s.data(), rk.kva.data(), T, 576, kHidden, false);
             hy41_kv_split_norm_rope_fp8<<<T, 256, 0, st>>>(
                 rk.kva.data(), L.kv_a_ln.data(), L.kv_cache.data(), L.kv_scales.data(),
                 rk.d_pos.data(), L.cache_cap, L.is_swa, kRmsEps, rk.d_rope_delta.data());
@@ -835,7 +884,7 @@ public:
             } else {
                 launch_bf16(st, rk.cur.data(), L.router_w.data(), nullptr, rk.r_logits.data(), T, 512, kHidden, false);
                 hy41_moe_router<<<T, 32, 0, st>>>(rk.r_logits.data(), L.router_b.data(), rk.top_idx.data(), rk.top_w.data(), kRoutedScale);
-                launch_bf16(st, rk.cur.data(), L.r_down_w.data(), nullptr, rk.z.data(), T, 1536, kHidden, false);
+                launch_mxfp8(st, rk.cur.data(), L.r_down_w.data(), L.r_down_s.data(), rk.z.data(), T, 1536, kHidden, false);
                 if (T == 1) {
                     hy41_moe_mxfp4_gate_up_v4<<<dim3(1536 / 4, 16, 1), 128, 0, st>>>(
                         rk.z.data(), rk.top_idx.data(), L.exp_gu_p.data(), L.exp_gu_s.data(),
@@ -868,7 +917,7 @@ public:
                 hy41_p2p_sum3_unpack2_f16<<<(((T * 4608) >> 3) + 255) / 256, 256, 0, st>>>(
                     ranks_[0].p2p_buf[1].data(), ranks_[1].p2p_buf[1].data(), ranks_[2].p2p_buf[1].data(),
                     rk.zout_sum.data(), T * 1536, rk.sub.data(), T * kHidden);
-                launch_bf16(st, rk.zout_sum.data(), L.r_up_w.data(), nullptr, rk.sub.data(), T, kHidden, 1536, true);
+                launch_mxfp8(st, rk.zout_sum.data(), L.r_up_w.data(), L.r_up_s.data(), rk.sub.data(), T, kHidden, 1536, true);
                 hy41_rms_norm_bf16<<<T, 256, 0, st>>>(rk.sub.data(), L.combine_ln.data(), rk.sub.data(), kHidden, kRmsEps);
             }
             hy41_hc_post<<<dim3(T, 12), 256, 0, st>>>(rk.x.data(), rk.sub.data(), rk.post.data(), T);
@@ -878,7 +927,7 @@ public:
         hy41_hc_head_norm<<<T, 256, 0, st>>>(
             rk.x.data(), rk.hc_head_fn.data(), rk.hc_head_sc.data(), rk.hc_head_b.data(),
             rk.final_norm.data(), rk.cur.data(), kRmsEps, kHcEps);
-        launch_bf16(st, rk.cur.data(), rk.lm_head.data(), nullptr, rk.logits.data(), T, kVocabCount[r], kHidden, false);
+        launch_mxfp8(st, rk.cur.data(), rk.lm_head.data(), rk.lm_head_s.data(), rk.logits.data(), T, kVocabCount[r], kHidden, false);
         hy41_argmax_local<<<T, 256, 0, st>>>(rk.logits.data(), kVocabCount[r], kVocabBegin[r], rk.arg_val.data(), rk.arg_idx.data());
         return k;
     }
@@ -1800,14 +1849,14 @@ public:
                 hy41_inject_vis_hc<<<int(vis_t->size()), 256, 0, r0.stream>>>(r0.x.data(), d_vis.data(), d_vt.data());
                 hip_check(hipStreamSynchronize(r0.stream));
             }
-            uint16_t *r0_bf16 = reinterpret_cast<uint16_t *>(r0.h_mid.data());
+            uint16_t *r0_bf16 = reinterpret_cast<uint16_t *>(r0.p2p_bcast.data());
             hy41_x4_to_bf16<<<dim3(T, 12), 256, 0, r0.stream>>>(r0.x.data(), r0_bf16, T);
             const size_t bbytes = size_t(T) * kHidden * sizeof(uint16_t);
             hip_check(hipEventRecord(r0.ar_done, r0.stream));
             for (int r = 1; r < 3; ++r) {
                 hip_check(hipSetDevice(r));
                 hip_check(hipStreamWaitEvent(ranks_[r].stream, r0.ar_done, 0));
-                uint16_t *rk_bf16 = reinterpret_cast<uint16_t *>(ranks_[r].h_mid.data());
+                uint16_t *rk_bf16 = reinterpret_cast<uint16_t *>(ranks_[r].p2p_bcast.data());
                 hip_check(hipMemcpyPeerAsync(rk_bf16, r, r0_bf16, 0, bbytes, ranks_[r].stream));
                 hy41_bf16_to_x4<<<dim3(T, 12), 256, 0, ranks_[r].stream>>>(rk_bf16, ranks_[r].x.data(), T);
             }
@@ -1842,7 +1891,7 @@ public:
                 hip_check(hipMemcpyAsync(r0.eng_val.data(), h_eng_val[mod].data(), T, hipMemcpyHostToDevice, r0.stream));
                 hy41_engram_head_norm<<<dim3(T, 16), 32, 0, r0.stream>>>(r0.eng_raw.data(), eg.ln_w.data(), r0.eng_val.data(), r0.eng_r.data());
                 launch_bf16(r0.stream, r0.eng_r.data(), eg.kv_w.data(), eg.kv_b.data(), r0.eng_kv.data(), T, 5 * kHidden, 1536, false);
-                uint16_t *r0_bv = reinterpret_cast<uint16_t *>(r0.h_mid.data());
+                uint16_t *r0_bv = reinterpret_cast<uint16_t *>(r0.p2p_bcast.data());
                 float *r0_g = reinterpret_cast<float *>(r0_bv + size_t(T) * kHidden);
                 hy41_engram_gate_add<<<T, 256, 0, r0.stream>>>(
                     r0.x.data(), r0.eng_kv.data(), eg.norm_k.data(), eg.norm_q.data(),
@@ -1853,7 +1902,7 @@ public:
                 for (int r = 1; r < 3; ++r) {
                     hip_check(hipSetDevice(r));
                     hip_check(hipStreamWaitEvent(ranks_[r].stream, r0.ar_done, 0));
-                    uint16_t *rk_bv = reinterpret_cast<uint16_t *>(ranks_[r].h_mid.data());
+                    uint16_t *rk_bv = reinterpret_cast<uint16_t *>(ranks_[r].p2p_bcast.data());
                     const float *rk_g = reinterpret_cast<const float *>(rk_bv + size_t(T) * kHidden);
                     hip_check(hipMemcpyPeerAsync(rk_bv, r, r0_bv, 0, total_bytes, ranks_[r].stream));
                     hy41_engram_apply_remote<<<dim3(T, 12), 256, 0, ranks_[r].stream>>>(
@@ -1871,7 +1920,7 @@ public:
                     rk.x.data(), L.hc_attn_fn.data(), L.hc_attn_sc.data(), L.hc_attn_b.data(),
                     rk.pre.data(), rk.post.data(), kRmsEps, kHcEps, kHcMag);
                 hy41_hc_pre_apply<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.pre.data(), L.in_ln.data(), rk.cur.data(), kRmsEps);
-                launch_bf16(rk.stream, rk.cur.data(), L.q_a_w.data(), nullptr, rk.qa.data(), T, 1024, kHidden, false);
+                launch_mxfp8(rk.stream, rk.cur.data(), L.q_a_w.data(), L.q_a_s.data(), rk.qa.data(), T, 1024, kHidden, false);
                 hy41_rms_norm_bf16<<<T, 256, 0, rk.stream>>>(rk.qa.data(), L.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
                 if (L.attn_bf16) {
                     launch_bf16(rk.stream, rk.qr.data(), L.q_b_bf16.data(), nullptr, rk.q.data(), T, QD, 1024, false);
@@ -1882,7 +1931,7 @@ public:
                 }
                 const int32_t *p3 = pos3_tile ? rk.d_pos3.data() : nullptr;
                 hy41_q_rope_dpos<<<dim3(T, NH), 32, 0, rk.stream>>>(rk.q.data(), NH, rk.d_pos.data(), L.is_swa, rk.d_rope_delta.data(), p3, T);
-                launch_bf16(rk.stream, rk.cur.data(), L.kv_a_w.data(), nullptr, rk.kva.data(), T, 576, kHidden, false);
+                launch_mxfp8(rk.stream, rk.cur.data(), L.kv_a_w.data(), L.kv_a_s.data(), rk.kva.data(), T, 576, kHidden, false);
                 hy41_kv_split_norm_rope_fp8<<<T, 256, 0, rk.stream>>>(
                     rk.kva.data(), L.kv_a_ln.data(), L.kv_cache.data(), L.kv_scales.data(),
                     rk.d_pos.data(), L.cache_cap, L.is_swa, kRmsEps, rk.d_rope_delta.data(), p3, T);
@@ -2020,7 +2069,7 @@ public:
                     hy41_hc_pre_apply<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.pre.data(), L.post_attn_ln.data(), rk.cur.data(), kRmsEps);
                     launch_bf16(rk.stream, rk.cur.data(), L.router_w.data(), nullptr, rk.r_logits.data(), T, 512, kHidden, false);
                     hy41_moe_router<<<T, 32, 0, rk.stream>>>(rk.r_logits.data(), L.router_b.data(), rk.top_idx.data(), rk.top_w.data(), kRoutedScale);
-                    launch_bf16(rk.stream, rk.cur.data(), L.r_down_w.data(), nullptr, rk.z.data(), T, 1536, kHidden, false);
+                    launch_mxfp8(rk.stream, rk.cur.data(), L.r_down_w.data(), L.r_down_s.data(), rk.z.data(), T, 1536, kHidden, false);
                     const int n_loc = kExpEnd[r] - kExpBegin[r];
                     hy41_moe_group_local<<<1, 256, 0, rk.stream>>>(
                         rk.top_idx.data(), T, kExpBegin[r], kExpEnd[r],
@@ -2048,7 +2097,7 @@ public:
                         ranks_[1].p2p_q8[b].data(), ranks_[1].p2p_sc[b].data(),
                         ranks_[2].p2p_q8[b].data(), ranks_[2].p2p_sc[b].data(),
                         rk.zout_sum.data(), T * 1536, rk.sub.data(), T * kHidden);
-                    launch_bf16(rk.stream, rk.zout_sum.data(), L.r_up_w.data(), nullptr, rk.sub.data(), T, kHidden, 1536, true);
+                    launch_mxfp8(rk.stream, rk.zout_sum.data(), L.r_up_w.data(), L.r_up_s.data(), rk.sub.data(), T, kHidden, 1536, true);
                     hy41_rms_norm_bf16<<<T, 256, 0, rk.stream>>>(rk.sub.data(), L.combine_ln.data(), rk.sub.data(), kHidden, kRmsEps);
                     hy41_hc_post<<<dim3(T, 12), 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), rk.post.data(), T);
                 });
@@ -2066,7 +2115,7 @@ public:
             hy41_hc_head_norm<<<1, 256, 0, rk.stream>>>(
                 x_last, rk.hc_head_fn.data(), rk.hc_head_sc.data(), rk.hc_head_b.data(),
                 rk.final_norm.data(), rk.cur.data(), kRmsEps, kHcEps);
-            launch_bf16(rk.stream, rk.cur.data(), rk.lm_head.data(), nullptr, rk.logits.data(), 1, kVocabCount[r], kHidden, false);
+            launch_mxfp8(rk.stream, rk.cur.data(), rk.lm_head.data(), rk.lm_head_s.data(), rk.logits.data(), 1, kVocabCount[r], kHidden, false);
             hy41_argmax_local<<<1, 256, 0, rk.stream>>>(rk.logits.data(), kVocabCount[r], kVocabBegin[r], rk.arg_val.data(), rk.arg_idx.data());
         }
         int32_t best_id = 0;
@@ -2109,6 +2158,21 @@ private:
         auto &rk = ranks_[r];
         auto st = rk.stream;
         PinnedUploader up(r, st);
+        DevBuf<uint16_t> q_stage(r, 4096ULL * kHidden); // 24 MiB temp BF16 staging for load-time MXFP8 quant
+
+        auto alloc_mxfp8 = [&](const std::string &name, size_t rows, size_t cols, size_t row_begin,
+                               DevBuf<uint8_t> &dst_w, DevBuf<uint8_t> &dst_s) {
+            dst_w = DevBuf<uint8_t>(r, rows * cols);
+            dst_s = DevBuf<uint8_t>(r, rows * (cols / 32));
+            const size_t max_rows = (4096ULL * kHidden) / cols;
+            for (size_t r0 = 0; r0 < rows; r0 += max_rows) {
+                const size_t rc = std::min(max_rows, rows - r0);
+                up.upload_slice(sf, name, (row_begin + r0) * cols * 2, rc * cols * 2, q_stage.data());
+                const size_t n_blk = rc * (cols / 32);
+                hy41_quant_bf16_to_mxfp8<<<(n_blk + 7) / 8, 256, 0, st>>>(
+                    q_stage.data(), dst_w.data() + r0 * cols, dst_s.data() + r0 * (cols / 32), n_blk);
+            }
+        };
 
         auto alloc_f32 = [&](const std::string &name, size_t n) {
             DevBuf<float> b(r, n);
@@ -2144,7 +2208,8 @@ private:
             }
         }
         if (r == 0) {
-            rk.embed_w = alloc_bf16("model.embed_tokens.weight", size_t(kVocab) * kHidden);
+            rk.embed_w = PinnedBuf<uint16_t>(r, size_t(kVocab) * kHidden);
+            sf.read_all("model.embed_tokens.weight", rk.embed_w.host(), size_t(kVocab) * kHidden * 2);
             for (int m = 0; m < 4; ++m) {
                 const std::string p = "model.layers." + std::to_string(EngramHost::kLayers[m]) + ".engram_layer.";
                 auto &eg = rk.engram[m];
@@ -2176,9 +2241,7 @@ private:
         rk.hc_head_sc = alloc_f32("model.hc_head.hc_head_scale", 1);
         rk.hc_head_b  = alloc_f32("model.hc_head.hc_head_base", 4);
         rk.final_norm = alloc_bf16("model.norm.weight", kHidden);
-        rk.lm_head = DevBuf<uint16_t>(r, size_t(kVocabCount[r]) * kHidden);
-        up.upload_slice(sf, "lm_head.weight", size_t(kVocabBegin[r]) * kHidden * 2,
-                        size_t(kVocabCount[r]) * kHidden * 2, rk.lm_head.data());
+        alloc_mxfp8("lm_head.weight", size_t(kVocabCount[r]), kHidden, size_t(kVocabBegin[r]), rk.lm_head, rk.lm_head_s);
 
         for (int il = 0; il < kLayers; ++il) {
             const std::string p = "model.layers." + std::to_string(il) + ".";
@@ -2200,9 +2263,9 @@ private:
             L.in_ln        = alloc_bf16(p + "input_layernorm.weight", kHidden);
             L.post_attn_ln = alloc_bf16(p + "post_attention_layernorm.weight", kHidden);
 
-            L.q_a_w        = alloc_bf16(p + "self_attn.q_a_proj.weight", 1024 * kHidden);
+            alloc_mxfp8(p + "self_attn.q_a_proj.weight", 1024, kHidden, 0, L.q_a_w, L.q_a_s);
             L.q_a_ln       = alloc_bf16(p + "self_attn.q_a_layernorm.weight", 1024);
-            L.kv_a_w       = alloc_bf16(p + "self_attn.kv_a_proj_with_mqa.weight", 576 * kHidden);
+            alloc_mxfp8(p + "self_attn.kv_a_proj_with_mqa.weight", 576, kHidden, 0, L.kv_a_w, L.kv_a_s);
             L.kv_a_ln      = alloc_bf16(p + "self_attn.kv_a_layernorm.weight", 512);
             L.post_proj_ln = alloc_bf16(p + "self_attn.post_proj_norm.weight", kHidden);
 
@@ -2297,8 +2360,8 @@ private:
             } else {
                 L.router_w   = alloc_bf16(p + "mlp.gate.weight", 512 * kHidden);
                 L.router_b   = alloc_f32(p + "mlp.gate.e_score_correction_bias", 512);
-                L.r_down_w   = alloc_bf16(p + "mlp.routed_expert_down_proj.weight", 1536 * kHidden);
-                L.r_up_w     = alloc_bf16(p + "mlp.routed_expert_up_proj.weight", kHidden * 1536);
+                alloc_mxfp8(p + "mlp.routed_expert_down_proj.weight", 1536, kHidden, 0, L.r_down_w, L.r_down_s);
+                alloc_mxfp8(p + "mlp.routed_expert_up_proj.weight", kHidden, 1536, 0, L.r_up_w, L.r_up_s);
                 L.combine_ln = alloc_bf16(p + "mlp.combine_output_norm.weight", kHidden);
 
                 const size_t eb = kExpBegin[r], en = kExpEnd[r] - kExpBegin[r];
@@ -2334,15 +2397,10 @@ private:
         rk.qa         = DevBuf<float>(r, size_t(kMaxTile) * 1024);
         rk.qr         = DevBuf<float>(r, size_t(kMaxTile) * 1024);
         rk.q          = DevBuf<float>(r, size_t(kMaxTile) * 22 * 256);
-        rk.q_abs      = DevBuf<float>(r, size_t(kMaxTile) * 22 * 512);
         rk.kva        = DevBuf<float>(r, size_t(kMaxTile) * 576);
-        rk.lat_out    = DevBuf<float>(r, size_t(kMaxTile) * 22 * 512);
         rk.attn_gate  = DevBuf<float>(r, size_t(kMaxTile) * 22 * 256);
-        rk.attn_out   = DevBuf<float>(r, size_t(kMaxTile) * 22 * 256);
         rk.o_part     = DevBuf<float>(r, size_t(kMaxTile) * kHidden);
         rk.sub        = DevBuf<float>(r, size_t(kMaxTile) * kHidden);
-        rk.mlp_g      = DevBuf<float>(r, size_t(kMaxTile) * 4608);
-        rk.mlp_u      = DevBuf<float>(r, size_t(kMaxTile) * 4608);
         rk.sh_part    = DevBuf<float>(r, size_t(kMaxTile) * kHidden);
         rk.r_logits   = DevBuf<float>(r, size_t(kMaxTile) * 512);
         rk.top_idx       = DevBuf<int32_t>(r, size_t(kMaxTile) * 16);
@@ -2352,7 +2410,23 @@ private:
         rk.e_num_active  = DevBuf<int32_t>(r, 1);
         rk.top_w      = DevBuf<float>(r, size_t(kMaxTile) * 16);
         rk.z          = DevBuf<float>(r, size_t(kMaxTile) * 1536);
-        rk.h_mid         = DevBuf<_Float16>(r, size_t(kMaxTile) * 16 * 1536);
+        // 92 MiB aliased prefill scratch arena (saves 111 MiB/GPU: Attention vs MLP buffers are disjoint!)
+        {
+            const size_t q_abs_b = size_t(kMaxTile) * 22 * 512 * sizeof(float); // 46 MiB
+            const size_t lat_b   = size_t(kMaxTile) * 22 * 512 * sizeof(float); // 46 MiB
+            const size_t hmid_b  = size_t(kMaxTile) * 16 * 1536 * sizeof(_Float16); // 50.3 MiB
+            const size_t mlpg_b  = size_t(kMaxTile) * 4608 * sizeof(float); // 18.8 MiB
+            const size_t pool_b  = std::max<size_t>(q_abs_b + lat_b, ((hmid_b + 4095) & ~size_t(4095)) + 2 * mlpg_b);
+            rk.scratch_pool = DevBuf<uint8_t>(r, pool_b);
+            uint8_t *base = rk.scratch_pool.data();
+            rk.q_abs.ptr    = reinterpret_cast<float *>(base);
+            rk.lat_out.ptr  = reinterpret_cast<float *>(base + q_abs_b);
+            rk.h_mid.ptr    = reinterpret_cast<_Float16 *>(base);
+            const size_t mlp_off = (hmid_b + 4095) & ~4095ULL;
+            rk.mlp_g.ptr    = reinterpret_cast<float *>(base + mlp_off);
+            rk.mlp_u.ptr    = reinterpret_cast<float *>(base + mlp_off + mlpg_b);
+            rk.attn_out.ptr = rk.q.data(); // q is dead after mla_attn, before mla_v_gate!
+        }
         rk.h_mid_dec     = DevBuf<float>(r, size_t(kDflyBlock) * 16 * 1536);
         rk.zout_part     = DevBuf<float>(r, size_t(kMaxTile) * 1536);
         rk.zout_sum      = DevBuf<float>(r, size_t(kMaxTile) * 1536);
@@ -2365,6 +2439,7 @@ private:
         rk.p2p_sc[0]     = DevBuf<_Float16>(r, size_t(kMaxTile) * (kHidden / 32));
         rk.p2p_q8[1]     = DevBuf<int8_t>(r, size_t(kMaxTile) * 4608);
         rk.p2p_sc[1]     = DevBuf<_Float16>(r, size_t(kMaxTile) * (4608 / 32));
+        rk.p2p_bcast     = DevBuf<uint8_t>(r, size_t(kMaxTile) * (kHidden * sizeof(uint16_t) + 4 * sizeof(float)));
         if (r == 0) {
             rk.eng_raw = DevBuf<uint16_t>(r, size_t(std::max(4 * kDflyBlock, kMaxTile)) * 16 * 96);
             rk.eng_val = DevBuf<uint8_t>(r, std::max(4 * kDflyBlock, kMaxTile));
