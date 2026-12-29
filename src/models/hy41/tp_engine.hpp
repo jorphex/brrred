@@ -836,12 +836,27 @@ public:
                 launch_bf16(st, rk.cur.data(), L.router_w.data(), nullptr, rk.r_logits.data(), T, 512, kHidden, false);
                 hy41_moe_router<<<T, 32, 0, st>>>(rk.r_logits.data(), L.router_b.data(), rk.top_idx.data(), rk.top_w.data(), kRoutedScale);
                 launch_bf16(st, rk.cur.data(), L.r_down_w.data(), nullptr, rk.z.data(), T, 1536, kHidden, false);
-                hy41_moe_mxfp4_gate_up_v4<<<dim3(1536 / 4, 16, T), 128, 0, st>>>(
-                    rk.z.data(), rk.top_idx.data(), L.exp_gu_p.data(), L.exp_gu_s.data(),
-                    rk.h_mid_dec.data(), kExpBegin[r], kExpEnd[r], kSwigluLimit);
-                hy41_moe_mxfp4_down_accum_v4<<<dim3(1536 / 4, T), 128, 0, st>>>(
-                    rk.h_mid_dec.data(), rk.top_idx.data(), rk.top_w.data(), L.exp_dn_p.data(), L.exp_dn_s.data(),
-                    rk.zout_part.data(), kExpBegin[r], kExpEnd[r]);
+                if (T == 1) {
+                    hy41_moe_mxfp4_gate_up_v4<<<dim3(1536 / 4, 16, 1), 128, 0, st>>>(
+                        rk.z.data(), rk.top_idx.data(), L.exp_gu_p.data(), L.exp_gu_s.data(),
+                        rk.h_mid_dec.data(), kExpBegin[r], kExpEnd[r], kSwigluLimit);
+                    hy41_moe_mxfp4_down_accum_v4<<<dim3(1536 / 4, 1), 128, 0, st>>>(
+                        rk.h_mid_dec.data(), rk.top_idx.data(), rk.top_w.data(), L.exp_dn_p.data(), L.exp_dn_s.data(),
+                        rk.zout_part.data(), kExpBegin[r], kExpEnd[r]);
+                } else {
+                    const int max_act = std::min(kExpEnd[r] - kExpBegin[r], T * 16);
+                    hy41_moe_group_local<<<1, 256, 0, st>>>(
+                        rk.top_idx.data(), T, kExpBegin[r], kExpEnd[r],
+                        rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data());
+                    hy41_moe_mxfp4_gate_up_ver<<<dim3(1536 / 4, max_act), 128, 0, st>>>(
+                        rk.z.data(), rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(),
+                        L.exp_gu_p.data(), L.exp_gu_s.data(), rk.h_mid_dec.data(), kSwigluLimit);
+                    hip_check(hipMemsetAsync(rk.zout_part.data(), 0, size_t(T) * 1536 * sizeof(float), st));
+                    hy41_moe_mxfp4_down_ver<<<dim3(1536 / 4, max_act), 128, 0, st>>>(
+                        rk.h_mid_dec.data(), rk.top_w.data(), rk.e_off.data(), rk.e_tok.data(),
+                        rk.e_active_ids.data(), rk.e_num_active.data(),
+                        L.exp_dn_p.data(), L.exp_dn_s.data(), rk.zout_part.data());
+                }
                 launch_bf16(st, rk.cur.data(), L.sh_gate_w.data(), nullptr, rk.mlp_g.data(), T, 512, kHidden, false);
                 launch_bf16(st, rk.cur.data(), L.sh_up_w.data(), nullptr, rk.mlp_u.data(), T, 512, kHidden, false);
                 hy41_swiglu_mul<<<(T * 512 + 255) / 256, 256, 0, st>>>(rk.mlp_g.data(), rk.mlp_u.data(), T * 512);
@@ -1556,14 +1571,10 @@ public:
         std::vector<int32_t> full_hist = history_;
         full_hist.insert(full_hist.end(), tok_ids, tok_ids + n_p);
 
-        // Tile schedule: first tile 64 tokens (low cold Engram stall), then up to 1024-token body tiles
-        // aligned to kSwaCkptStep (4096) boundaries for 8.5 MiB SWA checkpoints!
+        // Tile schedule: full kMaxTile (1024) tiles aligned to kSwaCkptStep (4096) boundaries!
         std::vector<std::pair<int, int>> tiles;
         {
             int off = 0;
-            const int first_t = std::min(64, n_p);
-            tiles.push_back({off, first_t});
-            off += first_t;
             while (off < n_p) {
                 int t = std::min(kMaxTile, n_p - off);
                 const int cur_p = base_pos + off;

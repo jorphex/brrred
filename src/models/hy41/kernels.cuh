@@ -2639,6 +2639,196 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
     }
 }
 
+// Grouped-expert MXFP4 gate_up for T=2..8 speculative verify: reads each unique active expert ONCE!
+// Grid: (1536/4, min(n_local, T*16)), block: 128 threads (4 waves = 4 output rows d).
+static __global__ void hy41_moe_mxfp4_gate_up_ver(
+    const float *__restrict__ z,
+    const int32_t *__restrict__ e_off,
+    const int32_t *__restrict__ e_tok,
+    const int32_t *__restrict__ e_active_ids,
+    const int32_t *__restrict__ e_num_active,
+    const uint8_t *__restrict__ gu_packed,
+    const uint8_t *__restrict__ gu_scale,
+    float *__restrict__ h_mid,
+    float swiglu_limit) {
+    const int ai = blockIdx.y;
+    if (ai >= *e_num_active) return;
+    const int le = e_active_ids[ai];
+    const int start = e_off[le];
+    const int cnt = min(8, e_off[le + 1] - start);
+    if (cnt <= 0) return;
+
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * 4 + wave;
+
+    const size_t g_row = size_t(le) * 3072 + d;
+    const size_t u_row = g_row + 1536;
+    const uint4 *gp = reinterpret_cast<const uint4 *>(gu_packed + g_row * 768);
+    const uint8_t *gs = gu_scale + g_row * 48;
+    const uint4 *up = reinterpret_cast<const uint4 *>(gu_packed + u_row * 768);
+    const uint8_t *us = gu_scale + u_row * 48;
+
+    if (cnt == 1) {
+        const int ts0 = e_tok[start];
+        const float4 *z0 = reinterpret_cast<const float4 *>(z + size_t(ts0 >> 4) * 1536);
+        float ag0 = 0.0f, au0 = 0.0f;
+        for (int b = lane; b < 48; b += 32) {
+            const float4 *zb = z0 + (b << 3);
+            ag0 = fmaf(e8m0_to_f32(gs[b]), dot_fp4_blk32(gp[b], zb), ag0);
+            au0 = fmaf(e8m0_to_f32(us[b]), dot_fp4_blk32(up[b], zb), au0);
+        }
+        for (int off = 16; off; off >>= 1) {
+            ag0 += __shfl_xor(ag0, off, 32);
+            au0 += __shfl_xor(au0, off, 32);
+        }
+        if (lane == 0) {
+            const float s = fminf(hy_silu(ag0), swiglu_limit);
+            const float uc = fmaxf(-swiglu_limit, fminf(au0, swiglu_limit));
+            h_mid[size_t(ts0) * 1536 + d] = s * uc;
+        }
+        return;
+    }
+    if (cnt == 2) {
+        const int ts0 = e_tok[start], ts1 = e_tok[start + 1];
+        const float4 *z0 = reinterpret_cast<const float4 *>(z + size_t(ts0 >> 4) * 1536);
+        const float4 *z1 = reinterpret_cast<const float4 *>(z + size_t(ts1 >> 4) * 1536);
+        float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+        for (int b = lane; b < 48; b += 32) {
+            const uint4 gwb = gp[b], uwb = up[b];
+            const float gsc = e8m0_to_f32(gs[b]), usc = e8m0_to_f32(us[b]);
+            ag0 = fmaf(gsc, dot_fp4_blk32(gwb, z0 + (b << 3)), ag0);
+            au0 = fmaf(usc, dot_fp4_blk32(uwb, z0 + (b << 3)), au0);
+            ag1 = fmaf(gsc, dot_fp4_blk32(gwb, z1 + (b << 3)), ag1);
+            au1 = fmaf(usc, dot_fp4_blk32(uwb, z1 + (b << 3)), au1);
+        }
+        for (int off = 16; off; off >>= 1) {
+            ag0 += __shfl_xor(ag0, off, 32); au0 += __shfl_xor(au0, off, 32);
+            ag1 += __shfl_xor(ag1, off, 32); au1 += __shfl_xor(au1, off, 32);
+        }
+        if (lane == 0) {
+            h_mid[size_t(ts0) * 1536 + d] = fminf(hy_silu(ag0), swiglu_limit) * fmaxf(-swiglu_limit, fminf(au0, swiglu_limit));
+            h_mid[size_t(ts1) * 1536 + d] = fminf(hy_silu(ag1), swiglu_limit) * fmaxf(-swiglu_limit, fminf(au1, swiglu_limit));
+        }
+        return;
+    }
+
+    int ts[8], tok[8];
+    float ag[8], au[8];
+    for (int c = 0; c < cnt; ++c) {
+        ts[c] = e_tok[start + c];
+        tok[c] = ts[c] >> 4;
+        ag[c] = 0.0f;
+        au[c] = 0.0f;
+    }
+
+    for (int b = lane; b < 48; b += 32) {
+        const uint4 gwb = gp[b];
+        const float gsc = e8m0_to_f32(gs[b]);
+        const uint4 uwb = up[b];
+        const float usc = e8m0_to_f32(us[b]);
+        for (int c = 0; c < cnt; ++c) {
+            const float4 *zb = reinterpret_cast<const float4 *>(z + size_t(tok[c]) * 1536) + (b << 3);
+            ag[c] = fmaf(gsc, dot_fp4_blk32(gwb, zb), ag[c]);
+            au[c] = fmaf(usc, dot_fp4_blk32(uwb, zb), au[c]);
+        }
+    }
+    for (int c = 0; c < cnt; ++c) {
+        float g_val = ag[c], u_val = au[c];
+        for (int off = 16; off; off >>= 1) {
+            g_val += __shfl_xor(g_val, off, 32);
+            u_val += __shfl_xor(u_val, off, 32);
+        }
+        if (lane == 0) {
+            const float s = fminf(hy_silu(g_val), swiglu_limit);
+            const float uc = fmaxf(-swiglu_limit, fminf(u_val, swiglu_limit));
+            h_mid[size_t(ts[c]) * 1536 + d] = s * uc;
+        }
+    }
+}
+
+// Grouped-expert MXFP4 down_proj for T=2..8 speculative verify: reads each unique active expert ONCE!
+// Grid: (1536/4, min(n_local, T*16)), block: 128 threads (4 waves = 4 output rows d).
+static __global__ void hy41_moe_mxfp4_down_ver(
+    const float *__restrict__ h_mid,
+    const float *__restrict__ top_w,
+    const int32_t *__restrict__ e_off,
+    const int32_t *__restrict__ e_tok,
+    const int32_t *__restrict__ e_active_ids,
+    const int32_t *__restrict__ e_num_active,
+    const uint8_t *__restrict__ dn_packed,
+    const uint8_t *__restrict__ dn_scale,
+    float *__restrict__ zout) {
+    const int ai = blockIdx.y;
+    if (ai >= *e_num_active) return;
+    const int le = e_active_ids[ai];
+    const int start = e_off[le];
+    const int cnt = min(8, e_off[le + 1] - start);
+    if (cnt <= 0) return;
+
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * 4 + wave;
+
+    const size_t row = size_t(le) * 1536 + d;
+    const uint4 *dp = reinterpret_cast<const uint4 *>(dn_packed + row * 768);
+    const uint8_t *ds = dn_scale + row * 48;
+
+    if (cnt == 1) {
+        const int ts0 = e_tok[start];
+        const float4 *h0 = reinterpret_cast<const float4 *>(h_mid + size_t(ts0) * 1536);
+        float a0 = 0.0f;
+        for (int b = lane; b < 48; b += 32)
+            a0 = fmaf(e8m0_to_f32(ds[b]), dot_fp4_blk32(dp[b], h0 + (b << 3)), a0);
+        for (int off = 16; off; off >>= 1) a0 += __shfl_xor(a0, off, 32);
+        if (lane == 0) atomicAdd(&zout[size_t(ts0 >> 4) * 1536 + d], a0 * top_w[ts0]);
+        return;
+    }
+    if (cnt == 2) {
+        const int ts0 = e_tok[start], ts1 = e_tok[start + 1];
+        const float4 *h0 = reinterpret_cast<const float4 *>(h_mid + size_t(ts0) * 1536);
+        const float4 *h1 = reinterpret_cast<const float4 *>(h_mid + size_t(ts1) * 1536);
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int b = lane; b < 48; b += 32) {
+            const uint4 dwb = dp[b];
+            const float dsc = e8m0_to_f32(ds[b]);
+            a0 = fmaf(dsc, dot_fp4_blk32(dwb, h0 + (b << 3)), a0);
+            a1 = fmaf(dsc, dot_fp4_blk32(dwb, h1 + (b << 3)), a1);
+        }
+        for (int off = 16; off; off >>= 1) {
+            a0 += __shfl_xor(a0, off, 32);
+            a1 += __shfl_xor(a1, off, 32);
+        }
+        if (lane == 0) {
+            atomicAdd(&zout[size_t(ts0 >> 4) * 1536 + d], a0 * top_w[ts0]);
+            atomicAdd(&zout[size_t(ts1 >> 4) * 1536 + d], a1 * top_w[ts1]);
+        }
+        return;
+    }
+
+    int ts[8], tok[8];
+    float acc[8];
+    for (int c = 0; c < cnt; ++c) {
+        ts[c] = e_tok[start + c];
+        tok[c] = ts[c] >> 4;
+        acc[c] = 0.0f;
+    }
+
+    for (int b = lane; b < 48; b += 32) {
+        const uint4 dwb = dp[b];
+        const float dsc = e8m0_to_f32(ds[b]);
+        for (int c = 0; c < cnt; ++c) {
+            const float4 *hb = reinterpret_cast<const float4 *>(h_mid + size_t(ts[c]) * 1536) + (b << 3);
+            acc[c] = fmaf(dsc, dot_fp4_blk32(dwb, hb), acc[c]);
+        }
+    }
+    for (int c = 0; c < cnt; ++c) {
+        float v = acc[c];
+        for (int off = 16; off; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (lane == 0) atomicAdd(&zout[size_t(tok[c]) * 1536 + d], v * top_w[ts[c]]);
+    }
+}
+
 static __global__ void hy41_moe_mxfp4_gate_up_v4(
     const float *__restrict__ z,
     const int32_t *__restrict__ top_idx,
