@@ -201,13 +201,13 @@ static __device__ __forceinline__ Half8 half_weight(uint32_t word,Half2 d,Half2 
 }
 
 // Shared device body for one workgroup decoding `cols` weight tiles for 16 * Tiles input rows.
-template<int Tiles>
+template<int Tiles, int Cols = (Tiles == 8 ? 2 : 1)>
 static __device__ __forceinline__ void project_half_body(const Tile *__restrict__ weights,
                                                          const _Float16 *__restrict__ packed,
                                                          float *__restrict__ out, int blocks,
                                                          int group, int groups) {
     const int lane=threadIdx.x,wave=threadIdx.y,r=lane%16,slice=2*wave+lane/16;
-    constexpr int cols=Tiles==8 ? 2 : 1;
+    constexpr int cols=Cols;
     Float8 acc[cols][Tiles]{};
 #pragma unroll 1
     for(int block=0;block<blocks;++block) {
@@ -296,12 +296,12 @@ static __device__ __forceinline__ void project_half_body(const Tile *__restrict_
     }
 }
 
-template<int Tiles>
+template<int Tiles, int Cols = (Tiles == 8 ? 2 : 1)>
 static __global__ __launch_bounds__(128) void project_half_kernel(const Tile *__restrict__ weights,
                                                                  const _Float16 *__restrict__ packed,
                                                                  float *__restrict__ out,int blocks) {
-    constexpr int cols=Tiles==8 ? 2 : 1;
-    project_half_body<Tiles>(weights,packed,out,blocks,cols*int(blockIdx.x),cols*int(gridDim.x));
+    constexpr int cols=Cols;
+    project_half_body<Tiles, Cols>(weights,packed,out,blocks,cols*int(blockIdx.x),cols*int(gridDim.x));
 }
 
 template<int Tiles>
@@ -337,7 +337,10 @@ static __global__ __launch_bounds__(128) void project_half_qkvg_kernel(
 void project_half(hipStream_t stream,int groups,const Tile *w,const _Float16 *packed,float *out,int blocks,int width) {
     require(width==16 || width==32 || width==64 || width==128,"Glimmer half projection");
     require(width!=128 || groups%2==0,"Glimmer paired output groups");
-    if(width==128) project_half_kernel<8><<<groups/2,dim3(32,4),0,stream>>>(w,packed,out,blocks);
+    if(width==128) {
+        if(groups<=512) project_half_kernel<8,1><<<groups,dim3(32,4),0,stream>>>(w,packed,out,blocks);
+        else project_half_kernel<8,2><<<groups/2,dim3(32,4),0,stream>>>(w,packed,out,blocks);
+    }
     else if(width==64) project_half_kernel<4><<<groups,dim3(32,4),0,stream>>>(w,packed,out,blocks);
     else if(width==32) project_half_kernel<2><<<groups,dim3(32,4),0,stream>>>(w,packed,out,blocks);
     else project_half_kernel<1><<<groups,dim3(32,4),0,stream>>>(w,packed,out,blocks);

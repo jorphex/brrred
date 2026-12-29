@@ -867,15 +867,19 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
                 }
                 W=std::max(1,W);
                 std::vector<std::vector<int>> props(B_act);
+                if (W == 1) {
+                    for (int bi = 0; bi < B_act; ++bi) props[bi] = {slots[dflash_slots[bi]].anchor};
+                } else {
+                    std::vector<int> anchors(B_act);
+                    for (int bi = 0; bi < B_act; ++bi) anchors[bi] = slots[dflash_slots[bi]].anchor;
+                    props = draft.propose_batch(dflash_slots, anchors, W);
+                }
                 std::vector<typename Target::BatchItem> items;
-                items.reserve(B_act*W);
-                for(int bi=0;bi<B_act;++bi) {
-                    const int s=dflash_slots[bi];
-                    auto &sl=slots[s];
-                    target.select_slot(s);
-                    draft.select_slot(s);
-                    props[bi]=(W==1)?std::vector<int>{sl.anchor}:draft.propose(sl.anchor,W);
-                    for(int j=0;j<W;++j) items.push_back({s,sl.pos+j,props[bi][j]});
+                items.reserve(B_act * W);
+                for (int bi = 0; bi < B_act; ++bi) {
+                    const int s = dflash_slots[bi];
+                    const auto &sl = slots[s];
+                    for (int j = 0; j < W; ++j) items.push_back({s, sl.pos + j, props[bi][j]});
                 }
                 const Projection proj=all_greedy?Projection::leaders:Projection::shortlist;
                 auto scores=target.project_dflash_batch(items,proj);

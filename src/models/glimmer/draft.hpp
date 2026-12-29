@@ -27,11 +27,12 @@ inline uint16_t round_bf(float f) {
 #ifdef __HIPCC__
 __host__ __device__
 #endif
-inline float convolve(const float *x,const float *base,const float *dynamic,int t,int j,int side) {
+inline float convolve(const float *x,const float *base,const float *dynamic,int t,int j,int side,int slot_w=0) {
     base+=side*2*hidden+j;
     dynamic+=t*coefficients+side*2*groups+j/16;
+    const bool has_prev=slot_w>0 ? ((t%slot_w)!=0) : (t!=0);
     const float a=(base[0]+dynamic[0])*x[t*hidden+j];
-    const float b=(base[hidden]+dynamic[groups])*(t?x[(t-1)*hidden+j]:0.f);
+    const float b=(base[hidden]+dynamic[groups])*(has_prev?x[(t-1)*hidden+j]:0.f);
     return a+b;
 }
 
