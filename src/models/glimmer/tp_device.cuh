@@ -318,6 +318,84 @@ static __global__ void flash_tiles_tp_dyn(const float *__restrict__ query, const
     }
 }
 
+// Multi-wave shared-KV decode flash attention for full-attention layers (width=2..8):
+// All `width` speculative tokens share 1 HBM load of each 16-key K/V tile via 8 KiB LDS (width x less KV BW!).
+static __global__ void flash_tiles_tp_dyn_shared(const float *__restrict__ query, const _Float16 *__restrict__ keys,
+                                                 const _Float16 *__restrict__ vals, float *__restrict__ scratch,
+                                                 const int *__restrict__ d_pos, int width, int stride) {
+    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+    using Float8 = float __attribute__((ext_vector_type(8)));
+    const size_t slot_off = size_t(d_pos[1]) * tp_slot_kv_elems;
+    keys += slot_off;
+    vals += slot_off;
+    Attention a{d_pos[0], width, stride, 1, false, true};
+    const int wave = int(threadIdx.x >> 5);
+    const int lane = int(threadIdx.x & 31);
+    const int r = lane & 15, half = (lane >> 4) * 8;
+    const int begin = int(blockIdx.y) * flash_chunk;
+    const int end_max = a.end(width - 1);
+    if (begin >= end_max) return;
+    const int end = a.end(wave);
+    const int head = wave * tp_heads + r;
+    Half8 q[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        Float8 x;
+        __builtin_memcpy(&x, query + head * dim + k * 16 + half, sizeof(x));
+        q[k] = __builtin_convertvector(x, Half8);
+    }
+    __shared__ Half8 tile_k[8][32], tile_v[8][32];
+    Float8 acc[8]{};
+    float peak = -INFINITY, sum = 0;
+#pragma unroll 1
+    for (int tile = begin; tile < min(end_max, begin + flash_chunk); tile += 16) {
+        const int base = (tile / 16) * 16 * dim;
+        for (int k = wave; k < 8; k += width) {
+            __builtin_memcpy(&tile_k[k][lane], keys + base + k * 256 + half * 16 + r * 8, sizeof(Half8));
+            __builtin_memcpy(&tile_v[k][lane], vals + base + (k * 16 + r) * 16 + half, sizeof(Half8));
+        }
+        __syncthreads();
+        if (tile < end) {
+            Float8 scores{};
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                scores = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(tile_k[k][lane], q[k], scores);
+            float next = peak;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int pos = tile + half + i;
+                scores[i] = pos < end ? scores[i] * 0x1.6a09e6p-4f : -INFINITY;
+                next = fmaxf(next, scores[i]);
+            }
+            next = fmaxf(next, __shfl_xor(next, 16, 32));
+            const float scale = __expf(peak - next);
+            peak = next;
+            sum *= scale;
+            Half8 weights;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float w = __expf(scores[i] - peak);
+                sum += w;
+                weights[i] = _Float16(w);
+            }
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                acc[k] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(tile_v[k][lane], weights, acc[k] * scale);
+        }
+        __syncthreads();
+    }
+    if (begin < end) {
+        sum += __shfl_xor(sum, 16, 32);
+        float *record = scratch + head * a.stride + blockIdx.y * flash_record;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) __builtin_memcpy(record + k * 16 + half, &acc[k], sizeof(Float8));
+        if (!half) {
+            record[dim] = peak;
+            record[dim + 1] = sum;
+        }
+    }
+}
+
 static __global__ void flash_merge_tp_dyn(const float *__restrict__ scratch, float *__restrict__ out,
                                           const int *__restrict__ d_pos, int width, int stride, bool sliding) {
     Attention a{*d_pos, width, stride, 1, sliding, true};
@@ -1565,6 +1643,9 @@ struct TpRank {
         else if (width <= 4) dot_proj<4, OutT>(w, dest, blocks, width, out_rows);
         else if (width == 5) dot_proj<5, OutT>(w, dest, blocks, width, out_rows);
         else if (width == 9) dot_proj<9, OutT>(w, dest, blocks, width, out_rows);
+        else if (width >= 10 && width <= block_size)
+            muse::project<false, OutT><<<out_rows / 16, dim3(32, 8), 0, stream.get()>>>(
+                w->data(), packed.data(), dest.data(), blocks, width);
         else dot_proj<8, OutT>(w, dest, blocks, width, out_rows);
     }
 
@@ -1787,7 +1868,9 @@ public:
             h_ctrl->batch_pos[i] = items[i].pos;
             h_ctrl->batch_slot[i] = items[i].slot;
         }
-        const int g_chunks = (std::min(max_pos + 1, target_capacity) + flash_chunk - 1) / flash_chunk;
+        const int raw_g_chunks = (std::min(max_pos + 1, target_capacity) + flash_chunk - 1) / flash_chunk;
+        const int max_g_cap = (target_capacity + flash_chunk - 1) / flash_chunk;
+        const int g_chunks = std::min(max_g_cap, ((raw_g_chunks + 7) / 8) * 8);
         const int s_chunks = (std::min(max_pos + 1, window + 15) + flash_chunk - 1) / flash_chunk;
         const int attn_stride = flash_stride(target_capacity, width);
 
@@ -2120,11 +2203,13 @@ public:
             batch.id[i] = tokens[i];
         }
 
-        const bool half_prefill = (width == 4 * block_size || width == prefill_rows);
+        const bool half_prefill = (width == block_size || width == 2 * block_size || width == 4 * block_size || width == prefill_rows);
         const bool fused_decode = (!wide_prompt(width) && width < block_size);
 
         // Fast HIP Graph path for common decode widths (1, 5, 8) across the full 256K context window.
-        const int g_chunks = (pos + width + flash_chunk - 1) / flash_chunk;
+        const int raw_g_chunks = (pos + width + flash_chunk - 1) / flash_chunk;
+        const int max_g_cap = (target_capacity + flash_chunk - 1) / flash_chunk;
+        const int g_chunks = std::min(max_g_cap, ((raw_g_chunks + 7) / 8) * 8);
         const int s_chunks = (std::min(pos + width, window + 15) + flash_chunk - 1) / flash_chunk;
         const int gslot = (width == 1) ? 0 : (width == 5) ? 1 : (width == 8) ? 2 : -1;
         if (gslot >= 0 && (projection == Projection::leaders || projection == Projection::shortlist)) {
@@ -2177,9 +2262,15 @@ public:
                             r[k]->rotation.data(), r[k]->keys.data() + kv_base, r[k]->vals.data() + kv_base,
                             r[k]->d_pos.data(), sliding, r[k]->error.data());
                         const int ch = sliding ? s_chunks : g_chunks;
-                        flash_tiles_tp_dyn<<<dim3(width, ch, 1), 32, 0, s>>>(
-                            r[k]->q.data(), r[k]->keys.data() + kv_base, r[k]->vals.data() + kv_base,
-                            r[k]->attention.data(), r[k]->d_pos.data(), width, attn_stride, sliding);
+                        if (!sliding && width > 1) {
+                            flash_tiles_tp_dyn_shared<<<dim3(1, ch, 1), 32 * width, 0, s>>>(
+                                r[k]->q.data(), r[k]->keys.data() + kv_base, r[k]->vals.data() + kv_base,
+                                r[k]->attention.data(), r[k]->d_pos.data(), width, attn_stride);
+                        } else {
+                            flash_tiles_tp_dyn<<<dim3(width, ch, 1), 32, 0, s>>>(
+                                r[k]->q.data(), r[k]->keys.data() + kv_base, r[k]->vals.data() + kv_base,
+                                r[k]->attention.data(), r[k]->d_pos.data(), width, attn_stride, sliding);
+                        }
                         if (!sliding && g_chunks > dim) {
                             flash_merge_long_tp_dyn<<<dim3(tp_heads, width), flash_threads, 0, s>>>(
                                 r[k]->attention.data(), r[k]->context.data(), r[k]->d_pos.data(), width, attn_stride);

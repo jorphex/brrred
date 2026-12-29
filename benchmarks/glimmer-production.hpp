@@ -854,10 +854,10 @@ void serve_concurrent(int fd,int max_reply,Target &target,Draft &draft,Check che
                 // HIP-graphed Batched Multi-Slot DFlash2!
                 // Proposes W draft tokens per slot (W <= 16/B -> 8 for B=2, 5 for B=3, 4 for B=4),
                 // verifies all B*W tokens in ONE HIP-graphed TP=2 forward pass, and injects accepted taps per slot!
-                // Empirically optimal draft width per batch size:
-                // B=2 -> W=4 (N=8, 1 weight read), B=3 -> W=5 (N=15), B=4 -> W=2 (N=8, 1 weight read).
+                // 16-token INT8 WMMA (muse::project) verifies up to N=16 in ONE weight read:
+                // B=2 -> W=8 (N=16), B=3 -> W=5 (N=15), B=4 -> W=4 (N=16)!
                 const int B_act=int(dflash_slots.size());
-                int W=(B_act==3)?5:(8/B_act);
+                int W=16/B_act;
                 bool all_greedy=true;
                 for(int s:dflash_slots) {
                     const auto &sl=slots[s];

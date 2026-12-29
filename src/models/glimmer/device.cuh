@@ -15,46 +15,54 @@ static __device__ inline int dot4(uint32_t a,uint32_t b) {
     return __builtin_amdgcn_sudot4(false,a,true,b,0,false);
 }
 struct Slice {Quad pair[2]; uint32_t lo[2],hi[2]; float d;};
-static __device__ inline void accumulate(const Tile &w,int row,const Slice &x,int lane,float &sum,float &offset) {
-    const Quad header=w.header[row], q=w.data[row][lane];
-    const uint32_t a=header.word[1], b=header.word[2], c=header.word[3];
-    const uint32_t scales[2]={a&0x3f3f3f3fu,(c&0x0f0f0f0fu)|((a>>2)&0x30303030u)};
-    const uint32_t m0=b&0x3f3f3f3fu, m1=((c>>4)&0x0f0f0f0fu)|((b>>2)&0x30303030u);
-    // Split each signed 32-element activation sum into two bytes. The low
-    // byte is unsigned, so use the unsigned operand for that dot.
-    int correction=dot4(x.lo[0],m0)+dot4(x.lo[1],m1)+256*(dot4(m0,x.hi[0])+dot4(m1,x.hi[1]));
-    int total=0;
-    #pragma unroll
-    for(int i=0;i<4;++i) {
-        const uint32_t s=scales[i/2]>>(16*(i%2));
-        const auto &v=x.pair[i/2].word;
-        // Each signed dot is bounded by 4*15*128, and scales use six bits.
-        total+=__mul24(int(s&63),dot4(q.word[i]&0x0f0f0f0fu,v[2*(i%2)]));
-        total+=__mul24(int((s>>8)&63),dot4((q.word[i]>>4)&0x0f0f0f0fu,v[2*(i%2)+1]));
-    }
-    _Float16 d[2];
-    __builtin_memcpy(d,header.word,4);
-    sum+=float(d[0])*x.d*total;
-    offset-=float(d[1])*x.d*correction;
-}
 template<int N, typename OutT = float>
 static __device__ __forceinline__ void dot_rows(const Tile *weights,const Activation *input,OutT *out,int blocks,int width,unsigned group,unsigned stride) {
-    const int row=group*16+threadIdx.x/8,lane=threadIdx.x%8;
+    const int row=group*16+threadIdx.x/8, r16=row%16, lane=threadIdx.x%8;
     float sum[N]{}, result[N]{};
     for(int i=0;i<blocks;++i) {
         const Tile &w=weights[group*blocks+i];
-        Slice tile[N];
+        // Hoist weight header/data load & scale/minima unpack ONCE across all N tokens!
+        const Quad header=w.header[r16], q=w.data[r16][lane];
+        const uint32_t a=header.word[1], b=header.word[2], c=header.word[3];
+        const uint32_t scales[2]={a&0x3f3f3f3fu,(c&0x0f0f0f0fu)|((a>>2)&0x30303030u)};
+        const uint32_t m0=b&0x3f3f3f3fu, m1=((c>>4)&0x0f0f0f0fu)|((b>>2)&0x30303030u);
+        _Float16 d[2];
+        __builtin_memcpy(d,header.word,4);
+        const float d0=float(d[0]), d1=float(d[1]);
+
+        Quad pair[N][2];
+        float xd[N];
         #pragma unroll
         for(int j=0;j<N;++j) {
             const int t=min(int(N==8?blockIdx.x:blockIdx.y)*N+j,width-1);
             const auto &x=input[t*blocks+i];
-            tile[j]={{x.lane[lane][0],x.lane[lane][1]},{x.lo[0],x.lo[1]},{x.hi[0],x.hi[1]},x.d};
+            pair[j][0]=x.lane[lane][0];
+            pair[j][1]=x.lane[lane][1];
+            xd[j]=x.d;
         }
         // Keep the wide loads together. Interleaving each row with its dot serializes them.
         if constexpr(N>=7) __builtin_amdgcn_sched_barrier(0);
         #pragma unroll
         for(int j=0;j<N;++j) {
-            accumulate(w,row%16,tile[j],lane,sum[j],result[j]);
+            int total=0;
+            #pragma unroll
+            for(int k=0;k<4;++k) {
+                const uint32_t s=scales[k/2]>>(16*(k%2));
+                const auto &v=pair[j][k/2].word;
+                total+=__mul24(int(s&63),dot4(q.word[k]&0x0f0f0f0fu,v[2*(k%2)]));
+                total+=__mul24(int((s>>8)&63),dot4((q.word[k]>>4)&0x0f0f0f0fu,v[2*(k%2)+1]));
+            }
+            sum[j]+=d0*xd[j]*total;
+        }
+        // Only lane 0 uses result[j], so only lane 0 loads lo/hi and computes correction (-32 VGPRs at N=8)!
+        if(!lane) {
+            #pragma unroll
+            for(int j=0;j<N;++j) {
+                const int t=min(int(N==8?blockIdx.x:blockIdx.y)*N+j,width-1);
+                const auto &x=input[t*blocks+i];
+                const int correction=dot4(x.lo[0],m0)+dot4(x.lo[1],m1)+256*(dot4(m0,x.hi[0])+dot4(m1,x.hi[1]));
+                result[j]-=d1*xd[j]*correction;
+            }
         }
     }
     #pragma unroll

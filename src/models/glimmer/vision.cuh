@@ -145,96 +145,122 @@ static __global__ void vis_gather_rows(const float *__restrict__ src, const int 
     for (int i = tid; i < dim; i += 256) d[i] = s[i];
 }
 
-// Fast wave-per-output-row Q4_1 GEMM: Y[M, N] = X[M, K] * W_q4_1[N, K]^T + bias[N] (optional residual add).
-// Each block computes 1 output row n across 4 tokens (or 1 token per wave, 4 waves/block = 128 threads).
-static __global__ void vis_gemm_q4_1(
+using VisFloat8 = float __attribute__((ext_vector_type(8)));
+using VisHalf8  = _Float16 __attribute__((ext_vector_type(8)));
+
+static __global__ void vis_dequant_q4_1_f16(
+    const VisionQ4_1 *__restrict__ W, _Float16 *__restrict__ dst, size_t n_blk) {
+    const size_t blk = size_t(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (blk >= n_blk) return;
+    const int lane = threadIdx.x & 31;
+    const VisionQ4_1 &b = W[blk];
+    const float d = vis_f16_to_f32(b.d);
+    const float m = vis_f16_to_f32(b.m);
+    const uint8_t q = (lane < 16) ? (b.qs[lane] & 0x0Fu) : (b.qs[lane - 16] >> 4);
+    dst[blk * 32 + lane] = _Float16(fmaf(d, float(q), m));
+}
+
+static __global__ void vis_dequant_q8_0_f16(
+    const VisionQ8_0 *__restrict__ W, _Float16 *__restrict__ dst, size_t n_blk) {
+    const size_t blk = size_t(blockIdx.x) * 8 + (threadIdx.x >> 5);
+    if (blk >= n_blk) return;
+    const int lane = threadIdx.x & 31;
+    const VisionQ8_0 &b = W[blk];
+    const float d = vis_f16_to_f32(b.d);
+    dst[blk * 32 + lane] = _Float16(d * float(b.qs[lane]));
+}
+
+static __global__ void vis_dequant_bf16_f16(
+    const uint16_t *__restrict__ W, _Float16 *__restrict__ dst, size_t n) {
+    const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (i < n) dst[i] = _Float16(vis_bf16_to_f32(W[i]));
+}
+
+// Tiled RDNA4 FP16 WMMA GEMM: Y[M, N] = X[M, K] * W_f16[N, K]^T + bias[N] (64 N x 64 M / block, K_tile=32).
+// Grid: (ceil(N/64), ceil(M/64)), block: 128 threads.
+static __global__ void vis_gemm_wmma_f16(
     const float *__restrict__ X,
-    const VisionQ4_1 *__restrict__ W,
+    const _Float16 *__restrict__ W,
     const float *__restrict__ bias,
     float *__restrict__ Y,
     int M, int N, int K, bool add_res, bool apply_gelu) {
-    const int n = blockIdx.x;
-    const int m = blockIdx.y * 4 + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    if (m >= M) return;
-    const int n_blk = K >> 5;
-    const float *xr = X + size_t(m) * K;
-    const VisionQ4_1 *wr = W + size_t(n) * n_blk;
-    float acc = 0.0f;
-    for (int b = lane; b < n_blk; b += 32) {
-        const VisionQ4_1 &blk = wr[b];
-        const float d = vis_f16_to_f32(blk.d);
-        const float mn = vis_f16_to_f32(blk.m);
-        const float *xb = xr + (b << 5);
-        float s0 = 0.0f, s1 = 0.0f;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int r = lane & 15;
+    const int half = (lane >> 4) * 8;
+    const int bn = blockIdx.x * 64;
+    const int bm = blockIdx.y * 64;
+    if (bn >= N || bm >= M) return;
+
+    __shared__ _Float16 sW[64][32]; // 4 KB
+    __shared__ _Float16 sX[64][32]; // 4 KB
+    VisFloat8 acc0{}, acc1{}, acc2{}, acc3{};
+    const int col = (tid & 3) * 8;
+    const int row0 = tid >> 2; // 0..31
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint8_t q = blk.qs[j];
-            s0 = fmaf(xb[j], float(q & 0x0F), s0);
-            s1 = fmaf(xb[j + 16], float(q >> 4), s1);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int wr = row0 + pass * 32;
+            const int gn = bn + wr;
+            VisHalf8 wh{};
+            if (gn < N) __builtin_memcpy(&wh, W + size_t(gn) * K + k0 + col, 16);
+            __builtin_memcpy(&sW[wr][col], &wh, 16);
         }
-        float xsum = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 32; ++j) xsum += xb[j];
-        acc = fmaf(d, s0 + s1, fmaf(mn, xsum, acc));
-    }
-    for (int off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
-    if (lane == 0) {
-        float v = acc + (bias ? bias[n] : 0.0f);
-        if (apply_gelu) v = vis_gelu(v);
-        if (add_res) Y[size_t(m) * N + n] += v;
-        else Y[size_t(m) * N + n] = v;
-    }
-}
+        for (int pass = 0; pass < 2; ++pass) {
+            const int xr = row0 + pass * 32;
+            const int gm = bm + xr;
+            VisHalf8 xh{};
+            if (gm < M) {
+                VisFloat8 xf;
+                __builtin_memcpy(&xf, X + size_t(gm) * K + k0 + col, sizeof(VisFloat8));
+                xh = __builtin_convertvector(xf, VisHalf8);
+            }
+            __builtin_memcpy(&sX[xr][col], &xh, 16);
+        }
+        __syncthreads();
 
-static __global__ void vis_gemm_q8_0(
-    const float *__restrict__ X,
-    const VisionQ8_0 *__restrict__ W,
-    const float *__restrict__ bias,
-    float *__restrict__ Y,
-    int M, int N, int K, bool add_res) {
-    const int n = blockIdx.x;
-    const int m = blockIdx.y * 4 + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    if (m >= M) return;
-    const int n_blk = K >> 5;
-    const float *xr = X + size_t(m) * K;
-    const VisionQ8_0 *wr = W + size_t(n) * n_blk;
-    float acc = 0.0f;
-    for (int b = lane; b < n_blk; b += 32) {
-        const VisionQ8_0 &blk = wr[b];
-        const float d = vis_f16_to_f32(blk.d);
-        const float *xb = xr + (b << 5);
-        float s = 0.0f;
+        const int wr = wave * 16 + r;
 #pragma unroll
-        for (int j = 0; j < 32; ++j) s = fmaf(xb[j], float(blk.qs[j]), s);
-        acc = fmaf(d, s, acc);
+        for (int sub = 0; sub < 2; ++sub) {
+            const int kc = sub * 16 + half;
+            VisHalf8 wh, xh0, xh1, xh2, xh3;
+            __builtin_memcpy(&wh, &sW[wr][kc], 16);
+            __builtin_memcpy(&xh0, &sX[r][kc], 16);
+            __builtin_memcpy(&xh1, &sX[16 + r][kc], 16);
+            __builtin_memcpy(&xh2, &sX[32 + r][kc], 16);
+            __builtin_memcpy(&xh3, &sX[48 + r][kc], 16);
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh0, acc0);
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh1, acc1);
+            acc2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh2, acc2);
+            acc3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh3, acc3);
+        }
+        __syncthreads();
     }
-    for (int off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
-    if (lane == 0) {
-        float v = acc + (bias ? bias[n] : 0.0f);
-        if (add_res) Y[size_t(m) * N + n] += v;
-        else Y[size_t(m) * N + n] = v;
-    }
-}
 
-static __global__ void vis_gemm_bf16(
-    const float *__restrict__ X,
-    const uint16_t *__restrict__ W,
-    float *__restrict__ Y,
-    int M, int N, int K, bool apply_gelu) {
-    const int n = blockIdx.x;
-    const int m = blockIdx.y * 4 + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    if (m >= M) return;
-    const float *xr = X + size_t(m) * K;
-    const uint16_t *wr = W + size_t(n) * K;
-    float acc = 0.0f;
-    for (int k = lane; k < K; k += 32)
-        acc = fmaf(xr[k], vis_bf16_to_f32(wr[k]), acc);
-    for (int off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
-    if (lane == 0) {
-        Y[size_t(m) * N + n] = apply_gelu ? vis_gelu(acc) : acc;
+    const int n0 = bn + wave * 16 + half;
+    VisFloat8 accs[4] = {acc0, acc1, acc2, acc3};
+    float bvals[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) bvals[i] = (bias && n0 + i < N) ? bias[n0 + i] : 0.0f;
+
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+        const int gm = bm + mt * 16 + r;
+        if (gm < M) {
+            float *yr = Y + size_t(gm) * N + n0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if (n0 + i < N) {
+                    float v = accs[mt][i] + bvals[i];
+                    if (apply_gelu) v = vis_gelu(v);
+                    if (add_res) yr[i] += v;
+                    else yr[i] = v;
+                }
+            }
+        }
     }
 }
 
@@ -265,51 +291,163 @@ static __global__ void vis_rope_2d(
     }
 }
 
-// Bidirectional segmented attention (head_dim=96, 16 heads) over [seg_start .. seg_end).
-// One wave (32 threads) per (query_pos, head); each lane holds 3 dims (3 * 32 = 96).
-static __global__ void vis_attention_seg(
+// Tiled RDNA4 FP16 WMMA bidirectional segmented flash attention (head_dim=96 = 6x16, 16 heads).
+// 64 queries/block (4 waves x 16 queries) sharing 16-key K/V tiles in LDS (18.5 KB).
+// Grid: (ceil(N_p/64), 16), block: 128 threads.
+static __global__ void vis_attention_seg_wmma(
     const float *__restrict__ Q,
     const float *__restrict__ K,
     const float *__restrict__ V,
     float *__restrict__ O,
-    const int *__restrict__ seg_of_q, // [N_p] -> window index
-    const int *__restrict__ cu_segs,  // [num_segs + 1]
+    const int *__restrict__ seg_of_q,
+    const int *__restrict__ cu_segs,
     int N_p) {
-    const int q = blockIdx.x;
+    const int q0 = blockIdx.x * 64;
     const int h = blockIdx.y;
-    const int lane = threadIdx.x; // 0..31
-    if (q >= N_p) return;
-    const int seg = seg_of_q[q];
-    const int start = cu_segs[seg];
-    const int end = cu_segs[seg + 1];
-    const float scale = 0.10206207261596575f; // 1 / sqrt(96)
-    const size_t qbase = size_t(q) * 1536 + h * 96;
-    const float q0 = Q[qbase + lane];
-    const float q1 = Q[qbase + lane + 32];
-    const float q2 = Q[qbase + lane + 64];
+    if (q0 >= N_p) return;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int r = lane & 15;
+    const int half = (lane >> 4) * 8;
 
-    float m_max = -INFINITY;
-    float l_sum = 0.0f;
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    __shared__ _Float16 sQ[4][16][96];  // 12 KB
+    __shared__ _Float16 sK[16][104];    // 3.25 KB
+    __shared__ _Float16 sV[16][104];    // 3.25 KB
+    __shared__ int blk_start_s;
+    __shared__ int blk_end_s;
 
-    for (int k = start; k < end; ++k) {
-        const size_t kbase = size_t(k) * 1536 + h * 96;
-        float dot = q0 * K[kbase + lane] + q1 * K[kbase + lane + 32] + q2 * K[kbase + lane + 64];
-        for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
-        const float sc = dot * scale;
-        const float next_m = fmaxf(m_max, sc);
-        const float alpha = __expf(m_max - next_m);
-        const float w = __expf(sc - next_m);
-        m_max = next_m;
-        l_sum = l_sum * alpha + w;
-        a0 = a0 * alpha + w * V[kbase + lane];
-        a1 = a1 * alpha + w * V[kbase + lane + 32];
-        a2 = a2 * alpha + w * V[kbase + lane + 64];
+    if (tid == 0) { blk_start_s = N_p; blk_end_s = 0; }
+    __syncthreads();
+
+    const int q_idx = q0 + wave * 16 + r;
+    const bool q_ok = (q_idx < N_p);
+    int my_start = 0, my_end = 0;
+    if (q_ok) {
+        const int seg = seg_of_q[q_idx];
+        my_start = cu_segs[seg];
+        my_end = cu_segs[seg + 1];
+        if (half == 0) {
+            atomicMin(&blk_start_s, my_start);
+            atomicMax(&blk_end_s, my_end);
+        }
     }
-    const float inv = 1.0f / l_sum;
-    O[qbase + lane]      = a0 * inv;
-    O[qbase + lane + 32] = a1 * inv;
-    O[qbase + lane + 64] = a2 * inv;
+
+    // Load sQ[4][16][96]: 128 threads x 6 passes x 8 floats = 6144 floats!
+    {
+        const int w = tid >> 5;
+        const int qr = (tid & 31) >> 1; // 0..15
+        const int c0 = (tid & 1) * 48;  // 0 or 48
+        const int gq = q0 + w * 16 + qr;
+#pragma unroll
+        for (int p = 0; p < 6; ++p) {
+            VisHalf8 qh{};
+            if (gq < N_p) {
+                VisFloat8 qf;
+                __builtin_memcpy(&qf, Q + size_t(gq) * 1536 + h * 96 + c0 + p * 8, sizeof(VisFloat8));
+                qh = __builtin_convertvector(qf, VisHalf8);
+            }
+            __builtin_memcpy(&sQ[w][qr][c0 + p * 8], &qh, 16);
+        }
+    }
+    __syncthreads();
+
+    const int blk_start = blk_start_s;
+    const int blk_end = blk_end_s;
+    const float scale = 0.10206207261596575f; // 1 / sqrt(96)
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    VisFloat8 acc[6] = {};
+
+    for (int k0 = blk_start; k0 < blk_end; k0 += 16) {
+        // Cooperatively load sK[16][96] and sV[16][96]: 128 threads x 12 floats (1.5x Float8 -> 12 threads/row? 128/16=8 threads/row x 12 floats!)
+        {
+            const int kr = tid >> 3;         // 0..15
+            const int kt = tid & 7;          // 0..7 -> 12 floats each (96 / 8 = 12)
+            const int gk = k0 + kr;
+            const int kc = kt * 12;
+            if (gk < blk_end) {
+                const float *kp = K + size_t(gk) * 1536 + h * 96 + kc;
+                const float *vp = V + size_t(gk) * 1536 + h * 96 + kc;
+#pragma unroll
+                for (int i = 0; i < 12; ++i) {
+                    sK[kr][kc + i] = _Float16(kp[i]);
+                    sV[kr][kc + i] = _Float16(vp[i]);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 12; ++i) {
+                    sK[kr][kc + i] = _Float16(0.0f);
+                    sV[kr][kc + i] = _Float16(0.0f);
+                }
+            }
+        }
+        __syncthreads();
+
+        // Q @ K^T (6 WMMA ops over head_dim=96)
+        VisFloat8 s_acc{};
+#pragma unroll
+        for (int c = 0; c < 6; ++c) {
+            const int dc = c * 16 + half;
+            VisHalf8 kh, qh;
+            __builtin_memcpy(&kh, &sK[r][dc], 16);
+            __builtin_memcpy(&qh, &sQ[wave][r][dc], 16);
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kh, qh, s_acc);
+        }
+
+        // Online softmax with exact per-query segment mask
+        float sc[8];
+        float tmax = -1e30f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int kj = k0 + half + i;
+            if (!q_ok || kj < my_start || kj >= my_end) {
+                sc[i] = -1e30f;
+            } else {
+                sc[i] = s_acc[i] * scale;
+                tmax = fmaxf(tmax, sc[i]);
+            }
+        }
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 16, 32));
+        const float next_m = fmaxf(m_max, tmax);
+        const float alpha = (m_max > -1e20f) ? __expf(m_max - next_m) : 0.0f;
+        l_sum *= alpha;
+        m_max = next_m;
+#pragma unroll
+        for (int c = 0; c < 6; ++c) acc[c] *= alpha;
+
+        VisHalf8 ph;
+        float row_l = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float w = (sc[i] > -1e20f) ? __expf(sc[i] - next_m) : 0.0f;
+            ph[i] = _Float16(w);
+            row_l += w;
+        }
+        row_l += __shfl_xor(row_l, 16, 32);
+        l_sum += row_l;
+
+        // O += P @ V (6 WMMA ops over head_dim=96)
+#pragma unroll
+        for (int c = 0; c < 6; ++c) {
+            const int d_col = c * 16 + r;
+            VisHalf8 vh;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) vh[i] = sV[half + i][d_col];
+            acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vh, ph, acc[c]);
+        }
+        __syncthreads();
+    }
+
+    if (q_ok && l_sum > 0.0f) {
+        const float inv = 1.0f / l_sum;
+        float *out = O + size_t(q_idx) * 1536 + h * 96 + half;
+#pragma unroll
+        for (int c = 0; c < 6; ++c) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) out[c * 16 + i] = acc[c][i] * inv;
+        }
+    }
 }
 
 // Channel-major 2x2 pixel shuffle: [H_p, W_p, 1536] -> [H_p/2 * W_p/2, 6144]
@@ -355,9 +493,14 @@ class GlimmerVision {
     std::unique_ptr<Buffer<float>> d_h0, d_h1, d_norm, d_q, d_k, d_v, d_o, d_ffn, d_shuf, d_mm0, d_mm1;
     std::unique_ptr<Buffer<float>> d_cos, d_sin;
     std::unique_ptr<Buffer<int>> d_win_idx, d_rev_idx, d_seg_win, d_cu_win, d_seg_full, d_cu_full;
+    std::unique_ptr<Buffer<_Float16>> d_w_f16; // 54.5 MiB reusable FP16 scratch for WMMA GEMMs
     int cap_patches = 0;
 
     void ensure_scratch(int N_p) {
+        if (!d_w_f16) {
+            check(hipSetDevice(0));
+            d_w_f16 = std::make_unique<Buffer<_Float16>>(size_t(6656) * 4096);
+        }
         if (N_p <= cap_patches) return;
         check(hipSetDevice(0));
         cap_patches = N_p;
@@ -576,25 +719,45 @@ public:
         vis_layernorm<<<N_p, 256, 0, stream_>>>(d_h0->data(), pre_w->data(), pre_b->data(), d_h1->data(), 1536, 1e-5f);
         vis_gather_rows<<<N_p, 256, 0, stream_>>>(d_h1->data(), d_win_idx->data(), d_h0->data(), 1536);
 
-        // 3. 50 ViT blocks
-        const int g_m = (N_p + 3) / 4;
+        // 3. 50 ViT blocks (tiled RDNA4 FP16 WMMA GEMM + WMMA Flash Attention!)
+        auto gemm_q4_1 = [&](const float *X, const VisionQ4_1 *W, const float *bias, float *Y,
+                             int M, int N, int K, bool add_res, bool apply_gelu) {
+            const size_t n_blk = size_t(N) * (K >> 5);
+            vis_dequant_q4_1_f16<<<(n_blk + 7) / 8, 256, 0, stream_>>>(W, d_w_f16->data(), n_blk);
+            vis_gemm_wmma_f16<<<dim3((N + 63) / 64, (M + 63) / 64), 128, 0, stream_>>>(
+                X, d_w_f16->data(), bias, Y, M, N, K, add_res, apply_gelu);
+        };
+        auto gemm_q8_0 = [&](const float *X, const VisionQ8_0 *W, const float *bias, float *Y,
+                             int M, int N, int K, bool add_res) {
+            const size_t n_blk = size_t(N) * (K >> 5);
+            vis_dequant_q8_0_f16<<<(n_blk + 7) / 8, 256, 0, stream_>>>(W, d_w_f16->data(), n_blk);
+            vis_gemm_wmma_f16<<<dim3((N + 63) / 64, (M + 63) / 64), 128, 0, stream_>>>(
+                X, d_w_f16->data(), bias, Y, M, N, K, add_res, false);
+        };
+        auto gemm_bf16 = [&](const float *X, const uint16_t *W, float *Y, int M, int N, int K, bool apply_gelu) {
+            const size_t n = size_t(N) * K;
+            vis_dequant_bf16_f16<<<(n + 255) / 256, 256, 0, stream_>>>(W, d_w_f16->data(), n);
+            vis_gemm_wmma_f16<<<dim3((N + 63) / 64, (M + 63) / 64), 128, 0, stream_>>>(
+                X, d_w_f16->data(), nullptr, Y, M, N, K, false, apply_gelu);
+        };
+
         for (int i = 0; i < 50; ++i) {
             const auto &blk = blocks[i];
             const bool full = (i % 4 == 3) || (i == 49);
             vis_layernorm<<<N_p, 256, 0, stream_>>>(d_h0->data(), blk.ln1_w->data(), blk.ln1_b->data(), d_norm->data(), 1536, 1e-5f);
-            vis_gemm_q4_1<<<dim3(1536, g_m), 128, 0, stream_>>>(d_norm->data(), blk.q_w->data(), blk.q_b->data(), d_q->data(), N_p, 1536, 1536, false, false);
-            vis_gemm_q4_1<<<dim3(1536, g_m), 128, 0, stream_>>>(d_norm->data(), blk.k_w->data(), blk.k_b->data(), d_k->data(), N_p, 1536, 1536, false, false);
-            vis_gemm_q8_0<<<dim3(1536, g_m), 128, 0, stream_>>>(d_norm->data(), blk.v_w->data(), blk.v_b->data(), d_v->data(), N_p, 1536, 1536, false);
+            gemm_q4_1(d_norm->data(), blk.q_w->data(), blk.q_b->data(), d_q->data(), N_p, 1536, 1536, false, false);
+            gemm_q4_1(d_norm->data(), blk.k_w->data(), blk.k_b->data(), d_k->data(), N_p, 1536, 1536, false, false);
+            gemm_q8_0(d_norm->data(), blk.v_w->data(), blk.v_b->data(), d_v->data(), N_p, 1536, 1536, false);
             vis_rope_2d<<<dim3(N_p, 16), 48, 0, stream_>>>(d_q->data(), d_k->data(), d_cos->data(), d_sin->data(), N_p);
-            vis_attention_seg<<<dim3(N_p, 16), 32, 0, stream_>>>(
+            vis_attention_seg_wmma<<<dim3((N_p + 63) / 64, 16), 128, 0, stream_>>>(
                 d_q->data(), d_k->data(), d_v->data(), d_o->data(),
                 full ? d_seg_full->data() : d_seg_win->data(),
                 full ? d_cu_full->data() : d_cu_win->data(), N_p);
-            vis_gemm_q4_1<<<dim3(1536, g_m), 128, 0, stream_>>>(d_o->data(), blk.o_w->data(), blk.o_b->data(), d_h0->data(), N_p, 1536, 1536, true, false);
+            gemm_q4_1(d_o->data(), blk.o_w->data(), blk.o_b->data(), d_h0->data(), N_p, 1536, 1536, true, false);
 
             vis_layernorm<<<N_p, 256, 0, stream_>>>(d_h0->data(), blk.ln2_w->data(), blk.ln2_b->data(), d_norm->data(), 1536, 1e-5f);
-            vis_gemm_q4_1<<<dim3(8960, g_m), 128, 0, stream_>>>(d_norm->data(), blk.up_w->data(), blk.up_b->data(), d_ffn->data(), N_p, 8960, 1536, false, true);
-            vis_gemm_q8_0<<<dim3(1536, g_m), 128, 0, stream_>>>(d_ffn->data(), blk.down_w->data(), blk.down_b->data(), d_h0->data(), N_p, 1536, 8960, true);
+            gemm_q4_1(d_norm->data(), blk.up_w->data(), blk.up_b->data(), d_ffn->data(), N_p, 8960, 1536, false, true);
+            gemm_q8_0(d_ffn->data(), blk.down_w->data(), blk.down_b->data(), d_h0->data(), N_p, 1536, 8960, true);
         }
 
         // 4. Reverse window order + post_ln + channel-major 2x2 pixel shuffle
@@ -603,11 +766,10 @@ public:
         vis_pixel_shuffle_2x2<<<N_vis, 256, 0, stream_>>>(d_h0->data(), d_shuf->data(), H_p, W_p);
 
         // 5. 3-layer BF16 MLP projector: mm.0 (6144->4096, GELU) -> mm.1 (4096->4096, GELU) -> mm.2 (4096->6656)
-        const int g_v = (N_vis + 3) / 4;
         auto out = std::make_unique<Buffer<float>>(size_t(N_vis) * 6656);
-        vis_gemm_bf16<<<dim3(4096, g_v), 128, 0, stream_>>>(d_shuf->data(), mm0_w->data(), d_mm0->data(), N_vis, 4096, 6144, true);
-        vis_gemm_bf16<<<dim3(4096, g_v), 128, 0, stream_>>>(d_mm0->data(), mm1_w->data(), d_mm1->data(), N_vis, 4096, 4096, true);
-        vis_gemm_bf16<<<dim3(6656, g_v), 128, 0, stream_>>>(d_mm1->data(), mm2_w->data(), out->data(), N_vis, 6656, 4096, false);
+        gemm_bf16(d_shuf->data(), mm0_w->data(), d_mm0->data(), N_vis, 4096, 6144, true);
+        gemm_bf16(d_mm0->data(), mm1_w->data(), d_mm1->data(), N_vis, 4096, 4096, true);
+        gemm_bf16(d_mm1->data(), mm2_w->data(), out->data(), N_vis, 6656, 4096, false);
         check(hipStreamSynchronize(stream_));
         return out;
     }

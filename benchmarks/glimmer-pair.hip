@@ -164,17 +164,17 @@ static __global__ void apply_gate_pack_half_kernel(const float *__restrict__ ctx
 }
 
 void pack_half(hipStream_t stream,const float *input,_Float16 *packed,int blocks,int width,int *error) {
-    require(width==64 || width==128,"Glimmer half pack");
+    require(width==16 || width==32 || width==64 || width==128,"Glimmer half pack");
     pack_half_kernel<<<dim3(blocks,width/16),dim3(8,16),0,stream>>>(input,packed,error);
 }
 
 void activate_pack_half(hipStream_t stream,const float *gate,const float *up,_Float16 *packed,int blocks,int width,int *error) {
-    require(width==64 || width==128,"Glimmer half activate pack");
+    require(width==16 || width==32 || width==64 || width==128,"Glimmer half activate pack");
     activate_pack_half_kernel<<<dim3(blocks,width/16),dim3(8,16),0,stream>>>(gate,up,packed,error);
 }
 
 void apply_gate_pack_half(hipStream_t stream,const float *ctx,const float *gate,const double *powers,_Float16 *packed,int blocks,int width,int *error) {
-    require(width==64 || width==128,"Glimmer half gate pack");
+    require(width==16 || width==32 || width==64 || width==128,"Glimmer half gate pack");
     apply_gate_pack_half_kernel<<<dim3(blocks,width/16),dim3(8,16),0,stream>>>(ctx,gate,powers,packed,error);
 }
 
@@ -272,18 +272,19 @@ static __device__ __forceinline__ void project_half_body(const Tile *__restrict_
         }
     }
     // Reuse the same 16 KiB of LDS after all waves finish reading the first chunk.
+    constexpr int step=Tiles<4 ? Tiles : 4;
     __shared__ float partial[4][4][8][32];
 #pragma unroll
-    for(int chunk=0;chunk<cols*Tiles;chunk+=4) {
+    for(int chunk=0;chunk<cols*Tiles;chunk+=step) {
         const int c=chunk/Tiles,first=chunk%Tiles;
         if(chunk) __syncthreads();
 #pragma unroll
-        for(int t=0;t<4;++t)
+        for(int t=0;t<step;++t)
 #pragma unroll
             for(int i=0;i<8;++i) partial[t][wave][i][lane]=acc[c][first+t][i];
         __syncthreads();
 #pragma unroll
-        for(int t=0;t<4;++t)
+        for(int t=0;t<step;++t)
 #pragma unroll
             for(int k=0;k<2;++k) {
                 const int i=wave+4*k;
@@ -334,25 +335,31 @@ static __global__ __launch_bounds__(128) void project_half_qkvg_kernel(
 }
 
 void project_half(hipStream_t stream,int groups,const Tile *w,const _Float16 *packed,float *out,int blocks,int width) {
-    require(width==64 || width==128,"Glimmer half projection");
+    require(width==16 || width==32 || width==64 || width==128,"Glimmer half projection");
     require(width!=128 || groups%2==0,"Glimmer paired output groups");
     if(width==128) project_half_kernel<8><<<groups/2,dim3(32,4),0,stream>>>(w,packed,out,blocks);
-    else project_half_kernel<4><<<groups,dim3(32,4),0,stream>>>(w,packed,out,blocks);
+    else if(width==64) project_half_kernel<4><<<groups,dim3(32,4),0,stream>>>(w,packed,out,blocks);
+    else if(width==32) project_half_kernel<2><<<groups,dim3(32,4),0,stream>>>(w,packed,out,blocks);
+    else project_half_kernel<1><<<groups,dim3(32,4),0,stream>>>(w,packed,out,blocks);
 }
 
 void project_half_pair(hipStream_t stream,const Tile *w0,float *o0,int g0,
                        const Tile *w1,float *o1,int g1,const _Float16 *packed,int blocks,int width) {
-    require(width==64 || width==128,"Glimmer half pair projection");
+    require(width==16 || width==32 || width==64 || width==128,"Glimmer half pair projection");
     if(width==128) project_half_pair_kernel<8><<<(g0+g1)/2,dim3(32,4),0,stream>>>(w0,o0,g0,w1,o1,g1,packed,blocks);
-    else project_half_pair_kernel<4><<<g0+g1,dim3(32,4),0,stream>>>(w0,o0,g0,w1,o1,g1,packed,blocks);
+    else if(width==64) project_half_pair_kernel<4><<<g0+g1,dim3(32,4),0,stream>>>(w0,o0,g0,w1,o1,g1,packed,blocks);
+    else if(width==32) project_half_pair_kernel<2><<<g0+g1,dim3(32,4),0,stream>>>(w0,o0,g0,w1,o1,g1,packed,blocks);
+    else project_half_pair_kernel<1><<<g0+g1,dim3(32,4),0,stream>>>(w0,o0,g0,w1,o1,g1,packed,blocks);
 }
 
 void project_half_qkvg(hipStream_t stream,const Tile *wq,float *oq,int gq,
                        const Tile *wk,float *ok,int gk,const Tile *wv,float *ov,int gv,
                        const Tile *wg,float *og,int gg,const _Float16 *packed,int blocks,int width) {
-    require(width==64 || width==128,"Glimmer half qkvg projection");
+    require(width==16 || width==32 || width==64 || width==128,"Glimmer half qkvg projection");
     if(width==128) project_half_qkvg_kernel<8><<<(gq+gk+gv+gg)/2,dim3(32,4),0,stream>>>(wq,oq,gq,wk,ok,gk,wv,ov,gv,wg,og,gg,packed,blocks);
-    else project_half_qkvg_kernel<4><<<gq+gk+gv+gg,dim3(32,4),0,stream>>>(wq,oq,gq,wk,ok,gk,wv,ov,gv,wg,og,gg,packed,blocks);
+    else if(width==64) project_half_qkvg_kernel<4><<<gq+gk+gv+gg,dim3(32,4),0,stream>>>(wq,oq,gq,wk,ok,gk,wv,ov,gv,wg,og,gg,packed,blocks);
+    else if(width==32) project_half_qkvg_kernel<2><<<gq+gk+gv+gg,dim3(32,4),0,stream>>>(wq,oq,gq,wk,ok,gk,wv,ov,gv,wg,og,gg,packed,blocks);
+    else project_half_qkvg_kernel<1><<<gq+gk+gv+gg,dim3(32,4),0,stream>>>(wq,oq,gq,wk,ok,gk,wv,ov,gv,wg,og,gg,packed,blocks);
 }
 #endif
 } // namespace muse

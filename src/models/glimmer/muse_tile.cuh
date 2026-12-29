@@ -86,16 +86,17 @@ MUSE_FN Vec mma(Bytes a,Bytes b,Vec acc={}) {
         Signed,__builtin_bit_cast(Pair,a),false,__builtin_bit_cast(Pair,b),acc,false);
 }
 
-template<bool FF>
+template<bool FF, typename OutT = float>
 static __global__ __launch_bounds__(256) void project(const Tile *__restrict__ weights,
                                                        const Activation *__restrict__ input,
-                                                       float *__restrict__ output,int blocks) {
+                                                       OutT *__restrict__ output,int blocks,int width=block_size) {
     const int lane=threadIdx.x,wave=threadIdx.y,r=lane%16,half=lane/16;
+    const int tr=r<width ? r : width-1;
     float sums[8]{},offset[8]{};
 #pragma unroll 1
     for(int block=0;block<blocks;++block) {
         const Tile &w=weights[blockIdx.x*blocks+block];
-        const Activation *x=input+(FF ? strips*block : r*blocks+block);
+        const Activation *x=input+(FF ? strips*block : tr*blocks+block);
         const Quad a_pair=FF ? strip(x,2*wave+half,r) : Quad{};
         const float scale=FF ? __builtin_bit_cast(float,scale_bits(x,r)) : x->d;
         const Factors f=factors(w.header[r]);
@@ -129,7 +130,8 @@ static __global__ __launch_bounds__(256) void project(const Tile *__restrict__ w
     for(int i=0;i<8;++i)
         shared.sums[wave][i][lane]=wave==0 ? offset[i]+sums[i] : sums[i];
     __syncthreads();
-    output[address(blockIdx.x,gridDim.x,lane,wave)]=shared.reduce(lane,wave);
+    if(token(lane,wave)<width)
+        output[address(blockIdx.x,gridDim.x,lane,wave)]=OutT(shared.reduce(lane,wave));
 }
 
 #ifdef ENGINE_GLIMMER_LONG
