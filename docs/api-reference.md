@@ -42,7 +42,7 @@ The HTTP server exposes nine routes.
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `model` | string | Required unless `--any-model` | Must match the configured model ID unless `--any-model` is set. |
-| `messages` | array | Required | Objects with `role` (`system`, `developer`, `user`, `assistant`, or `tool`) and `content`. Assistant messages also accept `reasoning_content` and `tool_calls`. When Glimmer is started with `--mmproj`, `user` and `tool` messages also accept OpenAI multimodal content arrays with `image_url` / `image` / `input_image` parts (base64 data URLs, HTTP(S) URLs, or local paths). |
+| `messages` | array | Required | Objects with `role` (`system`, `developer`, `user`, `assistant`, or `tool`) and `content`. Assistant messages also accept `reasoning_content` and `tool_calls`. When Glimmer is started with `--mmproj` or when serving HY4.1, `user` and `tool` messages also accept OpenAI multimodal content arrays with `image_url` / `image` / `input_image` parts (base64 data URLs, HTTP(S) URLs, or local paths). |
 | `max_completion_tokens` | integer | Server limit | Maximum generated tokens. `max_tokens` is accepted as an alias. |
 | `temperature` | number | `1` | `0` for greedy decoding, or `0.01` to `2`. |
 | `top_p` | number | `0.95` | Nucleus probability from `0.001` to `1`. |
@@ -85,15 +85,15 @@ Run `python3 -B -m src.serve <family> <model> [flags]`.
 | `--supervisor PATH` | All | Custom supervisor executable. Defaults to `src/supervisor.py`. |
 | `--draft PATH` | All | Path to the matching MTP (`nemochonk`) or DFlash2 (`glimmer`, `swift`) GGUF file. |
 | `--mmproj PATH` | Glimmer (TP=2) | Path to `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` for native HIP vision (`image_url`). Requires 2 `--gpus` and `--max-concurrent > 1`. |
-| `--lora PATH` | NemoChonk | Path to a GGUF v3 LoRA adapter file (`F16` or `F32`, applied at runtime on both TP=3 and PP=3). |
-| `--lora-scale FLOAT` | NemoChonk | Multiplier applied on top of `adapter.lora.alpha / rank`. Default is `1.0`. |
+| `--lora PATH` | NemoChonk, Glimmer (TP=2) | Path to a GGUF v3 LoRA adapter file (`F16` or `F32`, applied at runtime). NemoChonk also accepts comma-separated paths for multi-LoRA stacking. |
+| `--lora-scale FLOAT` | NemoChonk, Glimmer (TP=2) | Multiplier applied on top of `adapter.lora.alpha / rank` (or comma-separated per-adapter scales on NemoChonk). Default is `1.0`. |
 | `--serve-production` | All | Enables 262,144-token production serving. Enabled by default when `--supervisor` is omitted. |
 | `--gpus BDF[,BDF...]` | All | Comma-separated PCI addresses, primary GPU first. Auto-discovered from `/sys/bus/pci/devices` when `--supervisor` is omitted. |
 | `--host ADDR` | All | TCP bind address. Default is `127.0.0.1`. |
 | `--port INT` | All | TCP listen port. Default is `8000`. |
 | `--warm` | Production | Pre-loads GPU weights on startup so `/ready` returns HTTP 200 automatically. |
 | `--queue-size INT` | All | Maximum queued requests beyond active slots. Default is `0`. |
-| `--max-concurrent INT` | Glimmer (TP=2) | Maximum concurrent active requests (`1` to `4`, default `1`). Enables multi-slot KV pool, batched multi-slot decode, and chunked-prefill interleaving. |
+| `--max-concurrent INT` | Glimmer (TP=2), HY4.1 | Maximum concurrent active requests (`1` to `4`, default `1`). Enables multi-slot KV pool, batched multi-slot decode + draft on Glimmer TP=2, and round-robin `SlotKvState` concurrency on HY4.1. |
 | `--max-output-tokens INT` | Production | Ceiling for generated tokens per request. Default is `16384`. |
 | `--checkpoint-step INT` | Glimmer, NemoChonk | Prompt checkpoint interval in tokens (`4096` or `8192`). Default is `0` (last anchor only). |
 | `--cache-slots INT` | Glimmer, NemoChonk | Number of cached conversation slots including the active slot. Default is `1`. |
