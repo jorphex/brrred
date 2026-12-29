@@ -1187,6 +1187,107 @@ public:
 
     void set_kv_pool_limit_gb(size_t gb) { kv_pool_limit_bytes_ = gb << 30; }
 
+    // Complete GPU+CPU snapshot of an active concurrent slot (for multi-slot round-robin scheduling).
+    struct SlotKvState {
+        std::vector<int32_t> history;
+        int pos = 0;
+        int swa_valid_from = 0;
+        int rope_delta = 0;
+        uint64_t img_sig = 0;
+        std::array<std::vector<uint8_t>, kLayers> kv_cache;
+        std::array<std::vector<float>, kLayers> kv_scales;
+        std::array<std::vector<uint16_t>, kLayers> idx_pool_k;
+        std::array<std::vector<float>, kLayers> idx_iv_ring;
+        std::array<std::vector<float>, kLayers> idx_ig_ring;
+        std::vector<SwaCheckpoint> swa_ckpts;
+        std::vector<float> h_prev;        // [kHidden]
+        std::vector<int32_t> dfly_top_g;  // [kDflyLayers * 511]
+        SamplingParams sampling;
+        std::unordered_map<int32_t, int> gen_counts;
+        std::mt19937_64 rng{42};
+        bool valid = false;
+    };
+
+    void save_slot_state(SlotKvState &st) {
+        st.history = history_;
+        st.pos = pos_;
+        st.swa_valid_from = swa_valid_from_;
+        st.rope_delta = rope_delta_;
+        st.img_sig = img_sig_;
+        st.swa_ckpts = live_swa_ckpts_;
+        st.sampling = sampling_;
+        st.gen_counts = gen_counts_;
+        st.rng = rng_;
+        auto &r0 = ranks_[0];
+        hip_check(hipSetDevice(0));
+        const int n_pools = pos_ >> 2;
+        for (int il = 0; il < kLayers; ++il) {
+            auto &L = r0.layers[il];
+            const int rows = L.is_swa ? std::min(pos_, L.cache_cap) : pos_;
+            st.kv_cache[il].resize(size_t(rows) * 576);
+            st.kv_scales[il].resize(size_t(rows) * 2);
+            if (rows > 0) {
+                hip_check(hipMemcpyAsync(st.kv_cache[il].data(), L.kv_cache.data(), st.kv_cache[il].size(), hipMemcpyDeviceToHost, r0.stream));
+                hip_check(hipMemcpyAsync(st.kv_scales[il].data(), L.kv_scales.data(), st.kv_scales[il].size() * 4, hipMemcpyDeviceToHost, r0.stream));
+            }
+            if (!L.is_swa) {
+                st.idx_pool_k[il].resize(size_t(n_pools) * 128);
+                st.idx_iv_ring[il].resize(16 * 128);
+                st.idx_ig_ring[il].resize(16 * 128);
+                if (n_pools > 0)
+                    hip_check(hipMemcpyAsync(st.idx_pool_k[il].data(), L.idx_pool_k.data(), size_t(n_pools) * 128 * 2, hipMemcpyDeviceToHost, r0.stream));
+                hip_check(hipMemcpyAsync(st.idx_iv_ring[il].data(), L.idx_iv_ring.data(), 16 * 128 * 4, hipMemcpyDeviceToHost, r0.stream));
+                hip_check(hipMemcpyAsync(st.idx_ig_ring[il].data(), L.idx_ig_ring.data(), 16 * 128 * 4, hipMemcpyDeviceToHost, r0.stream));
+            }
+        }
+        if (has_dfly_) {
+            st.h_prev.resize(kHidden);
+            st.dfly_top_g.resize(size_t(kDflyLayers) * 511);
+            hip_check(hipMemcpyAsync(st.h_prev.data(), r0.h_prev.data(), kHidden * sizeof(float), hipMemcpyDeviceToHost, r0.stream));
+            hip_check(hipMemcpyAsync(st.dfly_top_g.data(), r0.dfly_top_g.data(), st.dfly_top_g.size() * 4, hipMemcpyDeviceToHost, r0.stream));
+        }
+        hip_check(hipStreamSynchronize(r0.stream));
+        st.valid = true;
+    }
+
+    void restore_slot_state(const SlotKvState &st) {
+        history_ = st.history;
+        pos_ = st.pos;
+        swa_valid_from_ = st.swa_valid_from;
+        rope_delta_ = st.rope_delta;
+        img_sig_ = st.img_sig;
+        live_swa_ckpts_ = st.swa_ckpts;
+        sampling_ = st.sampling;
+        gen_counts_ = st.gen_counts;
+        rng_ = st.rng;
+        const int n_pools = pos_ >> 2;
+        for (int r = 0; r < 3; ++r) {
+            auto &rk = ranks_[r];
+            hip_check(hipSetDevice(r));
+            hip_check(hipMemcpyAsync(rk.d_rope_delta.data(), &rope_delta_, 4, hipMemcpyHostToDevice, rk.stream));
+            for (int il = 0; il < kLayers; ++il) {
+                auto &L = rk.layers[il];
+                if (!st.kv_cache[il].empty()) {
+                    hip_check(hipMemcpyAsync(L.kv_cache.data(), st.kv_cache[il].data(), st.kv_cache[il].size(), hipMemcpyHostToDevice, rk.stream));
+                    hip_check(hipMemcpyAsync(L.kv_scales.data(), st.kv_scales[il].data(), st.kv_scales[il].size() * 4, hipMemcpyHostToDevice, rk.stream));
+                }
+                if (!L.is_swa) {
+                    if (n_pools > 0)
+                        hip_check(hipMemcpyAsync(L.idx_pool_k.data(), st.idx_pool_k[il].data(), size_t(n_pools) * 128 * 2, hipMemcpyHostToDevice, rk.stream));
+                    hip_check(hipMemcpyAsync(L.idx_iv_ring.data(), st.idx_iv_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, rk.stream));
+                    hip_check(hipMemcpyAsync(L.idx_ig_ring.data(), st.idx_ig_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, rk.stream));
+                }
+            }
+            if (has_dfly_) {
+                if (r == 0 && !st.h_prev.empty())
+                    hip_check(hipMemcpyAsync(rk.h_prev.data(), st.h_prev.data(), kHidden * sizeof(float), hipMemcpyHostToDevice, rk.stream));
+                if (!st.dfly_top_g.empty())
+                    hip_check(hipMemcpyAsync(rk.dfly_top_g.data(), st.dfly_top_g.data(), st.dfly_top_g.size() * 4, hipMemcpyHostToDevice, rk.stream));
+            }
+        }
+        sync_all();
+    }
+
     // Save current GPU-0 KV + DSA pools into host-RAM LRU cache (identical across all 3 GPUs!).
     // Replaces any existing snapshot that is a strict prefix of this conversation (prevents self-eviction across tool rounds!).
     void save_kv_snapshot(uint64_t img_sig = 0) {

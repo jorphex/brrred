@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextlib import asynccontextmanager, closing, contextmanager
 from io import StringIO
+import queue
 import os
 from pathlib import Path
 import re
@@ -93,21 +94,27 @@ def _tokens(stream, family, request, *, session_request=None, cached=None):
 
 
 class _Hy41Resident:
-    """Resident 3-GPU native HY4.1 Flash MXFP4 + DFly 2.1 subprocess."""
+    """Resident 3-GPU native HY4.1 Flash MXFP4 + DFly 2.1 subprocess (single-slot or multi-slot)."""
 
-    def __init__(self, binary: Path, model_dir: Path, *, max_ctx: int = 131072, spec_k: int = 5, cache_ram_gb: int = 4):
+    def __init__(self, binary: Path, model_dir: Path, *, max_ctx: int = 262144, spec_k: int = 5,
+                 cache_ram_gb: int = 4, max_concurrent: int = 1):
         self.binary = binary
         self.model_dir = model_dir
         self.max_ctx = max_ctx
         self.spec_k = spec_k
         self.cache_ram_gb = cache_ram_gb or 4
+        self.max_concurrent = max_concurrent
         self.lock = threading.Lock()
+        self.stdin_lock = threading.Lock()
         self.proc = None
         self.ready = False
         self.closed = False
         self._last_cached = 0
         self._last_pp = 0.0
         self._last_tg = 0.0
+        self._next_id = 0
+        self._queues: dict[int, queue.Queue] = {}
+        self._demux: threading.Thread | None = None
 
     def _ensure_started(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -119,9 +126,12 @@ class _Hy41Resident:
         env["HSA_USE_SVM"] = "0"
         env["GPU_MAX_HW_QUEUES"] = "1"
         env["HSA_USERPTR_FOR_PAGED_MEM"] = "0"
+        cmd = [str(self.binary), str(self.model_dir), "--ctx", str(self.max_ctx),
+               "--spec-k", str(self.spec_k), "--cache-ram-gb", str(self.cache_ram_gb), "--serve"]
+        if self.max_concurrent > 1:
+            cmd.extend(["--max-concurrent", str(self.max_concurrent)])
         self.proc = subprocess.Popen(
-            [str(self.binary), str(self.model_dir), "--ctx", str(self.max_ctx),
-             "--spec-k", str(self.spec_k), "--cache-ram-gb", str(self.cache_ram_gb), "--serve"],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -135,6 +145,38 @@ class _Hy41Resident:
             self.proc = None
             raise RuntimeError(f"HY4.1 worker failed to start: {line!r}")
         self.ready = True
+        if self.max_concurrent > 1:
+            self._demux = threading.Thread(target=self._demux_loop, daemon=True)
+            self._demux.start()
+
+    def _demux_loop(self):
+        proc = self.proc
+        try:
+            while proc is not None:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split(" ", 2)
+                if len(parts) < 2:
+                    continue
+                kind = parts[0]
+                try:
+                    rid = int(parts[1])
+                except ValueError:
+                    continue
+                payload = parts[2] if len(parts) > 2 else ""
+                with self.stdin_lock:
+                    q = self._queues.get(rid)
+                if q is not None:
+                    q.put((kind, payload))
+        finally:
+            with self.stdin_lock:
+                for q in self._queues.values():
+                    q.put(("EOF", ""))
+                self._queues.clear()
 
     def status(self):
         alive = self.proc is not None and self.proc.poll() is None
@@ -169,7 +211,97 @@ class _Hy41Resident:
             except ProcessLookupError:
                 pass
 
+    def _tokens_concurrent(self, request, cancel=None):
+        with self.stdin_lock:
+            self._ensure_started()
+            self._next_id += 1
+            rid = self._next_id
+            q: queue.Queue = queue.Queue()
+            self._queues[rid] = q
+        tmpdir = None
+        finished = False
+        try:
+            row = request.row
+            temp = float(row.get("temperature", 0.0))
+            top_p = float(row.get("top_p", 1.0))
+            top_k = int(row.get("top_k", 0))
+            min_p = float(row.get("min_p", 0.0))
+            pres = float(row.get("presence_penalty", 0.0))
+            freq = float(row.get("frequency_penalty", 0.0))
+            rep = float(row.get("repetition_penalty", 1.0))
+            seed = int(row.get("seed", 0))
+            n_lp = int(row.get("n_logprobs", 0))
+            img_lines = []
+            if request.images:
+                tmpdir = tempfile.TemporaryDirectory(prefix="hy41-img-")
+                for idx, (offset, gh, gw, rgb) in enumerate(request.images):
+                    p = Path(tmpdir.name) / f"img_{idx}.rgb"
+                    p.write_bytes(rgb)
+                    img_lines.append(f"IMG {rid} {offset} {gh} {gw} {p}\n")
+            ids_str = ",".join(str(i) for i in request.ids)
+            with self.stdin_lock:
+                self.proc.stdin.write(
+                    f"SAMPLE {rid} {temp:.6g} {top_p:.6g} {top_k} {min_p:.6g} "
+                    f"{pres:.6g} {freq:.6g} {rep:.6g} {seed} {n_lp}\n"
+                )
+                for iline in img_lines:
+                    self.proc.stdin.write(iline)
+                self.proc.stdin.write(f"REQ {rid} {request.limit} {self.spec_k} {ids_str}\n")
+                self.proc.stdin.flush()
+
+            cancel_sent = False
+            while True:
+                if cancel is not None and cancel.is_set() and not cancel_sent:
+                    cancel_sent = True
+                    with self.stdin_lock:
+                        if self.proc is not None and self.proc.poll() is None:
+                            self.proc.stdin.write(f"CANCEL {rid}\n")
+                            self.proc.stdin.flush()
+                try:
+                    kind, payload = q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if kind == "TOK":
+                    if cancel is None or not cancel.is_set():
+                        parts = payload.split()
+                        tid = int(parts[0])
+                        if len(parts) >= 2:
+                            lps = [(tid, float(parts[1]))]
+                            if len(parts) >= 3:
+                                for pair in parts[2].split(","):
+                                    aid, alp = pair.split(":")
+                                    lps.append((int(aid), float(alp)))
+                            yield (tid, lps)
+                        else:
+                            yield tid
+                elif kind == "DONE":
+                    self._parse_done("DONE " + payload)
+                    finished = True
+                    break
+                elif kind == "ERR":
+                    finished = True
+                    raise RuntimeError(f"HY4.1 worker error: {payload}")
+                elif kind == "EOF":
+                    finished = True
+                    raise RuntimeError("HY4.1 worker terminated unexpectedly")
+        finally:
+            if not finished:
+                with self.stdin_lock:
+                    if self.proc is not None and self.proc.poll() is None:
+                        try:
+                            self.proc.stdin.write(f"CANCEL {rid}\n")
+                            self.proc.stdin.flush()
+                        except OSError:
+                            pass
+            with self.stdin_lock:
+                self._queues.pop(rid, None)
+            if tmpdir is not None:
+                tmpdir.cleanup()
+
     def tokens(self, request, cancel=None):
+        if self.max_concurrent > 1:
+            yield from self._tokens_concurrent(request, cancel)
+            return
         with self.lock:
             self._ensure_started()
             tmpdir = None
@@ -444,8 +576,8 @@ class SupervisedModel(ChatModel):
         check(family not in ("nemochonk", "hy41") or production, f"{family} requires production mode")
         check(type(max_concurrent) is int and 1 <= max_concurrent <= 4,
               "max_concurrent must be an integer in 1..4")
-        check(max_concurrent == 1 or (production and family == "glimmer"),
-              "--max-concurrent > 1 requires Glimmer production mode")
+        check(max_concurrent == 1 or (production and family in ("glimmer", "hy41")),
+              "--max-concurrent > 1 requires Glimmer or HY4.1 production mode")
         check(mmproj is None or (production and family == "glimmer" and max_concurrent > 1),
               "--mmproj requires Glimmer production mode with --max-concurrent > 1")
         glimmer_concurrent = production and family == "glimmer" and max_concurrent > 1
@@ -553,7 +685,8 @@ class SupervisedModel(ChatModel):
             self.max_request_bytes = 16 << 20
         if production:
             if hy41_production:
-                self.session = _Hy41Resident(binary, model, max_ctx=131072, spec_k=depth, cache_ram_gb=cache_ram_gb or 4)
+                self.session = _Hy41Resident(binary, model, max_ctx=262144, spec_k=depth,
+                                             cache_ram_gb=cache_ram_gb or 4, max_concurrent=max_concurrent)
                 return
             from src.models.glimmer.client import Production
             self.command[1] = f"{family}-production"
@@ -793,8 +926,8 @@ def main(argv=None):
             lora_arg = lora_paths[0].absolute()
     if args.queue_size < 0:
         parser.error("--queue-size must be nonnegative")
-    if args.max_concurrent > 1 and not (args.serve_production and args.family == "glimmer"):
-        parser.error("--max-concurrent > 1 requires Glimmer --serve-production")
+    if args.max_concurrent > 1 and not (args.serve_production and args.family in ("glimmer", "hy41")):
+        parser.error("--max-concurrent > 1 requires Glimmer or HY4.1 --serve-production")
     if args.mmproj is not None:
         if not (args.serve_production and args.family == "glimmer" and args.max_concurrent > 1):
             parser.error("--mmproj requires Glimmer --serve-production with --max-concurrent > 1")

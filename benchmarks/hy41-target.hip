@@ -1,13 +1,19 @@
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "models/hy41/tp_engine.hpp"
@@ -24,6 +30,7 @@ int main(int argc, char **argv) try {
     }
     std::string model_dir = argv[1];
     int max_ctx = 131072;
+    int max_concurrent = 1;
     int gen_n = 32;
     int bench_pp = 0;
     bool use_spec = false;
@@ -52,6 +59,8 @@ int main(int argc, char **argv) try {
             conf_thresh = float(std::atof(argv[++i]));
         } else if (a == "--cache-ram-gb" && i + 1 < argc) {
             cache_ram_gb = size_t(std::max(0, std::atoi(argv[++i])));
+        } else if (a == "--max-concurrent" && i + 1 < argc) {
+            max_concurrent = std::max(1, std::min(4, std::atoi(argv[++i])));
         } else if (a == "--serve") {
             serve_mode = true;
             use_spec = true;
@@ -132,6 +141,297 @@ int main(int argc, char **argv) try {
             for (size_t i = 0; i < need; i += 17) { h ^= buf[i]; h *= 1099511628211ULL; }
             return h ^ uint64_t(gh * 100003 + gw);
         };
+        if (max_concurrent > 1) {
+            // Multi-slot tagged concurrent protocol:
+            //   SAMPLE <id> <temp> <top_p> <top_k> <min_p> <pres> <freq> <rep> <seed> [n_logprobs]
+            //   IMG <id> <offset> <gh> <gw> <rgb_path>
+            //   REQ <id> <max_tokens> <spec_k> <id0>,<id1>,...
+            //   CANCEL <id>
+            //   QUIT
+            // Responses:
+            //   TOK <id> <tok_id> [lp [alt:lp,...]]
+            //   DONE <id> <prompt_tokens> <cached_tokens> <gen_tokens> <stop|cancel|length> <pp_tok_s> <tg_tok_s>
+            //   ERR <id> <msg>
+            struct QueuedReq {
+                int64_t id = 0;
+                int req_max = 1024;
+                int req_k = 5;
+                engine::hy41::SamplingParams sp{};
+                std::vector<PendingImg> imgs;
+                std::vector<int32_t> ids;
+            };
+            struct ActiveSlot {
+                int64_t id = 0;
+                int n_p = 0;
+                int cached = 0;
+                int emitted = 0;
+                int limit = 0;
+                int eff_k = 0;
+                int req_n_lp = 0;
+                int32_t cur_tok = 0;
+                uint64_t img_sig = 0;
+                double pp_tps = 0.0;
+                Clock::time_point t_tg0;
+                bool cancelled = false;
+                engine::hy41::Hy41Engine::SlotKvState kv;
+            };
+
+            std::mutex mu;
+            std::condition_variable cv;
+            std::deque<QueuedReq> req_q;
+            std::unordered_set<int64_t> cancel_set;
+            bool quit_req = false;
+
+            std::thread reader([&]() {
+                std::unordered_map<int64_t, engine::hy41::SamplingParams> pending_sp;
+                std::unordered_map<int64_t, std::vector<PendingImg>> pending_im;
+                std::string ln;
+                while (std::getline(std::cin, ln)) {
+                    if (ln == "QUIT") break;
+                    if (ln.rfind("SAMPLE ", 0) == 0) {
+                        std::istringstream iss(ln.substr(7));
+                        int64_t id = 0;
+                        engine::hy41::SamplingParams sp{};
+                        if (iss >> id >> sp.temperature >> sp.top_p >> sp.top_k >> sp.min_p
+                                >> sp.presence_penalty >> sp.frequency_penalty >> sp.repetition_penalty >> sp.seed) {
+                            if (!(iss >> sp.n_logprobs)) sp.n_logprobs = 0;
+                            pending_sp[id] = sp;
+                            pending_im.erase(id);
+                        }
+                    } else if (ln.rfind("IMG ", 0) == 0) {
+                        std::istringstream iss(ln.substr(4));
+                        int64_t id = 0;
+                        PendingImg pi{};
+                        if ((iss >> id >> pi.offset >> pi.gh >> pi.gw) && std::getline(iss >> std::ws, pi.path) && !pi.path.empty()) {
+                            pending_im[id].push_back(std::move(pi));
+                        }
+                    } else if (ln.rfind("CANCEL ", 0) == 0) {
+                        int64_t id = std::atoll(ln.c_str() + 7);
+                        std::lock_guard<std::mutex> lk(mu);
+                        cancel_set.insert(id);
+                        cv.notify_one();
+                    } else if (ln.rfind("REQ ", 0) == 0) {
+                        std::istringstream iss(ln.substr(4));
+                        QueuedReq qr{};
+                        std::string ids_str;
+                        if (iss >> qr.id >> qr.req_max >> qr.req_k >> ids_str) {
+                            auto sit = pending_sp.find(qr.id);
+                            if (sit != pending_sp.end()) { qr.sp = sit->second; pending_sp.erase(sit); }
+                            auto iit = pending_im.find(qr.id);
+                            if (iit != pending_im.end()) { qr.imgs = std::move(iit->second); pending_im.erase(iit); }
+                            std::stringstream ss(ids_str);
+                            std::string tok;
+                            while (std::getline(ss, tok, ','))
+                                if (!tok.empty()) qr.ids.push_back(std::atoi(tok.c_str()));
+                            std::lock_guard<std::mutex> lk(mu);
+                            req_q.push_back(std::move(qr));
+                            cv.notify_one();
+                        }
+                    }
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                quit_req = true;
+                cv.notify_one();
+            });
+
+            auto emit_tok_id = [&](int64_t id, int n_lp, int32_t t) {
+                if (n_lp > 0 && !eng.last_logprobs().empty()) {
+                    const auto &lps = eng.last_logprobs();
+                    std::printf("TOK %lld %d %.6f", (long long)id, t, lps[0].second);
+                    if (lps.size() > 1) {
+                        std::printf(" ");
+                        for (size_t i = 1; i < lps.size(); ++i)
+                            std::printf("%s%d:%.6f", i > 1 ? "," : "", lps[i].first, lps[i].second);
+                    }
+                    std::printf("\n");
+                } else {
+                    std::printf("TOK %lld %d\n", (long long)id, t);
+                }
+            };
+
+            std::vector<ActiveSlot> active;
+            int64_t resident_id = -1;
+            size_t rr_idx = 0;
+
+            auto save_resident_if_any = [&]() {
+                if (resident_id < 0) return;
+                for (auto &s : active) {
+                    if (s.id == resident_id) {
+                        eng.save_slot_state(s.kv);
+                        break;
+                    }
+                }
+                resident_id = -1;
+            };
+
+            while (true) {
+                // Pull cancellations & admit new requests up to max_concurrent
+                std::deque<QueuedReq> incoming;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    if (active.empty() && req_q.empty() && !quit_req) {
+                        cv.wait(lk, [&]() { return !req_q.empty() || quit_req || !cancel_set.empty(); });
+                    }
+                    if (!cancel_set.empty()) {
+                        for (auto &s : active)
+                            if (cancel_set.count(s.id)) s.cancelled = true;
+                        for (auto it = req_q.begin(); it != req_q.end(); ) {
+                            if (cancel_set.count(it->id)) {
+                                std::printf("DONE %lld %d 0 0 cancel 0.0 0.0\n", (long long)it->id, int(it->ids.size()));
+                                std::fflush(stdout);
+                                it = req_q.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        cancel_set.clear();
+                    }
+                    while (int(active.size() + incoming.size()) < max_concurrent && !req_q.empty()) {
+                        incoming.push_back(std::move(req_q.front()));
+                        req_q.pop_front();
+                    }
+                    if (active.empty() && incoming.empty() && quit_req) break;
+                }
+
+                // Prefill newly admitted requests
+                for (auto &qr : incoming) {
+                    const int n_p = int(qr.ids.size());
+                    if (n_p == 0 || n_p >= max_ctx) {
+                        std::printf("ERR %lld prompt length out of bounds\n", (long long)qr.id);
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    save_resident_if_any();
+                    eng.set_sampling(qr.sp);
+                    const auto t_pp0 = Clock::now();
+                    int cached = 0;
+                    int32_t first_tok = -1;
+                    uint64_t sig = 0;
+                    try {
+                        if (qr.imgs.empty()) {
+                            cached = eng.reuse_prefix(qr.ids.data(), n_p);
+                            first_tok = eng.prefill(qr.ids.data() + cached, n_p - cached, true);
+                        } else {
+                            std::vector<std::vector<uint8_t>> rgbs(qr.imgs.size());
+                            for (size_t i = 0; i < qr.imgs.size(); ++i)
+                                sig ^= read_rgb_hash(qr.imgs[i].path, qr.imgs[i].gh, qr.imgs[i].gw, rgbs[i]) + 0x9e3779b97f4a7c15ULL + (sig << 6) + (sig >> 2);
+                            cached = eng.reuse_prefix(qr.ids.data(), n_p, sig);
+                            std::vector<engine::hy41::ImageInput> enc_imgs;
+                            enc_imgs.reserve(qr.imgs.size());
+                            for (size_t i = 0; i < qr.imgs.size(); ++i) {
+                                const auto &pi = qr.imgs[i];
+                                const int count = (pi.gh >> 1) * ((pi.gw >> 1) + 1);
+                                engine::hy41::ImageInput img;
+                                img.offset = pi.offset; img.gh = pi.gh; img.gw = pi.gw;
+                                if (pi.offset + count <= cached) img.embeds.assign(size_t(count) * 3072, 0.0f);
+                                else img.embeds = eng.encode_image(rgbs[i].data(), pi.gh, pi.gw);
+                                enc_imgs.push_back(std::move(img));
+                            }
+                            first_tok = eng.prefill_with_images(qr.ids.data(), n_p, cached, enc_imgs, true);
+                        }
+                    } catch (const std::exception &e) {
+                        std::printf("ERR %lld %s\n", (long long)qr.id, e.what());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    const double pp_s = std::chrono::duration<double>(Clock::now() - t_pp0).count();
+                    const double pp_tps = (pp_s > 0.0) ? double(n_p - cached) / pp_s : 0.0;
+                    emit_tok_id(qr.id, qr.sp.n_logprobs, first_tok);
+                    std::fflush(stdout);
+                    const int limit = std::min(qr.req_max, max_ctx - n_p);
+                    if (first_tok == 120025 || limit <= 1) {
+                        eng.save_kv_snapshot(sig);
+                        const char *why = (first_tok == 120025) ? "stop" : "length";
+                        std::printf("DONE %lld %d %d 1 %s %.1f 0.0\n", (long long)qr.id, n_p, cached, why, pp_tps);
+                        std::fflush(stdout);
+                        resident_id = -1;
+                    } else {
+                        ActiveSlot slot{};
+                        slot.id = qr.id;
+                        slot.n_p = n_p;
+                        slot.cached = cached;
+                        slot.emitted = 1;
+                        slot.limit = limit;
+                        slot.eff_k = (qr.sp.n_logprobs > 0) ? 0 : qr.req_k;
+                        slot.req_n_lp = qr.sp.n_logprobs;
+                        slot.cur_tok = first_tok;
+                        slot.img_sig = sig;
+                        slot.pp_tps = pp_tps;
+                        slot.t_tg0 = Clock::now();
+                        active.push_back(std::move(slot));
+                        resident_id = qr.id;
+                    }
+                }
+                if (active.empty()) continue;
+
+                rr_idx %= active.size();
+                auto &slot = active[rr_idx];
+                if (slot.cancelled) {
+                    const double tg_s = std::chrono::duration<double>(Clock::now() - slot.t_tg0).count();
+                    const double tg_tps = (tg_s > 0.0 && slot.emitted > 1) ? double(slot.emitted - 1) / tg_s : 0.0;
+                    std::printf("DONE %lld %d %d %d cancel %.1f %.1f\n",
+                                (long long)slot.id, slot.n_p, slot.cached, slot.emitted, slot.pp_tps, tg_tps);
+                    std::fflush(stdout);
+                    if (resident_id == slot.id) resident_id = -1;
+                    active.erase(active.begin() + ptrdiff_t(rr_idx));
+                    continue;
+                }
+                if (resident_id != slot.id) {
+                    save_resident_if_any();
+                    eng.restore_slot_state(slot.kv);
+                    resident_id = slot.id;
+                }
+
+                // Single active slot: 1 step/iter (zero swap overhead!). Multi-slot: 8 spec steps (~35-40 tok) quantum!
+                const int quantum = (active.size() == 1) ? 1 : (slot.eff_k > 0 ? 8 : 24);
+                bool hit_stop = false;
+                for (int q = 0; q < quantum && !hit_stop && !slot.cancelled && slot.emitted < slot.limit; ++q) {
+                    if (slot.eff_k > 0 && eng.has_dfly() && eng.pos() + slot.eff_k + 1 <= max_ctx) {
+                        std::vector<int32_t> step_toks;
+                        slot.cur_tok = eng.speculative_step(slot.cur_tok, step_toks, slot.eff_k, conf_thresh);
+                        for (int32_t t : step_toks) {
+                            emit_tok_id(slot.id, slot.req_n_lp, t);
+                            ++slot.emitted;
+                            if (t == 120025) { hit_stop = true; break; }
+                            if (slot.emitted >= slot.limit) break;
+                        }
+                        std::fflush(stdout);
+                    } else {
+                        slot.cur_tok = eng.forward_tile(&slot.cur_tok, 1, true);
+                        emit_tok_id(slot.id, slot.req_n_lp, slot.cur_tok);
+                        std::fflush(stdout);
+                        ++slot.emitted;
+                        if (slot.cur_tok == 120025) hit_stop = true;
+                    }
+                    // Check for mid-quantum cancel
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (cancel_set.count(slot.id)) {
+                            slot.cancelled = true;
+                            cancel_set.erase(slot.id);
+                        }
+                    }
+                }
+
+                if (hit_stop || slot.cancelled || slot.emitted >= slot.limit) {
+                    const double tg_s = std::chrono::duration<double>(Clock::now() - slot.t_tg0).count();
+                    const double tg_tps = (tg_s > 0.0 && slot.emitted > 1) ? double(slot.emitted - 1) / tg_s : 0.0;
+                    if (!slot.cancelled) eng.save_kv_snapshot(slot.img_sig);
+                    const char *why = hit_stop ? "stop" : (slot.cancelled ? "cancel" : "length");
+                    std::printf("DONE %lld %d %d %d %s %.1f %.1f\n",
+                                (long long)slot.id, slot.n_p, slot.cached, slot.emitted, why, slot.pp_tps, tg_tps);
+                    std::fflush(stdout);
+                    resident_id = -1;
+                    active.erase(active.begin() + ptrdiff_t(rr_idx));
+                } else {
+                    if (active.size() > 1) {
+                        rr_idx = (rr_idx + 1) % active.size();
+                    }
+                }
+            }
+            if (reader.joinable()) reader.join();
+            return 0;
+        }
         while (std::getline(std::cin, line)) {
             if (line == "QUIT") break;
             if (line.rfind("SAMPLE ", 0) == 0) {

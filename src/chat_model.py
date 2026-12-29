@@ -245,7 +245,7 @@ def _options(body, *, lenient=False, allow_logprobs=False):
 class ChatModel:
     swift_context = 4096
     glimmer_context = CHAT_CONTEXT
-    hy41_context = 131072
+    hy41_context = 262144
     max_output_tokens = 128
     production = False
     has_vision = False
