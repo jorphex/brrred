@@ -274,41 +274,130 @@ public:
         }
     }
 
-    static void upload_full(const SafetensorsModel &sf, const std::string &name, int dev,
-                            hipStream_t st, void *dst, size_t nbytes) {
-        std::vector<uint8_t> tmp(nbytes);
-        sf.read_all(name, tmp.data(), nbytes);
-        hip_check(hipSetDevice(dev), "hipSetDevice");
-        hip_check(hipMemcpyAsync(dst, tmp.data(), nbytes, hipMemcpyHostToDevice, st), "upload_full");
-        hip_check(hipStreamSynchronize(st), "upload_full sync");
-    }
+    // Double-buffered pinned-host uploader: eliminates per-tensor malloc, bounce copy, and hipStreamSynchronize!
+    struct PinnedUploader {
+        static constexpr size_t kCap = 32ULL << 20; // 32 MiB x 2 per rank (192 MiB total host RAM)
+        int dev = 0;
+        hipStream_t st = nullptr;
+        uint8_t *buf[2] = {nullptr, nullptr};
+        hipEvent_t ev[2] = {nullptr, nullptr};
+        bool pending[2] = {false, false};
+        int cur = 0;
+        size_t pos = 0;
+        std::vector<uint8_t> scratch;
 
-    static void upload_slice(const SafetensorsModel &sf, const std::string &name,
-                             size_t byte_off, size_t nbytes, int dev, hipStream_t st, void *dst) {
-        std::vector<uint8_t> tmp(nbytes);
-        sf.read_slice(name, byte_off, nbytes, tmp.data());
-        hip_check(hipSetDevice(dev), "hipSetDevice");
-        hip_check(hipMemcpyAsync(dst, tmp.data(), nbytes, hipMemcpyHostToDevice, st), "upload_slice");
-        hip_check(hipStreamSynchronize(st), "upload_slice sync");
-    }
-
-    static void upload_col_slice(const SafetensorsModel &sf, const std::string &name,
-                                 size_t rows, size_t total_cols, size_t col_begin, size_t col_count,
-                                 size_t elem_bytes, int dev, hipStream_t st, void *dst) {
-        const size_t full_bytes = rows * total_cols * elem_bytes;
-        std::vector<uint8_t> full(full_bytes);
-        sf.read_all(name, full.data(), full_bytes);
-        std::vector<uint8_t> sub(rows * col_count * elem_bytes);
-        const size_t src_stride = total_cols * elem_bytes;
-        const size_t dst_stride = col_count * elem_bytes;
-        const size_t off = col_begin * elem_bytes;
-        for (size_t r = 0; r < rows; ++r) {
-            std::memcpy(sub.data() + r * dst_stride, full.data() + r * src_stride + off, dst_stride);
+        PinnedUploader(int device, hipStream_t stream) : dev(device), st(stream) {
+            hip_check(hipSetDevice(dev), "PinnedUploader setDevice");
+            for (int i = 0; i < 2; ++i) {
+                hip_check(hipHostMalloc(&buf[i], kCap, hipHostMallocDefault), "PinnedUploader hipHostMalloc");
+                hip_check(hipEventCreateWithFlags(&ev[i], hipEventDisableTiming), "PinnedUploader hipEventCreate");
+            }
         }
-        hip_check(hipSetDevice(dev), "hipSetDevice");
-        hip_check(hipMemcpyAsync(dst, sub.data(), sub.size(), hipMemcpyHostToDevice, st), "upload_col_slice");
-        hip_check(hipStreamSynchronize(st), "upload_col_slice sync");
-    }
+        ~PinnedUploader() {
+            (void)hipSetDevice(dev);
+            for (int i = 0; i < 2; ++i) {
+                if (ev[i]) (void)hipEventDestroy(ev[i]);
+                if (buf[i]) (void)hipHostFree(buf[i]);
+            }
+        }
+        PinnedUploader(const PinnedUploader &) = delete;
+        PinnedUploader &operator=(const PinnedUploader &) = delete;
+
+        void flush_slot() {
+            if (pos == 0) return;
+            hip_check(hipEventRecord(ev[cur], st), "PinnedUploader record");
+            pending[cur] = true;
+            cur ^= 1;
+            pos = 0;
+            if (pending[cur]) {
+                hip_check(hipEventSynchronize(ev[cur]), "PinnedUploader wait");
+                pending[cur] = false;
+            }
+        }
+
+        uint8_t *acquire(size_t nbytes) {
+            const size_t aligned = (nbytes + 255ULL) & ~255ULL;
+            if (pos + aligned > kCap) flush_slot();
+            uint8_t *p = buf[cur] + pos;
+            pos += aligned;
+            return p;
+        }
+
+        void upload_host(const void *src, void *dst, size_t nbytes) {
+            const uint8_t *sp = reinterpret_cast<const uint8_t *>(src);
+            uint8_t *dp = reinterpret_cast<uint8_t *>(dst);
+            while (nbytes > 0) {
+                if (nbytes <= kCap) {
+                    uint8_t *p = acquire(nbytes);
+                    std::memcpy(p, sp, nbytes);
+                    hip_check(hipMemcpyAsync(dp, p, nbytes, hipMemcpyHostToDevice, st), "PinnedUploader H2D");
+                    return;
+                }
+                flush_slot();
+                const size_t chunk = kCap;
+                std::memcpy(buf[cur], sp, chunk);
+                hip_check(hipMemcpyAsync(dp, buf[cur], chunk, hipMemcpyHostToDevice, st), "PinnedUploader H2D chunk");
+                pos = kCap;
+                sp += chunk; dp += chunk; nbytes -= chunk;
+            }
+        }
+
+        void upload_slice(const SafetensorsModel &sf, const std::string &name,
+                          size_t byte_off, size_t nbytes, void *dst) {
+            uint8_t *dp = reinterpret_cast<uint8_t *>(dst);
+            while (nbytes > 0) {
+                if (nbytes <= kCap) {
+                    uint8_t *p = acquire(nbytes);
+                    sf.read_slice(name, byte_off, nbytes, p);
+                    hip_check(hipMemcpyAsync(dp, p, nbytes, hipMemcpyHostToDevice, st), "PinnedUploader slice");
+                    return;
+                }
+                flush_slot();
+                const size_t chunk = kCap;
+                sf.read_slice(name, byte_off, chunk, buf[cur]);
+                hip_check(hipMemcpyAsync(dp, buf[cur], chunk, hipMemcpyHostToDevice, st), "PinnedUploader slice chunk");
+                pos = kCap;
+                byte_off += chunk; dp += chunk; nbytes -= chunk;
+            }
+        }
+
+        void upload_full(const SafetensorsModel &sf, const std::string &name, void *dst, size_t nbytes) {
+            upload_slice(sf, name, 0, nbytes, dst);
+        }
+
+        void upload_col_slice(const SafetensorsModel &sf, const std::string &name,
+                              size_t rows, size_t total_cols, size_t col_begin, size_t col_count,
+                              size_t elem_bytes, void *dst) {
+            const size_t full_bytes = rows * total_cols * elem_bytes;
+            if (scratch.size() < full_bytes) scratch.resize(full_bytes);
+            sf.read_all(name, scratch.data(), full_bytes);
+            const size_t src_stride = total_cols * elem_bytes;
+            const size_t dst_stride = col_count * elem_bytes;
+            const size_t off = col_begin * elem_bytes;
+            const size_t sub_bytes = rows * dst_stride;
+            if (sub_bytes <= kCap) {
+                uint8_t *p = acquire(sub_bytes);
+                for (size_t row = 0; row < rows; ++row)
+                    std::memcpy(p + row * dst_stride, scratch.data() + row * src_stride + off, dst_stride);
+                hip_check(hipMemcpyAsync(dst, p, sub_bytes, hipMemcpyHostToDevice, st), "PinnedUploader col_slice");
+            } else {
+                uint8_t *dp = reinterpret_cast<uint8_t *>(dst);
+                const size_t max_rows = std::max<size_t>(1, kCap / dst_stride);
+                for (size_t r0 = 0; r0 < rows; r0 += max_rows) {
+                    const size_t rc = std::min(max_rows, rows - r0);
+                    const size_t nb = rc * dst_stride;
+                    uint8_t *p = acquire(nb);
+                    for (size_t row = 0; row < rc; ++row)
+                        std::memcpy(p + row * dst_stride, scratch.data() + (r0 + row) * src_stride + off, dst_stride);
+                    hip_check(hipMemcpyAsync(dp + r0 * dst_stride, p, nb, hipMemcpyHostToDevice, st), "PinnedUploader col_slice chunk");
+                }
+            }
+        }
+
+        void finish() {
+            hip_check(hipStreamSynchronize(st), "PinnedUploader finish");
+        }
+    };
 
     bool has_dfly_ = false;
     uint32_t verify_bar_steps_[kDflyBlock + 1] = {};
@@ -618,7 +707,7 @@ public:
         }
         hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
         if (r != 0) {
-            hy41_copy_f32_peer<<<(T * 12288) / 256, 256, 0, st>>>(ranks_[0].x.data(), rk.x.data(), T * 12288);
+            hy41_copy_f32_peer<<<((T * 12288) / 4 + 255) / 256, 256, 0, st>>>(ranks_[0].x.data(), rk.x.data(), T * 12288);
         }
 
         // 2. 42 Layers
@@ -675,7 +764,7 @@ public:
                 launch_bf16(st, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false);
                 hy41_idx_q_rope<<<dim3(T, 16), 32, 0, st>>>(rk.idx_iq.data(), rk.d_pos.data(), rk.d_rope_delta.data());
                 launch_bf16(st, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false);
-                hy41_idx_score_pools<<<dim3((max_pools + 3) / 4, T), 128, 0, st>>>(
+                hy41_idx_score_pools<<<dim3(std::min((max_pools + 3) / 4, 256), T), 128, 0, st>>>(
                     rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.d_pos.data());
                 hy41_idx_top511<<<T, 256, 0, st>>>(rk.idx_scores.data(), rk.idx_top_g.data(), max_pools, rk.d_pos.data());
             }
@@ -783,7 +872,7 @@ public:
         }
         hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
         if (r != 0) {
-            hy41_copy_f32_peer<<<(B * kHidden) / 256, 256, 0, st>>>(ranks_[0].dfly_H.data(), rk.dfly_H.data(), B * kHidden);
+            hy41_copy_f32_peer<<<((B * kHidden) / 4 + 255) / 256, 256, 0, st>>>(ranks_[0].dfly_H.data(), rk.dfly_H.data(), B * kHidden);
         }
 
         // 2. 5 DFly 2.1 layers (TP=3 sharded MLA + dense SwiGLU MLP, reading target KV at {25,29,33,37,41}!)
@@ -858,9 +947,12 @@ public:
                     rk.dfly_conf.data(), j);
             }
             hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
-            // All 3 GPUs read ranks_[0].dfly_lc[128] (512 bytes) directly over BAR + score sharded out_proj!
+            // Copy 512B dfly_lc to local VRAM on GPUs 1-2 so 1,259 GEMV blocks hit local L2 instead of remote BAR!
+            if (r != 0) {
+                hy41_copy_f32_peer<<<1, 256, 0, st>>>(ranks_[0].dfly_lc.data(), rk.dfly_lc.data(), 128);
+            }
             hy41_gemv_mxfp4_k128_add<<<(kVocabCount[r] + 31) / 32, 128, 0, st>>>(
-                ranks_[0].dfly_lc.data(), rk.dfly_lc_o_p.data(), rk.dfly_lc_o_s.data(),
+                rk.dfly_lc.data(), rk.dfly_lc_o_p.data(), rk.dfly_lc_o_s.data(),
                 rk.dfly_base_logits.data() + size_t(j) * kVocabCount[r], rk.dfly_slot_logits.data(), kVocabCount[r]);
             hy41_argmax_local<<<1, 256, 0, st>>>(
                 rk.dfly_slot_logits.data(), kVocabCount[r], kVocabBegin[r], rk.dfly_arg_val.data(), rk.dfly_arg_idx.data());
@@ -1231,6 +1323,12 @@ public:
             hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &d_base, 4, hipMemcpyHostToDevice, rk.stream));
             hip_check(hipGraphLaunch(rk.dfly_exec, rk.stream));
         }
+        // Overlap anchor (t=0) Engram NVMe fetch on CPU while GPUs execute DFly 2.1!
+        uint16_t h_eng_anchor[4 * 16 * 96];
+        uint8_t h_eng_anchor_val[4];
+        history_.push_back(anchor_tok);
+        engram_host_.fetch_all4_decode(history_.data(), a, h_eng_anchor, h_eng_anchor_val);
+
         int32_t chain[kDflyBlock] = {};
         float conf[kDflyK] = {};
         hip_check(hipSetDevice(0));
@@ -1249,13 +1347,17 @@ public:
         const int B_ver = K_use + 1;
         ensure_verify_graph(B_ver);
 
-        // Phase B: Engram fetch for B_ver tokens + 1-shot HIP-graphed T=B_ver Target Verify
+        // Phase B: Engram fetch for tail tokens [1..B_ver-1] + 1-shot HIP-graphed T=B_ver Target Verify
         const auto tv0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < B_ver; ++i) history_.push_back(chain[i]);
+        for (int i = 1; i < B_ver; ++i) history_.push_back(chain[i]);
         uint16_t h_eng_raw[4 * kDflyBlock * 16 * 96];
         uint8_t h_eng_val[4 * kDflyBlock];
+        for (int mod = 0; mod < 4; ++mod) {
+            std::memcpy(h_eng_raw + size_t(mod) * B_ver * 16 * 96, h_eng_anchor + size_t(mod) * 16 * 96, 16 * 96 * 2);
+            h_eng_val[mod * B_ver] = h_eng_anchor_val[mod];
+        }
         const auto te0 = std::chrono::steady_clock::now();
-        engram_host_.fetch_all4_batch(history_.data(), a, B_ver, h_eng_raw, h_eng_val);
+        engram_host_.fetch_all4_batch_range(history_.data(), a, 1, B_ver, B_ver, h_eng_raw, h_eng_val);
         engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
 
         const uint32_t v_base = bar_seq_;
@@ -1639,7 +1741,7 @@ public:
             }
         }
 
-        // 1. Embed on GPU 0 (+ optional visual embedding injection) -> broadcast x[T, 12288]
+        // 1. Embed on GPU 0 (+ optional visual embedding injection) -> 8x smaller BF16 [T, 3072] P2P broadcast!
         {
             auto &r0 = ranks_[0];
             hip_check(hipSetDevice(0));
@@ -1653,12 +1755,16 @@ public:
                 hy41_inject_vis_hc<<<int(vis_t->size()), 256, 0, r0.stream>>>(r0.x.data(), d_vis.data(), d_vt.data());
                 hip_check(hipStreamSynchronize(r0.stream));
             }
-            const size_t xbytes = size_t(T) * 12288 * sizeof(float);
+            uint16_t *r0_bf16 = reinterpret_cast<uint16_t *>(r0.h_mid.data());
+            hy41_x4_to_bf16<<<dim3(T, 12), 256, 0, r0.stream>>>(r0.x.data(), r0_bf16, T);
+            const size_t bbytes = size_t(T) * kHidden * sizeof(uint16_t);
             hip_check(hipEventRecord(r0.ar_done, r0.stream));
             for (int r = 1; r < 3; ++r) {
                 hip_check(hipSetDevice(r));
                 hip_check(hipStreamWaitEvent(ranks_[r].stream, r0.ar_done, 0));
-                hip_check(hipMemcpyPeerAsync(ranks_[r].x.data(), r, r0.x.data(), 0, xbytes, ranks_[r].stream));
+                uint16_t *rk_bf16 = reinterpret_cast<uint16_t *>(ranks_[r].h_mid.data());
+                hip_check(hipMemcpyPeerAsync(rk_bf16, r, r0_bf16, 0, bbytes, ranks_[r].stream));
+                hy41_bf16_to_x4<<<dim3(T, 12), 256, 0, ranks_[r].stream>>>(rk_bf16, ranks_[r].x.data(), T);
             }
         }
 
@@ -1691,15 +1797,22 @@ public:
                 hip_check(hipMemcpyAsync(r0.eng_val.data(), h_eng_val[mod].data(), T, hipMemcpyHostToDevice, r0.stream));
                 hy41_engram_head_norm<<<dim3(T, 16), 32, 0, r0.stream>>>(r0.eng_raw.data(), eg.ln_w.data(), r0.eng_val.data(), r0.eng_r.data());
                 launch_bf16(r0.stream, r0.eng_r.data(), eg.kv_w.data(), eg.kv_b.data(), r0.eng_kv.data(), T, 5 * kHidden, 1536, false);
+                uint16_t *r0_bv = reinterpret_cast<uint16_t *>(r0.h_mid.data());
+                float *r0_g = reinterpret_cast<float *>(r0_bv + size_t(T) * kHidden);
                 hy41_engram_gate_add<<<T, 256, 0, r0.stream>>>(
                     r0.x.data(), r0.eng_kv.data(), eg.norm_k.data(), eg.norm_q.data(),
-                    eg.hc_scales.data(), eg.pre_gamma.data(), r0.eng_val.data());
-                const size_t xbytes = size_t(T) * 12288 * sizeof(float);
+                    eg.hc_scales.data(), eg.pre_gamma.data(), r0.eng_val.data(),
+                    r0_bv, r0_g);
+                const size_t total_bytes = size_t(T) * (kHidden * sizeof(uint16_t) + 4 * sizeof(float));
                 hip_check(hipEventRecord(r0.ar_done, r0.stream));
                 for (int r = 1; r < 3; ++r) {
                     hip_check(hipSetDevice(r));
                     hip_check(hipStreamWaitEvent(ranks_[r].stream, r0.ar_done, 0));
-                    hip_check(hipMemcpyPeerAsync(ranks_[r].x.data(), r, r0.x.data(), 0, xbytes, ranks_[r].stream));
+                    uint16_t *rk_bv = reinterpret_cast<uint16_t *>(ranks_[r].h_mid.data());
+                    const float *rk_g = reinterpret_cast<const float *>(rk_bv + size_t(T) * kHidden);
+                    hip_check(hipMemcpyPeerAsync(rk_bv, r, r0_bv, 0, total_bytes, ranks_[r].stream));
+                    hy41_engram_apply_remote<<<dim3(T, 12), 256, 0, ranks_[r].stream>>>(
+                        ranks_[r].x.data(), rk_bv, rk_g, ranks_[r].engram[mod].hc_scales.data(), T);
                 }
             }
 
@@ -1763,7 +1876,7 @@ public:
                             const int cc = std::min(64, T - c0);
                             const int cp = pos0 + c0;
                             if (cp + cc <= 2048) continue;
-                            hy41_idx_score_pools<<<dim3((active_pools + 3) / 4, cc), 128, 0, rk.stream>>>(
+                            hy41_idx_score_pools<<<dim3(std::min((active_pools + 3) / 4, 256), cc), 128, 0, rk.stream>>>(
                                 rk.idx_iq.data() + size_t(c0) * 2048, rk.idx_hw.data() + size_t(c0) * 16,
                                 L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.idx_d_pos_tmp.data() + ci);
                             hy41_idx_top511<<<cc, 256, 0, rk.stream>>>(
@@ -1923,59 +2036,65 @@ private:
         hip_check(hipSetDevice(r));
         auto &rk = ranks_[r];
         auto st = rk.stream;
+        PinnedUploader up(r, st);
 
         auto alloc_f32 = [&](const std::string &name, size_t n) {
             DevBuf<float> b(r, n);
-            upload_full(sf, name, r, st, b.data(), n * 4);
+            up.upload_full(sf, name, b.data(), n * 4);
             return b;
         };
         auto alloc_bf16 = [&](const std::string &name, size_t n) {
             DevBuf<uint16_t> b(r, n);
-            upload_full(sf, name, r, st, b.data(), n * 2);
+            up.upload_full(sf, name, b.data(), n * 2);
             return b;
         };
         auto alloc_f32_as_bf16 = [&](const std::string &name, size_t n) {
-            std::vector<float> tmp(n);
-            sf.read_all(name, tmp.data(), n * 4);
-            std::vector<uint16_t> bf(n);
+            if (up.scratch.size() < n * 4) up.scratch.resize(n * 4);
+            sf.read_all(name, up.scratch.data(), n * 4);
+            const float *src = reinterpret_cast<const float *>(up.scratch.data());
+            DevBuf<uint16_t> b(r, n);
+            uint16_t *dst_p = reinterpret_cast<uint16_t *>(up.acquire(n * 2));
             for (size_t i = 0; i < n; ++i) {
                 uint32_t u;
-                std::memcpy(&u, &tmp[i], 4);
-                bf[i] = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                std::memcpy(&u, &src[i], 4);
+                dst_p[i] = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
             }
-            DevBuf<uint16_t> b(r, n);
-            hip_check(hipSetDevice(r));
-            hip_check(hipMemcpyAsync(b.data(), bf.data(), n * 2, hipMemcpyHostToDevice, st));
-            hip_check(hipStreamSynchronize(st));
+            hip_check(hipMemcpyAsync(b.data(), dst_p, n * 2, hipMemcpyHostToDevice, st));
             return b;
         };
 
+        for (int m = 0; m < 4; ++m) {
+            const std::string p = "model.layers." + std::to_string(EngramHost::kLayers[m]) + ".engram_layer.";
+            auto &eg = rk.engram[m];
+            eg.hc_scales = DevBuf<uint16_t>(r, 4 * kHidden);
+            for (int j = 0; j < 4; ++j) {
+                up.upload_full(sf, p + "unified_per_hc_scales." + std::to_string(j), eg.hc_scales.data() + j * kHidden, kHidden * 2);
+            }
+        }
         if (r == 0) {
             rk.embed_w = alloc_bf16("model.embed_tokens.weight", size_t(kVocab) * kHidden);
             for (int m = 0; m < 4; ++m) {
                 const std::string p = "model.layers." + std::to_string(EngramHost::kLayers[m]) + ".engram_layer.";
                 auto &eg = rk.engram[m];
                 eg.ln_w = DevBuf<uint16_t>(r, 16 * 96);
-                std::vector<uint16_t> ln_tmp(16 * 96);
+                uint16_t *ln_tmp = reinterpret_cast<uint16_t *>(up.acquire(16 * 96 * 2));
                 for (int ch = 0; ch < 16; ++ch)
-                    sf.read_all(p + "lookup_per_head_norms." + std::to_string(ch) + ".weight", ln_tmp.data() + ch * 96, 96 * 2);
-                hip_check(hipMemcpyAsync(eg.ln_w.data(), ln_tmp.data(), ln_tmp.size() * 2, hipMemcpyHostToDevice, st));
+                    sf.read_all(p + "lookup_per_head_norms." + std::to_string(ch) + ".weight", ln_tmp + ch * 96, 96 * 2);
+                hip_check(hipMemcpyAsync(eg.ln_w.data(), ln_tmp, 16 * 96 * 2, hipMemcpyHostToDevice, st));
 
                 eg.kv_w = DevBuf<uint16_t>(r, size_t(5) * kHidden * 1536);
                 eg.kv_b = DevBuf<uint16_t>(r, size_t(5) * kHidden);
                 for (int j = 0; j < 5; ++j) {
                     const std::string wn = (j < 4) ? (p + "key_projs." + std::to_string(j) + ".weight") : (p + "value_proj.weight");
                     const std::string bn = (j < 4) ? (p + "key_projs." + std::to_string(j) + ".bias") : (p + "value_proj.bias");
-                    upload_full(sf, wn, r, st, eg.kv_w.data() + size_t(j) * kHidden * 1536, size_t(kHidden) * 1536 * 2);
-                    upload_full(sf, bn, r, st, eg.kv_b.data() + size_t(j) * kHidden, size_t(kHidden) * 2);
+                    up.upload_full(sf, wn, eg.kv_w.data() + size_t(j) * kHidden * 1536, size_t(kHidden) * 1536 * 2);
+                    up.upload_full(sf, bn, eg.kv_b.data() + size_t(j) * kHidden, size_t(kHidden) * 2);
                 }
                 eg.norm_k = DevBuf<uint16_t>(r, 4 * kHidden);
                 eg.norm_q = DevBuf<uint16_t>(r, 4 * kHidden);
-                eg.hc_scales = DevBuf<uint16_t>(r, 4 * kHidden);
                 for (int j = 0; j < 4; ++j) {
-                    upload_full(sf, p + "norm_key." + std::to_string(j) + ".weight", r, st, eg.norm_k.data() + j * kHidden, kHidden * 2);
-                    upload_full(sf, p + "norm_query." + std::to_string(j) + ".weight", r, st, eg.norm_q.data() + j * kHidden, kHidden * 2);
-                    upload_full(sf, p + "unified_per_hc_scales." + std::to_string(j), r, st, eg.hc_scales.data() + j * kHidden, kHidden * 2);
+                    up.upload_full(sf, p + "norm_key." + std::to_string(j) + ".weight", eg.norm_k.data() + j * kHidden, kHidden * 2);
+                    up.upload_full(sf, p + "norm_query." + std::to_string(j) + ".weight", eg.norm_q.data() + j * kHidden, kHidden * 2);
                 }
                 eg.pre_gamma = alloc_bf16(p + "unified_pre_gamma", kHidden);
             }
@@ -1986,8 +2105,8 @@ private:
         rk.hc_head_b  = alloc_f32("model.hc_head.hc_head_base", 4);
         rk.final_norm = alloc_bf16("model.norm.weight", kHidden);
         rk.lm_head = DevBuf<uint16_t>(r, size_t(kVocabCount[r]) * kHidden);
-        upload_slice(sf, "lm_head.weight", size_t(kVocabBegin[r]) * kHidden * 2,
-                     size_t(kVocabCount[r]) * kHidden * 2, r, st, rk.lm_head.data());
+        up.upload_slice(sf, "lm_head.weight", size_t(kVocabBegin[r]) * kHidden * 2,
+                        size_t(kVocabCount[r]) * kHidden * 2, rk.lm_head.data());
 
         for (int il = 0; il < kLayers; ++il) {
             const std::string p = "model.layers." + std::to_string(il) + ".";
@@ -2017,59 +2136,62 @@ private:
 
             // Split kv_b_proj [NH, 448, 512] into coalesced transposed w_ukT [NH, 512, 192] + w_uv [NH, 256, 512]
             {
-                std::vector<uint16_t> raw(size_t(NH) * 448 * 512);
+                const size_t raw_bytes = size_t(NH) * 448 * 512 * 2;
+                if (up.scratch.size() < raw_bytes) up.scratch.resize(raw_bytes);
                 sf.read_slice(p + "self_attn.kv_b_proj.weight", size_t(h_beg) * 448 * 512 * 2,
-                              raw.size() * 2, raw.data());
-                std::vector<uint16_t> ukT(size_t(NH) * 512 * 192);
-                std::vector<uint16_t> uv(size_t(NH) * 256 * 512);
+                              raw_bytes, up.scratch.data());
+                const uint16_t *raw = reinterpret_cast<const uint16_t *>(up.scratch.data());
+                const size_t uk_n = size_t(NH) * 512 * 192;
+                const size_t uv_n = size_t(NH) * 256 * 512;
+                L.w_ukT = DevBuf<uint16_t>(r, uk_n);
+                L.w_uv  = DevBuf<uint16_t>(r, uv_n);
+                uint16_t *ukT = reinterpret_cast<uint16_t *>(up.acquire(uk_n * 2));
+                uint16_t *uv  = reinterpret_cast<uint16_t *>(up.acquire(uv_n * 2));
                 for (int h = 0; h < NH; ++h) {
-                    const uint16_t *src = raw.data() + size_t(h) * 448 * 512;
-                    uint16_t *dk = ukT.data() + size_t(h) * 512 * 192;
+                    const uint16_t *src = raw + size_t(h) * 448 * 512;
+                    uint16_t *dk = ukT + size_t(h) * 512 * 192;
                     for (int k = 0; k < 192; ++k)
                         for (int c = 0; c < 512; ++c) dk[size_t(c) * 192 + k] = src[size_t(k) * 512 + c];
-                    std::memcpy(uv.data() + size_t(h) * 256 * 512, src + 192 * 512, 256 * 512 * 2);
+                    std::memcpy(uv + size_t(h) * 256 * 512, src + 192 * 512, 256 * 512 * 2);
                 }
-                L.w_ukT = DevBuf<uint16_t>(r, ukT.size());
-                L.w_uv  = DevBuf<uint16_t>(r, uv.size());
-                hip_check(hipMemcpyAsync(L.w_ukT.data(), ukT.data(), ukT.size() * 2, hipMemcpyHostToDevice, st));
-                hip_check(hipMemcpyAsync(L.w_uv.data(),  uv.data(),  uv.size() * 2,  hipMemcpyHostToDevice, st));
-                hip_check(hipStreamSynchronize(st));
+                hip_check(hipMemcpyAsync(L.w_ukT.data(), ukT, uk_n * 2, hipMemcpyHostToDevice, st));
+                hip_check(hipMemcpyAsync(L.w_uv.data(),  uv,  uv_n * 2, hipMemcpyHostToDevice, st));
             }
             L.sinks = DevBuf<float>(r, NH);
-            upload_slice(sf, p + "self_attn.learnable_sink_param", size_t(h_beg) * 4,
-                         size_t(NH) * 4, r, st, L.sinks.data());
+            up.upload_slice(sf, p + "self_attn.learnable_sink_param", size_t(h_beg) * 4,
+                            size_t(NH) * 4, L.sinks.data());
 
             if (L.attn_bf16) {
                 L.q_b_bf16 = DevBuf<uint16_t>(r, size_t(QD) * 1024);
-                upload_slice(sf, p + "self_attn.q_b_proj.weight", size_t(h_beg) * 256 * 1024 * 2,
-                             size_t(QD) * 1024 * 2, r, st, L.q_b_bf16.data());
+                up.upload_slice(sf, p + "self_attn.q_b_proj.weight", size_t(h_beg) * 256 * 1024 * 2,
+                                size_t(QD) * 1024 * 2, L.q_b_bf16.data());
                 L.gate_bf16 = DevBuf<uint16_t>(r, size_t(QD) * kHidden);
-                upload_slice(sf, p + "self_attn.linear_gate.weight", size_t(h_beg) * 256 * kHidden * 2,
-                             size_t(QD) * kHidden * 2, r, st, L.gate_bf16.data());
+                up.upload_slice(sf, p + "self_attn.linear_gate.weight", size_t(h_beg) * 256 * kHidden * 2,
+                                size_t(QD) * kHidden * 2, L.gate_bf16.data());
                 L.o_bf16 = DevBuf<uint16_t>(r, size_t(kHidden) * QD);
-                upload_col_slice(sf, p + "self_attn.o_proj.weight", kHidden, tot_NH * 256,
-                                 h_beg * 256, QD, 2, r, st, L.o_bf16.data());
+                up.upload_col_slice(sf, p + "self_attn.o_proj.weight", kHidden, tot_NH * 256,
+                                    h_beg * 256, QD, 2, L.o_bf16.data());
             } else {
                 L.q_b_w = DevBuf<uint8_t>(r, size_t(QD) * 1024);
                 L.q_b_s = DevBuf<uint8_t>(r, size_t(QD) * 32);
-                upload_slice(sf, p + "self_attn.q_b_proj.weight", size_t(h_beg) * 256 * 1024,
-                             size_t(QD) * 1024, r, st, L.q_b_w.data());
-                upload_slice(sf, p + "self_attn.q_b_proj.weight_scale", size_t(h_beg) * 256 * 32,
-                             size_t(QD) * 32, r, st, L.q_b_s.data());
+                up.upload_slice(sf, p + "self_attn.q_b_proj.weight", size_t(h_beg) * 256 * 1024,
+                                size_t(QD) * 1024, L.q_b_w.data());
+                up.upload_slice(sf, p + "self_attn.q_b_proj.weight_scale", size_t(h_beg) * 256 * 32,
+                                size_t(QD) * 32, L.q_b_s.data());
 
                 L.gate_w = DevBuf<uint8_t>(r, size_t(QD) * kHidden);
                 L.gate_s = DevBuf<uint8_t>(r, size_t(QD) * 96);
-                upload_slice(sf, p + "self_attn.linear_gate.weight", size_t(h_beg) * 256 * kHidden,
-                             size_t(QD) * kHidden, r, st, L.gate_w.data());
-                upload_slice(sf, p + "self_attn.linear_gate.weight_scale", size_t(h_beg) * 256 * 96,
-                             size_t(QD) * 96, r, st, L.gate_s.data());
+                up.upload_slice(sf, p + "self_attn.linear_gate.weight", size_t(h_beg) * 256 * kHidden,
+                                size_t(QD) * kHidden, L.gate_w.data());
+                up.upload_slice(sf, p + "self_attn.linear_gate.weight_scale", size_t(h_beg) * 256 * 96,
+                                size_t(QD) * 96, L.gate_s.data());
 
                 L.o_w = DevBuf<uint8_t>(r, size_t(kHidden) * QD);
                 L.o_s = DevBuf<uint8_t>(r, size_t(kHidden) * (QD / 32));
-                upload_col_slice(sf, p + "self_attn.o_proj.weight", kHidden, tot_NH * 256,
-                                 h_beg * 256, QD, 1, r, st, L.o_w.data());
-                upload_col_slice(sf, p + "self_attn.o_proj.weight_scale", kHidden, (tot_NH * 256) / 32,
-                                 (h_beg * 256) / 32, QD / 32, 1, r, st, L.o_s.data());
+                up.upload_col_slice(sf, p + "self_attn.o_proj.weight", kHidden, tot_NH * 256,
+                                    h_beg * 256, QD, 1, L.o_w.data());
+                up.upload_col_slice(sf, p + "self_attn.o_proj.weight_scale", kHidden, (tot_NH * 256) / 32,
+                                    (h_beg * 256) / 32, QD / 32, 1, L.o_s.data());
             }
 
             L.cache_cap = L.is_swa ? kSwaCacheCap : max_ctx_;
@@ -2096,9 +2218,9 @@ private:
                 L.d_gate_w = DevBuf<uint16_t>(r, size_t(4608) * kHidden);
                 L.d_up_w   = DevBuf<uint16_t>(r, size_t(4608) * kHidden);
                 L.d_down_w = DevBuf<uint16_t>(r, size_t(kHidden) * 4608);
-                upload_slice(sf, p + "mlp.gate_proj.weight", f_beg * kHidden * 2, 4608ULL * kHidden * 2, r, st, L.d_gate_w.data());
-                upload_slice(sf, p + "mlp.up_proj.weight",   f_beg * kHidden * 2, 4608ULL * kHidden * 2, r, st, L.d_up_w.data());
-                upload_col_slice(sf, p + "mlp.down_proj.weight", kHidden, 13824, f_beg, 4608, 2, r, st, L.d_down_w.data());
+                up.upload_slice(sf, p + "mlp.gate_proj.weight", f_beg * kHidden * 2, 4608ULL * kHidden * 2, L.d_gate_w.data());
+                up.upload_slice(sf, p + "mlp.up_proj.weight",   f_beg * kHidden * 2, 4608ULL * kHidden * 2, L.d_up_w.data());
+                up.upload_col_slice(sf, p + "mlp.down_proj.weight", kHidden, 13824, f_beg, 4608, 2, L.d_down_w.data());
                 L.post_fc2_ln = alloc_bf16(p + "mlp.post_fc2_norm.weight", kHidden);
             } else {
                 L.router_w   = alloc_bf16(p + "mlp.gate.weight", 512 * kHidden);
@@ -2112,18 +2234,18 @@ private:
                 L.exp_gu_s = DevBuf<uint8_t>(r, en * 3072ULL * 48);
                 L.exp_dn_p = DevBuf<uint8_t>(r, en * 1536ULL * 768);
                 L.exp_dn_s = DevBuf<uint8_t>(r, en * 1536ULL * 48);
-                upload_slice(sf, p + "mlp.experts.gate_up_proj.weight_packed", eb * 3072ULL * 768, en * 3072ULL * 768, r, st, L.exp_gu_p.data());
-                upload_slice(sf, p + "mlp.experts.gate_up_proj.weight_scale",  eb * 3072ULL * 48,  en * 3072ULL * 48,  r, st, L.exp_gu_s.data());
-                upload_slice(sf, p + "mlp.experts.down_proj.weight_packed",    eb * 1536ULL * 768, en * 1536ULL * 768, r, st, L.exp_dn_p.data());
-                upload_slice(sf, p + "mlp.experts.down_proj.weight_scale",     eb * 1536ULL * 48,  en * 1536ULL * 48,  r, st, L.exp_dn_s.data());
+                up.upload_slice(sf, p + "mlp.experts.gate_up_proj.weight_packed", eb * 3072ULL * 768, en * 3072ULL * 768, L.exp_gu_p.data());
+                up.upload_slice(sf, p + "mlp.experts.gate_up_proj.weight_scale",  eb * 3072ULL * 48,  en * 3072ULL * 48,  L.exp_gu_s.data());
+                up.upload_slice(sf, p + "mlp.experts.down_proj.weight_packed",    eb * 1536ULL * 768, en * 1536ULL * 768, L.exp_dn_p.data());
+                up.upload_slice(sf, p + "mlp.experts.down_proj.weight_scale",     eb * 1536ULL * 48,  en * 1536ULL * 48,  L.exp_dn_s.data());
 
                 const size_t sb = size_t(r) * 512;
                 L.sh_gate_w = DevBuf<uint16_t>(r, 512ULL * kHidden);
                 L.sh_up_w   = DevBuf<uint16_t>(r, 512ULL * kHidden);
                 L.sh_down_w = DevBuf<uint16_t>(r, size_t(kHidden) * 512);
-                upload_slice(sf, p + "mlp.shared_experts.gate_proj.weight", sb * kHidden * 2, 512ULL * kHidden * 2, r, st, L.sh_gate_w.data());
-                upload_slice(sf, p + "mlp.shared_experts.up_proj.weight",   sb * kHidden * 2, 512ULL * kHidden * 2, r, st, L.sh_up_w.data());
-                upload_col_slice(sf, p + "mlp.shared_experts.down_proj.weight", kHidden, 1536, sb, 512, 2, r, st, L.sh_down_w.data());
+                up.upload_slice(sf, p + "mlp.shared_experts.gate_proj.weight", sb * kHidden * 2, 512ULL * kHidden * 2, L.sh_gate_w.data());
+                up.upload_slice(sf, p + "mlp.shared_experts.up_proj.weight",   sb * kHidden * 2, 512ULL * kHidden * 2, L.sh_up_w.data());
+                up.upload_col_slice(sf, p + "mlp.shared_experts.down_proj.weight", kHidden, 1536, sb, 512, 2, L.sh_down_w.data());
             }
         }
 
@@ -2208,7 +2330,7 @@ private:
 
                 auto alloc_u8 = [&](const std::string &nm, size_t n) {
                     DevBuf<uint8_t> b(r, n);
-                    upload_full(sf, nm, r, st, b.data(), n);
+                    up.upload_full(sf, nm, b.data(), n);
                     return b;
                 };
                 rk.dfly_lc_g_p = alloc_u8(pf + "logit_correction.gate_proj.weight_packed", size_t(kHidden) * kHidden);
@@ -2223,25 +2345,25 @@ private:
                 rk.dfly_ec   = DevBuf<float>(r, kHidden);
                 rk.dfly_g    = DevBuf<float>(r, kHidden);
                 rk.dfly_u    = DevBuf<float>(r, kHidden);
-                rk.dfly_lc    = DevBuf<float>(r, 128);
                 rk.dfly_conf  = DevBuf<float>(r, kDflyK);
                 rk.dfly_bids  = DevBuf<int32_t>(r, kDflyBlock);
                 rk.dfly_chain = DevBuf<int32_t>(r, kDflyBlock);
             }
+            rk.dfly_lc = DevBuf<float>(r, 128);
             rk.dfly_final_norm = alloc_bf16(pf + "final_norm.weight", kHidden);
             rk.dfly_lm_w = DevBuf<uint8_t>(r, size_t(kVocabCount[r]) * kHidden);
             rk.dfly_lm_s = DevBuf<uint8_t>(r, size_t(kVocabCount[r]) * (kHidden / 32));
-            upload_slice(sf, pf + "lm_head.weight", size_t(kVocabBegin[r]) * kHidden,
-                         size_t(kVocabCount[r]) * kHidden, r, st, rk.dfly_lm_w.data());
-            upload_slice(sf, pf + "lm_head.weight_scale", size_t(kVocabBegin[r]) * (kHidden / 32),
-                         size_t(kVocabCount[r]) * (kHidden / 32), r, st, rk.dfly_lm_s.data());
+            up.upload_slice(sf, pf + "lm_head.weight", size_t(kVocabBegin[r]) * kHidden,
+                            size_t(kVocabCount[r]) * kHidden, rk.dfly_lm_w.data());
+            up.upload_slice(sf, pf + "lm_head.weight_scale", size_t(kVocabBegin[r]) * (kHidden / 32),
+                            size_t(kVocabCount[r]) * (kHidden / 32), rk.dfly_lm_s.data());
 
             rk.dfly_lc_o_p = DevBuf<uint8_t>(r, size_t(kVocabCount[r]) * 64);
             rk.dfly_lc_o_s = DevBuf<uint8_t>(r, size_t(kVocabCount[r]) * 4);
-            upload_slice(sf, pf + "logit_correction.out_proj.weight_packed", size_t(kVocabBegin[r]) * 64,
-                         size_t(kVocabCount[r]) * 64, r, st, rk.dfly_lc_o_p.data());
-            upload_slice(sf, pf + "logit_correction.out_proj.weight_scale", size_t(kVocabBegin[r]) * 4,
-                         size_t(kVocabCount[r]) * 4, r, st, rk.dfly_lc_o_s.data());
+            up.upload_slice(sf, pf + "logit_correction.out_proj.weight_packed", size_t(kVocabBegin[r]) * 64,
+                            size_t(kVocabCount[r]) * 64, rk.dfly_lc_o_p.data());
+            up.upload_slice(sf, pf + "logit_correction.out_proj.weight_scale", size_t(kVocabBegin[r]) * 4,
+                            size_t(kVocabCount[r]) * 4, rk.dfly_lc_o_s.data());
 
             for (int d = 0; d < kDflyLayers; ++d) {
                 const std::string p = pf + std::to_string(d) + ".";
@@ -2257,63 +2379,68 @@ private:
                 DL.post_proj_ln = alloc_bf16(p + "self_attn.post_proj_norm.weight", kHidden);
 
                 {
-                    std::vector<uint16_t> raw(size_t(NH) * 448 * 512);
-                    sf.read_slice(p + "self_attn.kv_b_proj.weight", size_t(h_beg) * 448 * 512 * 2, raw.size() * 2, raw.data());
-                    std::vector<uint16_t> ukT(size_t(NH) * 512 * 192), uv(size_t(NH) * 256 * 512);
+                    const size_t raw_bytes = size_t(NH) * 448 * 512 * 2;
+                    if (up.scratch.size() < raw_bytes) up.scratch.resize(raw_bytes);
+                    sf.read_slice(p + "self_attn.kv_b_proj.weight", size_t(h_beg) * 448 * 512 * 2, raw_bytes, up.scratch.data());
+                    const uint16_t *raw = reinterpret_cast<const uint16_t *>(up.scratch.data());
+                    const size_t uk_n = size_t(NH) * 512 * 192;
+                    const size_t uv_n = size_t(NH) * 256 * 512;
+                    DL.w_ukT = DevBuf<uint16_t>(r, uk_n);
+                    DL.w_uv  = DevBuf<uint16_t>(r, uv_n);
+                    uint16_t *ukT = reinterpret_cast<uint16_t *>(up.acquire(uk_n * 2));
+                    uint16_t *uv  = reinterpret_cast<uint16_t *>(up.acquire(uv_n * 2));
                     for (int h = 0; h < NH; ++h) {
-                        const uint16_t *src = raw.data() + size_t(h) * 448 * 512;
-                        uint16_t *dk = ukT.data() + size_t(h) * 512 * 192;
+                        const uint16_t *src = raw + size_t(h) * 448 * 512;
+                        uint16_t *dk = ukT + size_t(h) * 512 * 192;
                         for (int k = 0; k < 192; ++k)
                             for (int c = 0; c < 512; ++c) dk[size_t(c) * 192 + k] = src[size_t(k) * 512 + c];
-                        std::memcpy(uv.data() + size_t(h) * 256 * 512, src + 192 * 512, 256 * 512 * 2);
+                        std::memcpy(uv + size_t(h) * 256 * 512, src + 192 * 512, 256 * 512 * 2);
                     }
-                    DL.w_ukT = DevBuf<uint16_t>(r, ukT.size());
-                    DL.w_uv  = DevBuf<uint16_t>(r, uv.size());
-                    hip_check(hipMemcpyAsync(DL.w_ukT.data(), ukT.data(), ukT.size() * 2, hipMemcpyHostToDevice, st));
-                    hip_check(hipMemcpyAsync(DL.w_uv.data(),  uv.data(),  uv.size() * 2,  hipMemcpyHostToDevice, st));
+                    hip_check(hipMemcpyAsync(DL.w_ukT.data(), ukT, uk_n * 2, hipMemcpyHostToDevice, st));
+                    hip_check(hipMemcpyAsync(DL.w_uv.data(),  uv,  uv_n * 2, hipMemcpyHostToDevice, st));
                 }
                 {
-                    std::vector<uint16_t> sb(NH);
-                    sf.read_slice(p + "self_attn.learnable_sink_param", size_t(h_beg) * 2, size_t(NH) * 2, sb.data());
-                    std::vector<float> sf32(NH);
+                    uint16_t sb[32];
+                    sf.read_slice(p + "self_attn.learnable_sink_param", size_t(h_beg) * 2, size_t(NH) * 2, sb);
+                    float *sf32 = reinterpret_cast<float *>(up.acquire(size_t(NH) * 4));
                     for (int h = 0; h < NH; ++h) {
                         uint32_t u = uint32_t(sb[h]) << 16;
                         std::memcpy(&sf32[h], &u, 4);
                     }
                     DL.sinks = DevBuf<float>(r, NH);
-                    hip_check(hipMemcpyAsync(DL.sinks.data(), sf32.data(), size_t(NH) * 4, hipMemcpyHostToDevice, st));
+                    hip_check(hipMemcpyAsync(DL.sinks.data(), sf32, size_t(NH) * 4, hipMemcpyHostToDevice, st));
                 }
 
                 DL.q_b_w = DevBuf<uint8_t>(r, size_t(QD) * 1024);
                 DL.q_b_s = DevBuf<uint8_t>(r, size_t(QD) * 32);
-                upload_slice(sf, p + "self_attn.q_b_proj.weight", size_t(h_beg) * 256 * 1024, size_t(QD) * 1024, r, st, DL.q_b_w.data());
-                upload_slice(sf, p + "self_attn.q_b_proj.weight_scale", size_t(h_beg) * 256 * 32, size_t(QD) * 32, r, st, DL.q_b_s.data());
+                up.upload_slice(sf, p + "self_attn.q_b_proj.weight", size_t(h_beg) * 256 * 1024, size_t(QD) * 1024, DL.q_b_w.data());
+                up.upload_slice(sf, p + "self_attn.q_b_proj.weight_scale", size_t(h_beg) * 256 * 32, size_t(QD) * 32, DL.q_b_s.data());
 
                 DL.gate_w = DevBuf<uint8_t>(r, size_t(QD) * kHidden);
                 DL.gate_s = DevBuf<uint8_t>(r, size_t(QD) * 96);
-                upload_slice(sf, p + "self_attn.linear_gate.weight", size_t(h_beg) * 256 * kHidden, size_t(QD) * kHidden, r, st, DL.gate_w.data());
-                upload_slice(sf, p + "self_attn.linear_gate.weight_scale", size_t(h_beg) * 256 * 96, size_t(QD) * 96, r, st, DL.gate_s.data());
+                up.upload_slice(sf, p + "self_attn.linear_gate.weight", size_t(h_beg) * 256 * kHidden, size_t(QD) * kHidden, DL.gate_w.data());
+                up.upload_slice(sf, p + "self_attn.linear_gate.weight_scale", size_t(h_beg) * 256 * 96, size_t(QD) * 96, DL.gate_s.data());
 
                 DL.o_w = DevBuf<uint8_t>(r, size_t(kHidden) * QD);
                 DL.o_s = DevBuf<uint8_t>(r, size_t(kHidden) * (QD / 32));
-                upload_col_slice(sf, p + "self_attn.o_proj.weight", kHidden, 8192, h_beg * 256, QD, 1, r, st, DL.o_w.data());
-                upload_col_slice(sf, p + "self_attn.o_proj.weight_scale", kHidden, 256, (h_beg * 256) / 32, QD / 32, 1, r, st, DL.o_s.data());
+                up.upload_col_slice(sf, p + "self_attn.o_proj.weight", kHidden, 8192, h_beg * 256, QD, 1, DL.o_w.data());
+                up.upload_col_slice(sf, p + "self_attn.o_proj.weight_scale", kHidden, 256, (h_beg * 256) / 32, QD / 32, 1, DL.o_s.data());
 
                 const size_t mb = size_t(r) * 3072;
                 DL.mlp_g_w = DevBuf<uint8_t>(r, 3072ULL * kHidden);
                 DL.mlp_g_s = DevBuf<uint8_t>(r, 3072ULL * 96);
-                upload_slice(sf, p + "mlp.gate_proj.weight", mb * kHidden, 3072ULL * kHidden, r, st, DL.mlp_g_w.data());
-                upload_slice(sf, p + "mlp.gate_proj.weight_scale", mb * 96, 3072ULL * 96, r, st, DL.mlp_g_s.data());
+                up.upload_slice(sf, p + "mlp.gate_proj.weight", mb * kHidden, 3072ULL * kHidden, DL.mlp_g_w.data());
+                up.upload_slice(sf, p + "mlp.gate_proj.weight_scale", mb * 96, 3072ULL * 96, DL.mlp_g_s.data());
 
                 DL.mlp_u_w = DevBuf<uint8_t>(r, 3072ULL * kHidden);
                 DL.mlp_u_s = DevBuf<uint8_t>(r, 3072ULL * 96);
-                upload_slice(sf, p + "mlp.up_proj.weight", mb * kHidden, 3072ULL * kHidden, r, st, DL.mlp_u_w.data());
-                upload_slice(sf, p + "mlp.up_proj.weight_scale", mb * 96, 3072ULL * 96, r, st, DL.mlp_u_s.data());
+                up.upload_slice(sf, p + "mlp.up_proj.weight", mb * kHidden, 3072ULL * kHidden, DL.mlp_u_w.data());
+                up.upload_slice(sf, p + "mlp.up_proj.weight_scale", mb * 96, 3072ULL * 96, DL.mlp_u_s.data());
 
                 DL.mlp_d_w = DevBuf<uint8_t>(r, size_t(kHidden) * 3072);
                 DL.mlp_d_s = DevBuf<uint8_t>(r, size_t(kHidden) * 96);
-                upload_col_slice(sf, p + "mlp.down_proj.weight", kHidden, 9216, mb, 3072, 1, r, st, DL.mlp_d_w.data());
-                upload_col_slice(sf, p + "mlp.down_proj.weight_scale", kHidden, 288, mb / 32, 96, 1, r, st, DL.mlp_d_s.data());
+                up.upload_col_slice(sf, p + "mlp.down_proj.weight", kHidden, 9216, mb, 3072, 1, DL.mlp_d_w.data());
+                up.upload_col_slice(sf, p + "mlp.down_proj.weight_scale", kHidden, 288, mb / 32, 96, 1, DL.mlp_d_s.data());
             }
 
             rk.dfly_H           = DevBuf<float>(r, size_t(kDflyK) * kHidden);
@@ -2323,6 +2450,7 @@ private:
             rk.dfly_arg_val     = DevBuf<float>(r, 1);
             rk.dfly_arg_idx     = DevBuf<int32_t>(r, 1);
         }
+        up.finish();
     }
 };
 

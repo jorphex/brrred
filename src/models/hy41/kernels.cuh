@@ -132,7 +132,28 @@ static __global__ void hy41_p2p_barrier(volatile uint32_t *flags, int rank,
 
 static __global__ void hy41_copy_f32_peer(const float *__restrict__ src, float *__restrict__ dst, int n) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) dst[i] = src[i];
+    const int n4 = n >> 2;
+    if (i < n4) {
+        reinterpret_cast<float4 *>(dst)[i] = reinterpret_cast<const float4 *>(src)[i];
+    }
+}
+
+static __global__ void hy41_x4_to_bf16(const float *__restrict__ x, uint16_t *__restrict__ dst_bf16, int T) {
+    const int t = blockIdx.x;
+    const int d = blockIdx.y * 256 + threadIdx.x;
+    if (t < T && d < 3072) dst_bf16[size_t(t) * 3072 + d] = f32_to_bf16(x[size_t(t) * 12288 + d]);
+}
+
+static __global__ void hy41_bf16_to_x4(const uint16_t *__restrict__ src_bf16, float *__restrict__ x, int T) {
+    const int t = blockIdx.x;
+    const int d = blockIdx.y * 256 + threadIdx.x;
+    if (t >= T || d >= 3072) return;
+    const float v = bf16_to_f32(src_bf16[size_t(t) * 3072 + d]);
+    float *xt = x + size_t(t) * 12288;
+    xt[d] = v;
+    xt[3072 + d] = v;
+    xt[6144 + d] = v;
+    xt[9216 + d] = v;
 }
 
 // ---------------------------------------------------------------------------
@@ -367,9 +388,14 @@ static __global__ void hy41_engram_gate_add(
     const uint16_t *__restrict__ norm_q,
     const uint16_t *__restrict__ hc_scales,
     const uint16_t *__restrict__ pre_gamma,
-    const uint8_t *__restrict__ valid) {
+    const uint8_t *__restrict__ valid,
+    uint16_t *__restrict__ base_v_out = nullptr,
+    float *__restrict__ gates_out = nullptr) {
     const int t = blockIdx.x, tid = threadIdx.x;
-    if (!valid[t]) return;
+    if (!valid[t]) {
+        if (gates_out && tid == 0) gates_out[size_t(t) * 4] = -1.0f;
+        return;
+    }
     constexpr float EPS = 1.1920929e-7f;
     const float *val = kv + (size_t(t) * 5 + 4) * 3072;
     __shared__ float smem[8];
@@ -385,6 +411,12 @@ static __global__ void hy41_engram_gate_add(
     }
     __syncthreads();
     const float vinv = smem[0];
+
+    if (base_v_out) {
+        uint16_t *bv_dst = base_v_out + size_t(t) * 3072;
+        for (int d = tid; d < 3072; d += 256)
+            bv_dst[d] = f32_to_bf16(val[d] * vinv * bf16_to_f32(pre_gamma[d]));
+    }
 
     for (int j = 0; j < 4; ++j) {
         float *xs = x + (size_t(t) * 4 + j) * 3072;
@@ -425,9 +457,35 @@ static __global__ void hy41_engram_gate_add(
         }
         __syncthreads();
         const float gate = smem[0];
-        for (int d = tid; d < 3072; d += 256)
-            xs[d] += (val[d] * vinv * bf16_to_f32(pre_gamma[d])) * (gate + bf16_to_f32(hs[d]));
+        if (gates_out && tid == 0) gates_out[size_t(t) * 4 + j] = gate;
+        if (base_v_out) {
+            const uint16_t *bv_src = base_v_out + size_t(t) * 3072;
+            for (int d = tid; d < 3072; d += 256)
+                xs[d] += bf16_to_f32(bv_src[d]) * (gate + bf16_to_f32(hs[d]));
+        } else {
+            for (int d = tid; d < 3072; d += 256)
+                xs[d] += (val[d] * vinv * bf16_to_f32(pre_gamma[d])) * (gate + bf16_to_f32(hs[d]));
+        }
     }
+}
+
+static __global__ void hy41_engram_apply_remote(
+    float *__restrict__ x,
+    const uint16_t *__restrict__ base_v_bf16,
+    const float *__restrict__ gates,
+    const uint16_t *__restrict__ hc_scales,
+    int T) {
+    const int t = blockIdx.x;
+    const int d = blockIdx.y * 256 + threadIdx.x;
+    if (t >= T || d >= 3072) return;
+    const float g0 = gates[size_t(t) * 4];
+    if (g0 < 0.0f) return;
+    const float bv = bf16_to_f32(base_v_bf16[size_t(t) * 3072 + d]);
+    float *xt = x + size_t(t) * 12288;
+    xt[d]        += bv * (g0                         + bf16_to_f32(hc_scales[d]));
+    xt[3072 + d] += bv * (gates[size_t(t) * 4 + 1]   + bf16_to_f32(hc_scales[3072 + d]));
+    xt[6144 + d] += bv * (gates[size_t(t) * 4 + 2]   + bf16_to_f32(hc_scales[6144 + d]));
+    xt[9216 + d] += bv * (gates[size_t(t) * 4 + 3]   + bf16_to_f32(hc_scales[9216 + d]));
 }
 
 // ---------------------------------------------------------------------------
@@ -1590,8 +1648,8 @@ static __global__ void hy41_idx_update_pools(
     }
 }
 
-// Score all completed pools g < (pos/4) for token t: 1 wave = 1 pool g, 4 waves/block!
-// Grid: (ceil(max_pools_needed / 4), T), block: 128 threads.
+// Score all completed pools g < (pos/4) for token t: 1 wave = 1 pool g, 4 waves/block, grid-stride!
+// Grid: (min(ceil(max_pools_needed / 4), 256), T), block: 128 threads.
 static __global__ void hy41_idx_score_pools(
     const float *__restrict__ iq,      // [T, 16, 128]
     const float *__restrict__ hw,      // [T, 16]
@@ -1604,23 +1662,23 @@ static __global__ void hy41_idx_score_pools(
     if (grp <= 511) return; // dense exact below 2048!
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int g = blockIdx.x * 4 + wave;
-    if (g >= grp) return;
-
     const float hscale = 0.0220970869f; // 1.0f / sqrtf(16 * 128)
-    const _Float16 *pkr = pk + size_t(g) * 128 + lane * 4;
-    const float k0 = float(pkr[0]), k1 = float(pkr[1]), k2 = float(pkr[2]), k3 = float(pkr[3]);
     const float *iqt = iq + size_t(t) * 2048;
     const float *hwt = hw + size_t(t) * 16;
+    const int stride = gridDim.x * 4;
 
-    float total = 0.0f;
-    for (int h = 0; h < 16; ++h) {
-        const float4 qv = reinterpret_cast<const float4 *>(iqt + h * 128)[lane];
-        float d = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
-        for (int off = 16; off; off >>= 1) d += __shfl_xor(d, off, 32);
-        if (lane == 0) total = fmaf(fmaxf(d, 0.0f), hwt[h] * hscale, total);
+    for (int g = blockIdx.x * 4 + wave; g < grp; g += stride) {
+        const _Float16 *pkr = pk + size_t(g) * 128 + lane * 4;
+        const float k0 = float(pkr[0]), k1 = float(pkr[1]), k2 = float(pkr[2]), k3 = float(pkr[3]);
+        float total = 0.0f;
+        for (int h = 0; h < 16; ++h) {
+            const float4 qv = reinterpret_cast<const float4 *>(iqt + h * 128)[lane];
+            float d = fmaf(qv.x, k0, fmaf(qv.y, k1, fmaf(qv.z, k2, qv.w * k3)));
+            for (int off = 16; off; off >>= 1) d += __shfl_xor(d, off, 32);
+            if (lane == 0) total = fmaf(fmaxf(d, 0.0f), hwt[h] * hscale, total);
+        }
+        if (lane == 0) scores[size_t(t) * max_pools + g] = total;
     }
-    if (lane == 0) scores[size_t(t) * max_pools + g] = total;
 }
 
 static __device__ __forceinline__ uint32_t idx_f2key(float f) {

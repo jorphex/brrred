@@ -257,6 +257,10 @@ public:
             detail::require(r > 0, ("pread failed: " + name).c_str());
             done += uint64_t(r);
         }
+        // Evict large disjoint weight chunks (>= 16 MiB, e.g. EP expert slices) so loading >62 GiB doesn't thrash page cache.
+        if (nbytes >= (16ULL << 20)) {
+            (void)::posix_fadvise(fd, off_t(t.data_offset + byte_off), off_t(nbytes), POSIX_FADV_DONTNEED);
+        }
     }
 
     void read_all(const std::string &name, void *dst, uint64_t expected_bytes) const {
@@ -411,6 +415,7 @@ public:
             std::string path = model_dir + "/" + ti.shard;
             fds[m] = ::open(path.c_str(), O_RDONLY);
             detail::require(fds[m] >= 0, "open engram shard failed");
+            (void)::posix_fadvise(fds[m], 0, 0, POSIX_FADV_RANDOM);
             base_offs[m] = ti.data_offset;
         }
         const auto &lt = sf.info("model.layers.1.engram_layer.lookup_table");
@@ -462,18 +467,20 @@ public:
         });
     }
 
-    // Parallel QD=32 fetch of ALL 4 modules for a small batch of T tokens (e.g. T=8 verify = 512 rows in 1 call!).
-    // Output layout: out_bf16[mod * T * 16 * 96 + t * 16 * 96 + col * 96], out_valid[mod * T + t].
-    void fetch_all4_batch(const int32_t *all_tokens, int start, int T,
-                          uint16_t *out_bf16, uint8_t *out_valid) const {
+    // Parallel fetch of ALL 4 modules for token range [t_begin, t_end) into a T_stride-strided batch buffer.
+    void fetch_all4_batch_range(const int32_t *all_tokens, int start, int t_begin, int t_end, int T_stride,
+                                uint16_t *out_bf16, uint8_t *out_valid) const {
+        const int n_tok = t_end - t_begin;
+        if (n_tok <= 0) return;
         auto cid = [&](int idx) -> int64_t {
             if (idx < 0) return -1;
             int32_t tok = all_tokens[idx];
             return (tok < 0 || tok >= kVocab) ? -1 : int64_t(token_map[tok]);
         };
-        const int total = 4 * T * kCols;
+        const int total = 4 * n_tok * kCols;
         std::vector<uint64_t> row_ids(total);
-        for (int t = 0; t < T; ++t) {
+        for (int ti = 0; ti < n_tok; ++ti) {
+            const int t = t_begin + ti;
             const int pos = start + t;
             int64_t c0 = cid(pos);
             bool dead = c0 < 0;
@@ -483,13 +490,13 @@ public:
             uint64_t t1 = uint64_t(c1 < 0 ? pad_cid : c1);
             uint64_t t2 = uint64_t(c2 < 0 ? pad_cid : c2);
             for (int mod = 0; mod < 4; ++mod) {
-                out_valid[mod * T + t] = dead ? 0 : 1;
+                out_valid[mod * T_stride + t] = dead ? 0 : 1;
                 const auto &m = mults[mod];
                 const auto &pr = primes[mod];
                 const auto &off = offsets[mod];
                 uint64_t r1 = (t0 * m[0]) ^ (t1 * m[1]);
                 uint64_t r2 = r1 ^ (t2 * m[2]);
-                const size_t base_i = (size_t(mod) * T + t) * kCols;
+                const size_t base_i = (size_t(mod) * n_tok + ti) * kCols;
                 for (int h = 0; h < 8; ++h) {
                     row_ids[base_i + h]     = (r1 % pr[h]) + off[h];
                     row_ids[base_i + 8 + h] = (r2 % pr[8 + h]) + off[8 + h];
@@ -498,11 +505,23 @@ public:
         }
         pool_->run([&](int tid) {
             for (int idx = tid; idx < total; idx += kThreads) {
-                const int mod = idx / (T * kCols);
+                const int mod = idx / (n_tok * kCols);
+                const int rem = idx - mod * (n_tok * kCols);
+                const int ti = rem / kCols;
+                const int col = rem - ti * kCols;
+                const int t = t_begin + ti;
                 const uint64_t foff = base_offs[mod] + row_ids[idx] * kRowDim * 2ULL;
-                (void)::pread(fds[mod], out_bf16 + size_t(idx) * kRowDim, kRowDim * 2ULL, off_t(foff));
+                uint16_t *dst = out_bf16 + ((size_t(mod) * T_stride + t) * kCols + col) * kRowDim;
+                (void)::pread(fds[mod], dst, kRowDim * 2ULL, off_t(foff));
             }
         });
+    }
+
+    // Parallel QD=32 fetch of ALL 4 modules for a small batch of T tokens (e.g. T=8 verify = 512 rows in 1 call!).
+    // Output layout: out_bf16[mod * T * 16 * 96 + t * 16 * 96 + col * 96], out_valid[mod * T + t].
+    void fetch_all4_batch(const int32_t *all_tokens, int start, int T,
+                          uint16_t *out_bf16, uint8_t *out_valid) const {
+        fetch_all4_batch_range(all_tokens, start, 0, T, T, out_bf16, out_valid);
     }
 
     // Parallel QD=16 fetch of ALL 4 modules for a single decode token (64 rows across 16 threads = 4 rows/thread!).
