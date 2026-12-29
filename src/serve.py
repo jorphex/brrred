@@ -568,7 +568,7 @@ class SupervisedModel(ChatModel):
                 self.command.extend(["--cache-ram-gb", str(cache_ram_gb)])
             if lora is not None:
                 self.command.extend(["--lora", str(lora)])
-                if lora_scale != 1.0:
+                if str(lora_scale) != "1.0":
                     self.command.extend(["--lora-scale", str(lora_scale)])
             if max_concurrent > 1:
                 self.command.extend(["--max-concurrent", str(max_concurrent)])
@@ -666,9 +666,9 @@ def main(argv=None):
     model_group.add_argument("--draft", type=Path, help="matching MTP or DFlash2 draft GGUF")
     model_group.add_argument("--mmproj", type=Path,
                              help="multimodal projector GGUF for vision (Glimmer TP=2 production)")
-    model_group.add_argument("--lora", type=Path, help="GGUF LoRA adapter file (NemoChonk production)")
-    model_group.add_argument("--lora-scale", type=float, default=1.0,
-                             help="LoRA multiplier scale (default 1.0)")
+    model_group.add_argument("--lora", type=str, help="GGUF LoRA adapter file(s), comma-separated for stacking")
+    model_group.add_argument("--lora-scale", type=str, default="1.0",
+                             help="LoRA multiplier scale(s), comma-separated to match --lora (default 1.0)")
     model_group.add_argument("--gpus", action="append", metavar="BDF[,BDF...]",
                              help="comma-separated PCI addresses, primary GPU first (auto-discovered by default)")
     model_group.add_argument("--binary", type=Path,
@@ -780,8 +780,17 @@ def main(argv=None):
         parser.error("--cache-ram-gb requires NemoChonk, HY4.1, or concurrent Glimmer --serve-production (0..64)")
     if args.lora is not None and not (nemochonk_production or glimmer_concurrent):
         parser.error("--lora requires NemoChonk or concurrent Glimmer --serve-production")
-    if args.lora is not None and not args.lora.is_file():
-        parser.error(f"--lora file not found: {args.lora}")
+    lora_arg = None
+    if args.lora is not None:
+        lora_paths = [Path(p.strip()) for p in args.lora.split(",") if p.strip()]
+        if not lora_paths:
+            parser.error("--lora must specify at least one file")
+        for lp in lora_paths:
+            if not lp.is_file():
+                parser.error(f"--lora file not found: {lp}")
+        lora_arg = ",".join(str(lp.absolute()) for lp in lora_paths)
+        if len(lora_paths) == 1:
+            lora_arg = lora_paths[0].absolute()
     if args.queue_size < 0:
         parser.error("--queue-size must be nonnegative")
     if args.max_concurrent > 1 and not (args.serve_production and args.family == "glimmer"):
@@ -825,7 +834,7 @@ def main(argv=None):
                             checkpoint_step=args.checkpoint_step or 0, cache_slots=args.cache_slots or 1,
                             cache_generated=args.cache_generated, sample_depth=args.sample_depth,
                             cache_ram_gb=args.cache_ram_gb,
-                            lora=args.lora.absolute() if args.lora else None,
+                            lora=lora_arg,
                             lora_scale=args.lora_scale,
                             max_concurrent=args.max_concurrent,
                             mmproj=args.mmproj.absolute() if args.mmproj else None)

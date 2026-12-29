@@ -139,14 +139,14 @@ struct TpBlock {
     std::unique_ptr<Buffer<uint16_t>> hc_ffn_mix;
     std::unique_ptr<TpDenseWeights> dense;
     std::unique_ptr<TpMoeWeights> moe;
-    std::unique_ptr<LoraPair> lora_wq, lora_wk, lora_wv, lora_wo;
-    std::unique_ptr<LoraPair> lora_up, lora_down, lora_latent_down, lora_latent_up;
-    std::unique_ptr<LoraPair> lora_up_shexp, lora_down_shexp, lora_up_shexp_tp, lora_down_shexp_tp;
-    std::unique_ptr<LoraPair> lora_ffn_in_res;
+    LoraStack lora_wq, lora_wk, lora_wv, lora_wo;
+    LoraStack lora_up, lora_down, lora_latent_down, lora_latent_up;
+    LoraStack lora_up_shexp, lora_down_shexp, lora_up_shexp_tp, lora_down_shexp_tp;
+    LoraStack lora_ffn_in_res;
     const float *d_lora_gate = nullptr;
 
     void load(const Stream &s, Weights &w, int r, int il, int es, int ec,
-              LoraAdapter *lora = nullptr, const float *lora_gate = nullptr) {
+              LoraSet *lora = nullptr, const float *lora_gate = nullptr) {
         d_lora_gate = lora_gate;
         rank = r;
         layer = il;
@@ -175,10 +175,10 @@ struct TpBlock {
                 w.upload(s, attn->idx_q_norm, p + "indexer.q_norm.weight", 0);
                 w.upload(s, attn->idx_q_norm_b, p + "indexer.q_norm.bias", 0);
                 if (lora) {
-                    lora_wq = lora->load_pair(s, p + "attn_q.weight", n_embd, attn_heads * attn_head_dim);
-                    lora_wk = lora->load_pair(s, p + "attn_k.weight", n_embd, attn_head_dim);
-                    lora_wv = lora->load_pair(s, p + "attn_v.weight", n_embd, attn_head_dim);
-                    lora_wo = lora->load_pair(s, p + "attn_output.weight", attn_heads * attn_head_dim, n_embd);
+                    lora_wq = lora->load_stack(s, p + "attn_q.weight", n_embd, attn_heads * attn_head_dim);
+                    lora_wk = lora->load_stack(s, p + "attn_k.weight", n_embd, attn_head_dim);
+                    lora_wv = lora->load_stack(s, p + "attn_v.weight", n_embd, attn_head_dim);
+                    lora_wo = lora->load_stack(s, p + "attn_output.weight", attn_heads * attn_head_dim, n_embd);
                 }
             }
         } else {
@@ -230,8 +230,8 @@ struct TpBlock {
             w.upload_range(s, ssm->ssm_norm, p + "ssm_norm.weight", 0,
                            h_off * ssm_v_dim * sizeof(float), tp_ssm_inner * sizeof(float));
             if (lora) {
-                lora_wo = lora->load_pair(s, p + "attn_output.weight", ssm_inner, n_embd,
-                                          rank * tp_ssm_inner, tp_ssm_inner, 0, n_embd);
+                lora_wo = lora->load_stack(s, p + "attn_output.weight", ssm_inner, n_embd,
+                                           rank * tp_ssm_inner, tp_ssm_inner, 0, n_embd);
             }
             reset(s);
         }
@@ -255,11 +255,11 @@ struct TpBlock {
                              size_t(rank) * (tp_dense_inner / 32) * sizeof(Weight),
                              size_t(tp_dense_inner / 32) * sizeof(Weight));
             if (lora) {
-                lora_up = lora->load_pair(s, p + "ffn_up.weight", n_embd, dense_inner,
-                                          0, n_embd, rank * tp_dense_inner, tp_dense_inner);
-                lora_down = lora->load_pair(s, p + "ffn_down.weight", dense_inner, n_embd,
-                                            rank * tp_dense_inner, tp_dense_inner, 0, n_embd);
-                if (rank == 0) lora_ffn_in_res = lora->load_pair(s, p + "ffn_in_res.weight", n_embd, n_embd);
+                lora_up = lora->load_stack(s, p + "ffn_up.weight", n_embd, dense_inner,
+                                           0, n_embd, rank * tp_dense_inner, tp_dense_inner);
+                lora_down = lora->load_stack(s, p + "ffn_down.weight", dense_inner, n_embd,
+                                             rank * tp_dense_inner, tp_dense_inner, 0, n_embd);
+                if (rank == 0) lora_ffn_in_res = lora->load_stack(s, p + "ffn_in_res.weight", n_embd, n_embd);
             }
         } else {
             moe = std::make_unique<TpMoeWeights>(rank, ep_c);
@@ -284,15 +284,15 @@ struct TpBlock {
                              size_t(sh_off / 32) * sizeof(Weight),
                              size_t(sh_cnt / 32) * sizeof(Weight));
             if (lora) {
-                lora_latent_down = lora->load_pair(s, p + "ffn_latent_down.weight", n_embd, moe_latent);
-                lora_latent_up = lora->load_pair(s, p + "ffn_latent_up.weight", moe_latent, n_embd);
-                lora_up_shexp = lora->load_pair(s, p + "ffn_up_shexp.weight", n_embd, moe_inner);
-                lora_down_shexp = lora->load_pair(s, p + "ffn_down_shexp.weight", moe_inner, n_embd);
-                lora_up_shexp_tp = lora->load_pair(s, p + "ffn_up_shexp.weight", n_embd, moe_inner,
-                                                   0, n_embd, sh_off, sh_cnt);
-                lora_down_shexp_tp = lora->load_pair(s, p + "ffn_down_shexp.weight", moe_inner, n_embd,
-                                                     sh_off, sh_cnt, 0, n_embd);
-                if (rank == 0) lora_ffn_in_res = lora->load_pair(s, p + "ffn_in_res.weight", n_embd, n_embd);
+                lora_latent_down = lora->load_stack(s, p + "ffn_latent_down.weight", n_embd, moe_latent);
+                lora_latent_up = lora->load_stack(s, p + "ffn_latent_up.weight", moe_latent, n_embd);
+                lora_up_shexp = lora->load_stack(s, p + "ffn_up_shexp.weight", n_embd, moe_inner);
+                lora_down_shexp = lora->load_stack(s, p + "ffn_down_shexp.weight", moe_inner, n_embd);
+                lora_up_shexp_tp = lora->load_stack(s, p + "ffn_up_shexp.weight", n_embd, moe_inner,
+                                                    0, n_embd, sh_off, sh_cnt);
+                lora_down_shexp_tp = lora->load_stack(s, p + "ffn_down_shexp.weight", moe_inner, n_embd,
+                                                      sh_off, sh_cnt, 0, n_embd);
+                if (rank == 0) lora_ffn_in_res = lora->load_stack(s, p + "ffn_in_res.weight", n_embd, n_embd);
             }
         }
     }
@@ -393,15 +393,15 @@ struct TpBlock {
                 run_q8_f16<tp_ssm_inner, n_embd>(s, ssm->wo.data(), sc.act_inner.data(), sc.partial_h[slot].data(), n);
             } else {
                 run_q8<tp_ssm_inner, n_embd>(s, ssm->wo.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
-                apply_lora(s, lora_wo.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n);
+                apply_lora_stack(s, lora_wo, sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n, d_lora_gate);
             }
         } else if (attn) {
             run_q8<n_embd, attn_heads * attn_head_dim>(s, attn->wq.data(), sc.act_embd.data(), sc.attn_q.data(), n);
-            apply_lora(s, lora_wq.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.attn_q.data(), n);
+            apply_lora_stack(s, lora_wq, sc.act_embd.data(), sc.lora_mid.data(), sc.attn_q.data(), n, d_lora_gate);
             run_q8<n_embd, attn_head_dim>(s, attn->wk.data(), sc.act_embd.data(), sc.attn_k.data(), n);
-            apply_lora(s, lora_wk.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.attn_k.data(), n);
+            apply_lora_stack(s, lora_wk, sc.act_embd.data(), sc.lora_mid.data(), sc.attn_k.data(), n, d_lora_gate);
             run_q8<n_embd, attn_head_dim>(s, attn->wv.data(), sc.act_embd.data(), sc.attn_v.data(), n);
-            apply_lora(s, lora_wv.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.attn_v.data(), n);
+            apply_lora_stack(s, lora_wv, sc.act_embd.data(), sc.lora_mid.data(), sc.attn_v.data(), n, d_lora_gate);
             kv_append_f16<<<n, attn_head_dim, 0, s>>>(sc.attn_k.data(), sc.attn_v.data(), attn->k_cache.data(), attn->v_cache.data(), d_pos);
             run_q8<n_embd, idx_dim>(s, attn->idx_k.data(), sc.act_embd.data(), sc.idx_k_raw.data(), n);
             idx_k_ln_append<<<n, idx_dim, 0, s>>>(sc.idx_k_raw.data(), attn->idx_k_norm.data(), attn->idx_k_norm_b.data(), attn->idx_k_cache.data(), d_pos);
@@ -433,7 +433,7 @@ struct TpBlock {
                 run_q8_f16<attn_heads * attn_head_dim, n_embd>(s, attn->wo.data(), sc.act_inner.data(), sc.partial_h[slot].data(), n);
             } else {
                 run_q8<attn_heads * attn_head_dim, n_embd>(s, attn->wo.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
-                apply_lora(s, lora_wo.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n);
+                apply_lora_stack(s, lora_wo, sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n, d_lora_gate);
             }
         }
     }
@@ -452,12 +452,12 @@ struct TpBlock {
             router_gemv<<<dim3(n_experts, n), 256, 0, s>>>(sc.shortcut_x.data(), moe->gate_inp.data(), sc.moe_logits.data());
         }
         route_top10<<<n, 32, 0, s>>>(sc.moe_logits.data(), moe->exp_probs_b.data(), sc.moe_ids.data(), sc.moe_weights.data());
-        if (n % 128 == 0 && !lora_latent_down) {
+        if (n % 128 == 0 && lora_latent_down.empty()) {
             tp_q8_wmma_i8_8t_pack<n_embd, moe_latent, false><<<dim3(moe_latent / 64, n / 128), dim3(32, 4), 0, s>>>(
                 moe->latent_down.data(), sc.act_shortcut.data(), sc.moe_latent_q.data());
         } else {
             run_q8<n_embd, moe_latent>(s, moe->latent_down.data(), sc.act_shortcut.data(), sc.moe_latent_in.data(), n);
-            apply_lora(s, lora_latent_down.get(), sc.act_shortcut.data(), sc.lora_mid.data(), sc.moe_latent_in.data(), n);
+            apply_lora_stack(s, lora_latent_down, sc.act_shortcut.data(), sc.lora_mid.data(), sc.moe_latent_in.data(), n, d_lora_gate);
             pack_q8_kernel<<<n * moe_latent / 256, 256, 0, s>>>(sc.moe_latent_in.data(), sc.moe_latent_q.data());
         }
 
@@ -489,14 +489,14 @@ struct TpBlock {
     void run_shexp_shard(hipStream_t s, TpScratch &sc, int n, float *dst, _Float16 *dst_h = nullptr) const {
         const Weight *up_ptr = moe->up_shexp.data() + size_t(tp_shexp_off[rank]) * (n_embd / 32);
         run_q8<n_embd, ShCnt>(s, up_ptr, sc.act_embd.data(), sc.dense_mid.data(), n);
-        apply_lora(s, lora_up_shexp_tp.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n);
+        apply_lora_stack(s, lora_up_shexp_tp, sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n, d_lora_gate);
         activate_and_pack_q8<<<n * ShCnt / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
         if (dst_h) {
             run_q8_f16<ShCnt, n_embd>(s, moe->down_shexp_tp.data(), sc.act_inner.data(), dst_h, n);
         } else {
             run_q8<ShCnt, n_embd>(s, moe->down_shexp_tp.data(), sc.act_inner.data(), dst, n);
-            apply_lora(s, lora_down_shexp_tp.get(), sc.act_inner.data(), sc.lora_mid.data(), dst, n, d_lora_gate);
-            apply_lora(s, lora_ffn_in_res.get(), sc.act_embd.data(), sc.lora_mid.data(), dst, n, d_lora_gate);
+            apply_lora_stack(s, lora_down_shexp_tp, sc.act_inner.data(), sc.lora_mid.data(), dst, n, d_lora_gate);
+            apply_lora_stack(s, lora_ffn_in_res, sc.act_embd.data(), sc.lora_mid.data(), dst, n, d_lora_gate);
         }
     }
 
@@ -518,17 +518,17 @@ struct TpBlock {
             else run_shexp_shard<1344>(s, sc, n, sc.ffn_out.data(), dh);
             return;
         }
-        if (n % 128 == 0 && !lora_up_shexp) {
+        if (n % 128 == 0 && lora_up_shexp.empty()) {
             tp_q8_wmma_i8_8t_pack<n_embd, moe_inner, true><<<dim3(moe_inner / 64, n / 128), dim3(32, 4), 0, s>>>(
                 moe->up_shexp.data(), sc.act_embd.data(), sc.act_inner.data());
         } else {
             run_q8<n_embd, moe_inner>(s, moe->up_shexp.data(), sc.act_embd.data(), sc.dense_mid.data(), n);
-            apply_lora(s, lora_up_shexp.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n);
+            apply_lora_stack(s, lora_up_shexp, sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n, d_lora_gate);
             activate_and_pack_q8<<<n * moe_inner / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
         }
         run_q8<moe_inner, n_embd>(s, moe->down_shexp.data(), sc.act_inner.data(), sc.ffn_out.data(), n);
-        apply_lora(s, lora_down_shexp.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.ffn_out.data(), n, d_lora_gate);
-        apply_lora(s, lora_ffn_in_res.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.ffn_out.data(), n, d_lora_gate);
+        apply_lora_stack(s, lora_down_shexp, sc.act_inner.data(), sc.lora_mid.data(), sc.ffn_out.data(), n, d_lora_gate);
+        apply_lora_stack(s, lora_ffn_in_res, sc.act_embd.data(), sc.lora_mid.data(), sc.ffn_out.data(), n, d_lora_gate);
     }
 
     // Stage B: mix branch_out -> streams (unless branch_src == nullptr, already mixed), then run local FFN/MoE into sc.partial[slot].
@@ -557,20 +557,20 @@ struct TpBlock {
             engine::hip::check(hipGetLastError());
         }
         if (dense) {
-            if (n % 128 == 0 && !lora_up) {
+            if (n % 128 == 0 && lora_up.empty()) {
                 tp_q8_wmma_i8_8t_pack<n_embd, tp_dense_inner, true><<<dim3(tp_dense_inner / 64, n / 128), dim3(32, 4), 0, s>>>(
                     dense->up.data(), sc.act_embd.data(), sc.act_inner.data());
             } else {
                 run_q8<n_embd, tp_dense_inner>(s, dense->up.data(), sc.act_embd.data(), sc.dense_mid.data(), n);
-                apply_lora(s, lora_up.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n);
+                apply_lora_stack(s, lora_up, sc.act_embd.data(), sc.lora_mid.data(), sc.dense_mid.data(), n, d_lora_gate);
                 activate_and_pack_q8<<<n * tp_dense_inner / 256, 256, 0, s>>>(sc.dense_mid.data(), sc.act_inner.data());
             }
             if (fp16_bar) {
                 run_q8_f16<tp_dense_inner, n_embd>(s, dense->down.data(), sc.act_inner.data(), sc.partial_h[slot].data(), n);
             } else {
                 run_q8<tp_dense_inner, n_embd>(s, dense->down.data(), sc.act_inner.data(), sc.partial[slot].data(), n);
-                apply_lora(s, lora_down.get(), sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n, d_lora_gate);
-                apply_lora(s, lora_ffn_in_res.get(), sc.act_embd.data(), sc.lora_mid.data(), sc.partial[slot].data(), n, d_lora_gate);
+                apply_lora_stack(s, lora_down, sc.act_inner.data(), sc.lora_mid.data(), sc.partial[slot].data(), n, d_lora_gate);
+                apply_lora_stack(s, lora_ffn_in_res, sc.act_embd.data(), sc.lora_mid.data(), sc.partial[slot].data(), n, d_lora_gate);
             }
         } else {
             _Float16 *dh = fp16_bar ? sc.ffn_out_h.data() : nullptr;
@@ -589,7 +589,7 @@ struct TpBlock {
         if (moe) {
             p2p_moe_sum_norm_pack<PeerT><<<n, 192, 0, s>>>(p0, p1, p2, moe->routed_norm.data(), sc.moe_latent_q.data());
             run_q8<moe_latent, n_embd>(s, moe->latent_up.data(), sc.moe_latent_q.data(), sc.moe_routed_out.data(), n);
-            apply_lora(s, lora_latent_up.get(), sc.moe_latent_q.data(), sc.lora_mid.data(), sc.moe_routed_out.data(), n);
+            apply_lora_stack(s, lora_latent_up, sc.moe_latent_q.data(), sc.lora_mid.data(), sc.moe_routed_out.data(), n, d_lora_gate);
             p2p_sum3_hc_write_mix_add<PeerT><<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
                 sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), s0, s1, s2, sc.moe_routed_out.data());
         } else {
@@ -605,7 +605,7 @@ struct TpBlock {
         if (moe) {
             moe_sum_norm_pack<<<n, 256, 0, s>>>(sc.moe_sum.data(), moe->routed_norm.data(), sc.moe_latent_q.data());
             run_q8<moe_latent, n_embd>(s, moe->latent_up.data(), sc.moe_latent_q.data(), sc.moe_routed_out.data(), n);
-            apply_lora(s, lora_latent_up.get(), sc.moe_latent_q.data(), sc.lora_mid.data(), sc.moe_routed_out.data(), n);
+            apply_lora_stack(s, lora_latent_up, sc.moe_latent_q.data(), sc.lora_mid.data(), sc.moe_routed_out.data(), n, d_lora_gate);
             tp_hc_write_mix_add2<<<dim3((n_embd / 4 + 255) / 256, n), 256, 0, s>>>(
                 sc.streams.data(), hc_ffn_mix->data(), hc_ffn_write->data(), sc.ffn_out.data(), sc.moe_routed_out.data());
         } else {
@@ -661,7 +661,7 @@ struct TpHead {
         engine::hip::check(hipGraphLaunch(g.exec, s.get()));
     }
 
-    std::unique_ptr<LoraPair> lora_readout;
+    LoraStack lora_readout;
     Buffer<float> lora_mid{size_t(3) * max_lora_rank};
     const float *d_lora_gate = nullptr;
 
@@ -669,13 +669,13 @@ struct TpHead {
         : rank(r), v_off(tp_vocab_off[r]), v_cnt(tp_vocab_cnt[r]),
           output(size_t(v_cnt) * (n_embd / 32)), logits(3 * size_t(v_cnt)) {}
 
-    void load(const Stream &s, Weights &w, LoraAdapter *lora = nullptr, const float *lora_gate = nullptr) {
+    void load(const Stream &s, Weights &w, LoraSet *lora = nullptr, const float *lora_gate = nullptr) {
         d_lora_gate = lora_gate;
         w.upload(s, hc_head_read, "hc_head_read.weight", 0);
         w.upload(s, output_norm, "output_norm.weight", 0);
         constexpr size_t row_b = size_t(n_embd / 32) * sizeof(Weight);
         w.upload_range(s, output, "output.weight", 8, size_t(v_off) * row_b, size_t(v_cnt) * row_b);
-        if (lora) lora_readout = lora->load_pair(s, "output_norm.readout.weight", n_embd, n_embd);
+        if (lora) lora_readout = lora->load_stack(s, "output_norm.readout.weight", n_embd, n_embd);
     }
 
     void init_draft_output(const Stream &s) {
@@ -706,9 +706,11 @@ struct TpHead {
     template<int N>
     void launch_gemv(hipStream_t st, const float *streams_src) {
         hc_read_norm<<<N, 256, 0, st>>>(streams_src, hc_head_read.data(), output_norm.data(), norm_x.data(), act.data());
-        if (lora_readout) {
-            apply_lora(st, lora_readout.get(), act.data(), lora_mid.data(), norm_x.data(), N, d_lora_gate);
-            pack_q8_kernel_gated<<<N * (n_embd / 256), 256, 0, st>>>(norm_x.data(), act.data(), d_lora_gate);
+        if (!lora_readout.empty()) {
+            apply_lora_stack(st, lora_readout, act.data(), lora_mid.data(), norm_x.data(), N, d_lora_gate);
+            bool any_always = false;
+            for (const auto &p : lora_readout) any_always |= !p->think_only;
+            pack_q8_kernel_gated<<<N * (n_embd / 256), 256, 0, st>>>(norm_x.data(), act.data(), any_always ? nullptr : d_lora_gate);
         }
         if constexpr (N == 1) {
             if (v_cnt == 87392) q8_gemv_single<n_embd, 87392><<<(87392 + 15) / 16, 256, 0, st>>>(output.data(), act.data(), logits.data());
@@ -800,7 +802,7 @@ struct TpRank {
         engine::hip::check(hipGraphLaunch(g.exec, stream.get()));
     }
 
-    TpRank(int r, Weights &w, int ep_s, int ep_c, LoraAdapter *lora = nullptr) : rank(r), stream(r), copy_stream(r) {
+    TpRank(int r, Weights &w, int ep_s, int ep_c, LoraSet *lora = nullptr) : rank(r), stream(r), copy_stream(r) {
         ScopedDevice guard(r);
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_pos), sizeof(Position), hipHostMallocPortable));
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(&h_base), sizeof(uint32_t), hipHostMallocPortable));
@@ -1384,7 +1386,8 @@ class NemoChonkTpEngine {
 
 public:
     explicit NemoChonkTpEngine(const std::string &gguf_path, const std::string &mtp_path = "",
-                               const std::string &lora_path = "", float lora_scale = 1.f) {
+                               const std::string &lora_path = "", float lora_scale = 1.f,
+                               const std::string &lora_scales_csv = "") {
         int ndev = 0;
         engine::hip::check(hipGetDeviceCount(&ndev));
         if (ndev < 3) throw std::runtime_error("NemoChonk TP=3 requires 3 visible GPUs");
@@ -1402,19 +1405,20 @@ public:
             }
         }
 
+        const auto lora_specs = parse_lora_specs(lora_path, lora_scale, lora_scales_csv);
         int ep_s[3]{}, ep_c[3]{};
         resolve_ep_split(ep_s, ep_c);
         std::exception_ptr errs[3]{};
-        std::set<std::string> matched[3];
+        std::vector<std::set<std::string>> matched[3];
         std::thread threads[3];
         for (int r = 0; r < 3; ++r) {
             threads[r] = std::thread([&, r] {
                 try {
                     ScopedDevice dr(r);
                     Weights w(gguf_path);
-                    std::unique_ptr<LoraAdapter> lora = lora_path.empty() ? nullptr : std::make_unique<LoraAdapter>(lora_path, lora_scale);
+                    std::unique_ptr<LoraSet> lora = lora_specs.empty() ? nullptr : std::make_unique<LoraSet>(lora_specs);
                     ranks[r] = std::make_unique<TpRank>(r, w, ep_s[r], ep_c[r], lora.get());
-                    if (lora) matched[r] = lora->matched_names();
+                    if (lora) matched[r] = lora->matched_per_adapter();
                     if (r == 0) {
                         token_embd = std::make_unique<Buffer<Weight>>(size_t(n_vocab) * (n_embd / 32));
                         d_ids = std::make_unique<Buffer<int>>(tp_max_batch);
@@ -1437,13 +1441,15 @@ public:
         }
         for (auto &t : threads) t.join();
         for (int r = 0; r < 3; ++r) if (errs[r]) std::rethrow_exception(errs[r]);
-        has_lora = !lora_path.empty();
-        if (!lora_path.empty()) {
-            std::set<std::string> all;
-            for (int r = 0; r < 3; ++r) all.insert(matched[r].begin(), matched[r].end());
-            LoraAdapter check_lora(lora_path, lora_scale);
-            check_lora.verify_matched_set(all);
-            lora_think_only = check_lora.is_think_only();
+        has_lora = !lora_specs.empty();
+        if (!lora_specs.empty()) {
+            std::vector<std::set<std::string>> all(lora_specs.size());
+            for (int r = 0; r < 3; ++r)
+                for (size_t i = 0; i < lora_specs.size(); ++i)
+                    all[i].insert(matched[r][i].begin(), matched[r][i].end());
+            LoraSet check_lora(lora_specs);
+            check_lora.verify_matched_sets(all);
+            lora_think_only = check_lora.any_think_only();
         }
         engine::hip::check(hipHostMalloc(reinterpret_cast<void **>(const_cast<uint32_t **>(&bar_flags)),
                                          3 * sizeof(uint32_t), hipHostMallocCoherent | hipHostMallocMapped));

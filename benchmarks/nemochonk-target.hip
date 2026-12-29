@@ -145,9 +145,17 @@ int run_production_impl(const std::string &model_path, const std::string &mtp_pa
 
     const char *lora_env = std::getenv("ENGINE_NEMOCHONK_LORA");
     const std::string lora_path = lora_env ? lora_env : "";
-    const float lora_scale = env_float("ENGINE_NEMOCHONK_LORA_SCALE", 1.f);
+    const char *lora_scale_env = std::getenv("ENGINE_NEMOCHONK_LORA_SCALE");
+    const std::string lora_scales_csv = lora_scale_env ? lora_scale_env : "";
+    const float lora_scale = lora_scales_csv.find(',') == std::string::npos ? env_float("ENGINE_NEMOCHONK_LORA_SCALE", 1.f) : 1.f;
 
-    EngineT engine(model_path, mtp_path, lora_path, lora_scale);
+    auto make_engine = [&]() {
+        if constexpr (std::is_same_v<EngineT, NemoChonkTpEngine>)
+            return EngineT(model_path, mtp_path, lora_path, lora_scale, lora_scales_csv);
+        else
+            return EngineT(model_path, mtp_path, lora_path, lora_scale);
+    };
+    EngineT engine = make_engine();
     engine::hip::check(hipDeviceSynchronize());
     engine::hip::check(engine::hip::cleanup_status);
     control::quiet();
@@ -419,11 +427,17 @@ int run_production(const std::string &model_path, const std::string &mtp_path) {
 
 template<class EngineT>
 int run_cli_impl(const std::string &model_path, const std::string &mtp_path,
-                 const std::string &lora_path, float lora_scale,
+                 const std::string &lora_path, float lora_scale, const std::string &lora_scales_csv,
                  const std::vector<std::pair<std::string, std::vector<int>>> &cases,
                  int gen_tokens, int show_top, const char *mode_name) {
     const auto t_load0 = Clock::now();
-    EngineT engine(model_path, mtp_path, lora_path, lora_scale);
+    auto make_engine = [&]() {
+        if constexpr (std::is_same_v<EngineT, NemoChonkTpEngine>)
+            return EngineT(model_path, mtp_path, lora_path, lora_scale, lora_scales_csv);
+        else
+            return EngineT(model_path, mtp_path, lora_path, lora_scale);
+    };
+    EngineT engine = make_engine();
     const double load_s = std::chrono::duration<double>(Clock::now() - t_load0).count();
     printf("Loaded NemoChonk 95B MXFP4%s%s (%s) across 3 GPUs in %.2f s\n",
            engine.has_mtp() ? " + MTP blk.40" : "", lora_path.empty() ? "" : " + LoRA", mode_name, load_s);
@@ -535,7 +549,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const std::string model_path = argv[1];
-    std::string mtp_path, lora_path;
+    std::string mtp_path, lora_path, lora_scales_csv;
     float lora_scale = 1.f;
     std::vector<std::pair<std::string, std::vector<int>>> cases;
     int gen_tokens = 64;
@@ -550,8 +564,16 @@ int main(int argc, char **argv) {
             cases.push_back({p, load_ids_file(p)});
         }
         else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
-        else if (a == "--lora" && i + 1 < argc) lora_path = argv[++i];
-        else if (a == "--lora-scale" && i + 1 < argc) lora_scale = std::stof(argv[++i]);
+        else if (a == "--lora" && i + 1 < argc) {
+            if (!lora_path.empty()) lora_path += ",";
+            lora_path += argv[++i];
+        }
+        else if (a == "--lora-scale" && i + 1 < argc) {
+            const std::string sv = argv[++i];
+            if (!lora_scales_csv.empty()) lora_scales_csv += ",";
+            lora_scales_csv += sv;
+            if (sv.find(',') == std::string::npos) lora_scale = std::stof(sv);
+        }
         else if (a == "--pp") force_pp = true;
         else if (a == "--gen" && i + 1 < argc) gen_tokens = std::stoi(argv[++i]);
         else if (a == "--top-k" && i + 1 < argc) show_top = std::stoi(argv[++i]);
@@ -560,6 +582,6 @@ int main(int argc, char **argv) {
         cases.push_back({"default", {1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 14603, 1460, 1032, 1050, 1677, 1032, 1050, 1063, 110870, 1724, 3756, 1327, 3824, 1046, 4}});
     }
 
-    if (use_tp3(force_pp)) return run_cli_impl<NemoChonkTpEngine>(model_path, mtp_path, lora_path, lora_scale, cases, gen_tokens, show_top, "TP=3");
-    return run_cli_impl<NemoChonkEngine>(model_path, mtp_path, lora_path, lora_scale, cases, gen_tokens, show_top, "PP=3");
+    if (use_tp3(force_pp)) return run_cli_impl<NemoChonkTpEngine>(model_path, mtp_path, lora_path, lora_scale, lora_scales_csv, cases, gen_tokens, show_top, "TP=3");
+    return run_cli_impl<NemoChonkEngine>(model_path, mtp_path, lora_path, lora_scale, lora_scales_csv, cases, gen_tokens, show_top, "PP=3");
 }
