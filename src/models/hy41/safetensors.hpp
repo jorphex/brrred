@@ -246,7 +246,8 @@ public:
         return it->second;
     }
 
-    void read_slice(const std::string &name, uint64_t byte_off, uint64_t nbytes, void *dst) const {
+    void read_slice(const std::string &name, uint64_t byte_off, uint64_t nbytes, void *dst,
+                    bool evict = true) const {
         const auto &t = info(name);
         detail::require(byte_off + nbytes <= t.nbytes, ("slice out of bounds: " + name).c_str());
         int fd = get_fd(t.shard);
@@ -258,15 +259,15 @@ public:
             done += uint64_t(r);
         }
         // Evict large disjoint weight chunks (>= 16 MiB, e.g. EP expert slices) so loading >62 GiB doesn't thrash page cache.
-        if (nbytes >= (16ULL << 20)) {
+        if (evict && nbytes >= (16ULL << 20)) {
             (void)::posix_fadvise(fd, off_t(t.data_offset + byte_off), off_t(nbytes), POSIX_FADV_DONTNEED);
         }
     }
 
-    void read_all(const std::string &name, void *dst, uint64_t expected_bytes) const {
+    void read_all(const std::string &name, void *dst, uint64_t expected_bytes, bool evict = true) const {
         const auto &t = info(name);
         detail::require(t.nbytes == expected_bytes, ("unexpected tensor size: " + name).c_str());
-        read_slice(name, 0, expected_bytes, dst);
+        read_slice(name, 0, expected_bytes, dst, evict);
     }
 
     struct MmapRegion {

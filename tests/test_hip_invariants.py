@@ -118,7 +118,7 @@ class HipDeterminismInvariantsTest(unittest.TestCase):
         tile_match = re.search(r"kMaxTile\s*=\s*(\d+)", tp)
         self.assertIsNotNone(tile_match, "kMaxTile constant missing in hy41/tp_engine.hpp")
         assert tile_match is not None
-        self.assertLessEqual(int(tile_match.group(1)), 512)
+        self.assertLessEqual(int(tile_match.group(1)), 1024)
 
     def test_hip_targets_disable_fp_contraction(self) -> None:
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")

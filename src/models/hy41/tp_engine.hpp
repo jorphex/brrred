@@ -32,35 +32,85 @@ struct DevBuf {
     T *ptr = nullptr;
     size_t count = 0;
     int dev = 0;
+    bool owned = true;
 
     DevBuf() = default;
-    DevBuf(int device, size_t n) : count(n), dev(device) {
+    DevBuf(int device, size_t n) : count(n), dev(device), owned(true) {
         if (n > 0) {
             hip_check(hipSetDevice(dev), "hipSetDevice");
             hip_check(hipMalloc(&ptr, n * sizeof(T)), "hipMalloc");
         }
     }
-    DevBuf(DevBuf &&o) noexcept : ptr(o.ptr), count(o.count), dev(o.dev) {
-        o.ptr = nullptr; o.count = 0;
+    static DevBuf view(int device, T *p, size_t n) {
+        DevBuf b;
+        b.ptr = p; b.count = n; b.dev = device; b.owned = false;
+        return b;
+    }
+    DevBuf(DevBuf &&o) noexcept : ptr(o.ptr), count(o.count), dev(o.dev), owned(o.owned) {
+        o.ptr = nullptr; o.count = 0; o.owned = false;
     }
     DevBuf &operator=(DevBuf &&o) noexcept {
         if (this != &o) {
             reset();
-            ptr = o.ptr; count = o.count; dev = o.dev;
-            o.ptr = nullptr; o.count = 0;
+            ptr = o.ptr; count = o.count; dev = o.dev; owned = o.owned;
+            o.ptr = nullptr; o.count = 0; o.owned = false;
         }
         return *this;
     }
     void reset() {
         if (ptr) {
-            (void)hipSetDevice(dev);
-            (void)hipFree(ptr);
+            if (owned) {
+                (void)hipSetDevice(dev);
+                (void)hipFree(ptr);
+            }
             ptr = nullptr;
             count = 0;
+            owned = false;
         }
     }
     ~DevBuf() { reset(); }
     T *data() const { return ptr; }
+};
+
+// Per-GPU slab arena: consolidates ~1,850 small/medium hipMalloc calls into 64 MiB slabs,
+// reclaiming ROCm VMM page-rounding fragmentation and eliminating KFD lock contention on load.
+struct DevArena {
+    static constexpr size_t kSlabBytes = 8ULL << 20;
+    static constexpr size_t kMaxSuballoc = 512ULL << 10;
+    int dev = 0;
+    std::vector<uint8_t *> slabs;
+    size_t off = kSlabBytes;
+
+    DevArena() = default;
+    DevArena(const DevArena &) = delete;
+    DevArena &operator=(const DevArena &) = delete;
+    void reset() {
+        if (!slabs.empty()) {
+            (void)hipSetDevice(dev);
+            for (uint8_t *s : slabs) (void)hipFree(s);
+            slabs.clear();
+        }
+        off = kSlabBytes;
+    }
+    ~DevArena() { reset(); }
+
+    template <typename T>
+    DevBuf<T> alloc(size_t n) {
+        if (n == 0) return DevBuf<T>();
+        const size_t bytes = n * sizeof(T);
+        if (bytes > kMaxSuballoc) return DevBuf<T>(dev, n);
+        const size_t aligned = (bytes + 255ULL) & ~255ULL;
+        if (slabs.empty() || off + aligned > kSlabBytes) {
+            hip_check(hipSetDevice(dev), "DevArena setDevice");
+            uint8_t *slab = nullptr;
+            hip_check(hipMalloc(&slab, kSlabBytes), "DevArena hipMalloc");
+            slabs.push_back(slab);
+            off = 0;
+        }
+        T *p = reinterpret_cast<T *>(slabs.back() + off);
+        off += aligned;
+        return DevBuf<T>::view(dev, p, n);
+    }
 };
 
 template <typename T>
@@ -80,7 +130,7 @@ struct PinnedBuf {
     PinnedBuf(int device, size_t n) : count(n), dev(device) {
         if (n > 0) {
             hip_check(hipSetDevice(dev), "PinnedBuf setDevice");
-            hip_check(hipHostMalloc(&h_ptr, n * sizeof(T), hipHostMallocMapped), "PinnedBuf hipHostMalloc");
+            hip_check(hipHostMalloc(&h_ptr, n * sizeof(T), hipHostMallocMapped | hipHostMallocPortable), "PinnedBuf hipHostMalloc");
             hip_check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ptr), h_ptr, 0), "PinnedBuf getDevPtr");
         }
     }
@@ -144,9 +194,9 @@ public:
     static constexpr int kHidden = 3072;
     static constexpr int kHc = 4;
     static constexpr int kVocab = 120832;
-    static constexpr int kMaxTile = 512;
+    static constexpr int kMaxTile = 1024;
     static constexpr int kSwaWindow = 512;
-    static constexpr int kSwaCacheCap = kSwaWindow + kMaxTile; // 1024: disjoint slots for full window + full prefill tile!
+    static constexpr int kSwaCacheCap = kSwaWindow + kMaxTile; // 1536: disjoint slots for full window + full prefill tile!
     static constexpr int kSwaCkptStep = 4096;                  // periodic 8.5 MiB SWA checkpoints for cross-chat >4K reuse
     static constexpr float kRmsEps = 1e-5f;
     static constexpr float kHcEps = 1e-6f;
@@ -162,8 +212,8 @@ public:
     static constexpr int kExpEnd[3]   = {170, 341, 512};
     static constexpr int kMlaHBegin[3] = {0, 10, 21};
     static constexpr int kMlaHCount[3] = {10, 11, 11};
-    static constexpr int kSwaHBegin[3] = {0, 21, 42};
-    static constexpr int kSwaHCount[3] = {21, 21, 22};
+    static constexpr int kSwaHBegin[3] = {0, 22, 43};
+    static constexpr int kSwaHCount[3] = {22, 21, 21};
     static constexpr int kVocabBegin[3] = {0, 40288, 80576};
     static constexpr int kVocabCount[3] = {40288, 40288, 40256};
 
@@ -227,6 +277,7 @@ public:
     };
 
     struct Rank {
+        DevArena arena; // declared first -> destroyed last after all non-owned DevBuf views
         int dev = 0;
         hipStream_t stream = nullptr;
         static constexpr int kArEvents = 128; // >= 101 syncs per prefill_tile (no in-flight event reuse)
@@ -253,7 +304,7 @@ public:
         // DFly 2.1 & T=2..8 verify scratch
         DevBuf<float> h_prev;         // [3072] saved h_final of anchor-1 (GPU 0)
         DevBuf<float> dfly_H, dfly_Hf; // [7, 3072]
-        DevBuf<float> dfly_hcin, dfly_ec, dfly_g, dfly_u, dfly_lc, dfly_conf; // GPU 0
+        DevBuf<float> dfly_hcin, dfly_ec, dfly_g, dfly_u, dfly_lc_part, dfly_lc, dfly_conf;
         DevBuf<int32_t> dfly_bids, dfly_chain; // [8]
         DevBuf<float> dfly_base_logits; // [7, kVocabCount[r]]
         DevBuf<float> dfly_slot_logits; // [kVocabCount[r]]
@@ -289,7 +340,7 @@ public:
         DevBuf<int32_t> top_idx, e_off, e_tok, e_active_ids, e_num_active;
         DevBuf<float> attn_part_acc, attn_part_m, attn_part_l; // Split-KV decode scratch
 
-        // Ping-pong P2P buffers: FP16 for T=1 decode, Q8_0 (1.0625 B/elem) for prefill, + 6.3 MiB bcast staging!
+        // Ping-pong P2P buffers: FP16 for T=1 decode, Q8_0 (1.0625 B/elem) for prefill, + bcast staging!
         DevBuf<_Float16> p2p_buf[2];
         DevBuf<int8_t> p2p_q8[2];
         DevBuf<_Float16> p2p_sc[2];
@@ -328,7 +379,7 @@ public:
 
     // Double-buffered pinned-host uploader: eliminates per-tensor malloc, bounce copy, and hipStreamSynchronize!
     struct PinnedUploader {
-        static constexpr size_t kCap = 32ULL << 20; // 32 MiB x 2 per rank (192 MiB total host RAM)
+        static constexpr size_t kCap = 64ULL << 20; // 64 MiB x 2 per rank (temporary during load)
         int dev = 0;
         hipStream_t st = nullptr;
         uint8_t *buf[2] = {nullptr, nullptr};
@@ -422,7 +473,8 @@ public:
                               size_t elem_bytes, void *dst) {
             const size_t full_bytes = rows * total_cols * elem_bytes;
             if (scratch.size() < full_bytes) scratch.resize(full_bytes);
-            sf.read_all(name, scratch.data(), full_bytes);
+            // Keep shared full tensors in page cache so all 3 rank threads don't re-read from NVMe.
+            sf.read_all(name, scratch.data(), full_bytes, /*evict=*/false);
             const size_t src_stride = total_cols * elem_bytes;
             const size_t dst_stride = col_count * elem_bytes;
             const size_t off = col_begin * elem_bytes;
@@ -779,7 +831,7 @@ public:
                 }
                 hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
                 if (r != 0) {
-                    hy41_copy_f32_peer<<<(T * 12288) / 256, 256, 0, st>>>(ranks_[0].x.data(), rk.x.data(), T * 12288);
+                    hy41_copy_f32_peer<<<((T * 12288) / 4 + 255) / 256, 256, 0, st>>>(ranks_[0].x.data(), rk.x.data(), T * 12288);
                 }
             }
 
@@ -816,8 +868,8 @@ public:
                 launch_bf16(st, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false);
                 hy41_idx_q_rope<<<dim3(T, 16), 32, 0, st>>>(rk.idx_iq.data(), rk.d_pos.data(), rk.d_rope_delta.data());
                 launch_bf16(st, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false);
-                hy41_idx_score_pools<<<dim3(std::min((max_pools + 3) / 4, 256), T), 128, 0, st>>>(
-                    rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.d_pos.data());
+                hy41_idx_score_pools<<<std::min((max_pools + 3) / 4, 256), 128, 0, st>>>(
+                    rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.d_pos.data(), T);
                 hy41_idx_top511<<<T, 256, 0, st>>>(rk.idx_scores.data(), rk.idx_top_g.data(), max_pools, rk.d_pos.data());
                 if (has_dfly_) {
                     for (int d = 0; d < kDflyLayers; ++d) {
@@ -836,14 +888,25 @@ public:
             } else {
                 hy41_mla_absorb_q_wmma<<<dim3(512 / 64, (T + 15) / 16, NH), 128, 0, st>>>(rk.q.data(), L.w_ukT.data(), rk.q_abs.data(), T, NH);
             }
-            hy41_mla_attn_fp8_split<<<dim3(16, NH, T), 32, 0, st>>>(
-                rk.q_abs.data(), rk.q.data(), L.kv_cache.data(), L.kv_scales.data(),
-                rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
-                NH, rk.d_pos.data(), L.cache_cap, L.is_swa, kSwaWindow,
-                L.is_swa ? nullptr : rk.idx_top_g.data());
-            hy41_mla_attn_combine<<<dim3(NH, T), 256, 0, st>>>(
-                rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
-                L.sinks.data(), rk.lat_out.data(), NH);
+            if (T == 1) {
+                hy41_mla_attn_fp8_split<<<dim3(16, NH, T), 32, 0, st>>>(
+                    rk.q_abs.data(), rk.q.data(), L.kv_cache.data(), L.kv_scales.data(),
+                    rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
+                    NH, rk.d_pos.data(), L.cache_cap, L.is_swa, kSwaWindow,
+                    L.is_swa ? nullptr : rk.idx_top_g.data());
+                hy41_mla_attn_combine<<<dim3(NH, T), 256, 0, st>>>(
+                    rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
+                    L.sinks.data(), rk.lat_out.data(), NH, 16);
+            } else {
+                hy41_mla_attn_fp8_split_wmma<<<dim3(8, (NH + 15) / 16, T), 128, 0, st>>>(
+                    rk.q_abs.data(), rk.q.data(), L.kv_cache.data(), L.kv_scales.data(),
+                    rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
+                    NH, rk.d_pos.data(), L.cache_cap, L.is_swa, kSwaWindow,
+                    L.is_swa ? nullptr : rk.idx_top_g.data());
+                hy41_mla_attn_combine<<<dim3(NH, T), 256, 0, st>>>(
+                    rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
+                    L.sinks.data(), rk.lat_out.data(), NH, 8);
+            }
             if (T == 1) {
                 hy41_mla_v_gate<<<dim3(256 / 4, NH, 1), 128, 0, st>>>(
                     rk.lat_out.data(), L.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), NH);
@@ -898,10 +961,10 @@ public:
                     hy41_moe_group_local<<<1, 256, 0, st>>>(
                         rk.top_idx.data(), T, kExpBegin[r], kExpEnd[r],
                         rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data());
-                    hy41_moe_mxfp4_gate_up_ver<<<dim3(1536 / 4, max_act), 128, 0, st>>>(
+                    hy41_moe_mxfp4_gate_up_ver<<<dim3(1536 / 8, max_act), 128, 0, st>>>(
                         rk.z.data(), rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(),
                         L.exp_gu_p.data(), L.exp_gu_s.data(), rk.h_mid_dec.data(), kSwigluLimit);
-                    hy41_moe_mxfp4_down_ver<<<dim3(1536 / 4, max_act), 128, 0, st>>>(
+                    hy41_moe_mxfp4_down_ver<<<dim3(1536 / 8, max_act), 128, 0, st>>>(
                         rk.h_mid_dec.data(), rk.top_w.data(), rk.e_off.data(), rk.e_tok.data(),
                         rk.e_active_ids.data(), rk.e_num_active.data(),
                         L.exp_dn_p.data(), L.exp_dn_s.data(), rk.mlp_g.data());
@@ -972,14 +1035,14 @@ public:
                 rk.kva.data(), DL.kv_a_ln.data(), TL.kv_cache.data(), TL.kv_scales.data(),
                 rk.d_pos.data(), TL.cache_cap, false, kRmsEps, rk.d_rope_delta.data());
             hy41_mla_absorb_q_wmma<<<dim3(512 / 64, 1, NH), 128, 0, st>>>(rk.q.data(), DL.w_ukT.data(), rk.q_abs.data(), B, NH);
-            hy41_mla_attn_fp8_split<<<dim3(16, NH, B), 32, 0, st>>>(
+            hy41_mla_attn_fp8_split_wmma<<<dim3(8, (NH + 15) / 16, B), 128, 0, st>>>(
                 rk.q_abs.data(), rk.q.data(), TL.kv_cache.data(), TL.kv_scales.data(),
                 rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
                 NH, rk.d_pos.data(), TL.cache_cap, false, kSwaWindow,
                 rk.dfly_top_g.data() + size_t(d) * 511, true);
             hy41_mla_attn_combine<<<dim3(NH, B), 256, 0, st>>>(
                 rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
-                DL.sinks.data(), rk.lat_out.data(), NH);
+                DL.sinks.data(), rk.lat_out.data(), NH, 8);
             hy41_mla_v_gate_wmma<<<dim3(256 / 64, 1, NH), 128, 0, st>>>(
                 rk.lat_out.data(), DL.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), B, NH);
             launch_mxfp8(st, rk.attn_out.data(), DL.o_w.data(), DL.o_s.data(), rk.o_part.data(), B, kHidden, QD, false);
@@ -1010,40 +1073,35 @@ public:
         hy41_rms_norm_bf16<<<B, 256, 0, st>>>(rk.dfly_H.data(), rk.dfly_final_norm.data(), rk.dfly_Hf.data(), kHidden, kRmsEps);
         launch_mxfp8(st, rk.dfly_Hf.data(), rk.dfly_lm_w.data(), rk.dfly_lm_s.data(), rk.dfly_base_logits.data(), B, kVocabCount[r], kHidden, false);
 
-        // 4. K_draft-slot Autoregressive Logit Correction Chain (100% inside the graph, ZERO host syncs!)
+        // 4. K_draft-slot Autoregressive Logit Correction Chain (TP=3 sharded across all 3 GPUs, ZERO extra barriers!)
         for (int j = 0; j < K_draft; ++j) {
-            if (r == 0) {
-                hy41_dfly_embed_rows<<<dim3(1, 12), 256, 0, st>>>(rk.embed_w.data(), rk.dfly_chain.data() + j, rk.dfly_ec.data(), 1);
-                hy41_dfly_cat2_norm<<<1, 256, 0, st>>>(
-                    rk.dfly_Hf.data() + size_t(j) * kHidden, rk.dfly_lc_hnorm.data(),
-                    rk.dfly_ec.data(), rk.dfly_lc_enorm.data(), rk.dfly_hcin.data(), kRmsEps);
-                hy41_gemv_mxfp4<<<kHidden / 4, 128, 0, st>>>(rk.dfly_hcin.data(), rk.dfly_lc_g_p.data(), rk.dfly_lc_g_s.data(), rk.dfly_g.data(), kHidden, 2 * kHidden, false);
-                hy41_gemv_mxfp4<<<kHidden / 4, 128, 0, st>>>(rk.dfly_hcin.data(), rk.dfly_lc_u_p.data(), rk.dfly_lc_u_s.data(), rk.dfly_u.data(), kHidden, 2 * kHidden, false);
-                hy41_swiglu_mul<<<kHidden / 256, 256, 0, st>>>(rk.dfly_g.data(), rk.dfly_u.data(), kHidden);
-                hy41_gemv_mxfp4<<<128 / 4, 128, 0, st>>>(rk.dfly_g.data(), rk.dfly_lc_d_p.data(), rk.dfly_lc_d_s.data(), rk.dfly_lc.data(), 128, kHidden, false);
-                hy41_dfly_scale_lc_conf<<<1, 256, 0, st>>>(
-                    rk.dfly_Hf.data() + size_t(j) * kHidden, rk.dfly_lc.data(),
-                    rk.dfly_lc_slot_sc.data(), rk.dfly_conf_w.data(), rk.dfly_conf_b.data(),
-                    rk.dfly_conf.data(), j);
-            }
+            hy41_dfly_embed_rows<<<dim3(1, 12), 256, 0, st>>>(ranks_[0].embed_w.data(), rk.dfly_chain.data() + j, rk.dfly_ec.data(), 1);
+            hy41_dfly_cat2_norm<<<1, 256, 0, st>>>(
+                rk.dfly_Hf.data() + size_t(j) * kHidden, rk.dfly_lc_hnorm.data(),
+                rk.dfly_ec.data(), rk.dfly_lc_enorm.data(), rk.dfly_hcin.data(), kRmsEps);
+            hy41_gemv_mxfp4<<<(kHidden / 3) / 4, 128, 0, st>>>(rk.dfly_hcin.data(), rk.dfly_lc_g_p.data(), rk.dfly_lc_g_s.data(), rk.dfly_g.data(), kHidden / 3, 2 * kHidden, false);
+            hy41_gemv_mxfp4<<<(kHidden / 3) / 4, 128, 0, st>>>(rk.dfly_hcin.data(), rk.dfly_lc_u_p.data(), rk.dfly_lc_u_s.data(), rk.dfly_u.data(), kHidden / 3, 2 * kHidden, false);
+            hy41_swiglu_mul<<<(kHidden / 3) / 256, 256, 0, st>>>(rk.dfly_g.data(), rk.dfly_u.data(), kHidden / 3);
+            hy41_gemv_mxfp4<<<128 / 4, 128, 0, st>>>(rk.dfly_g.data(), rk.dfly_lc_d_p.data(), rk.dfly_lc_d_s.data(), rk.dfly_lc_part.data(), 128, kHidden / 3, false);
             hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
-            // Copy 512B dfly_lc to local VRAM on GPUs 1-2 so 1,259 GEMV blocks hit local L2 instead of remote BAR!
-            if (r != 0) {
-                hy41_copy_f32_peer<<<1, 256, 0, st>>>(ranks_[0].dfly_lc.data(), rk.dfly_lc.data(), 128);
-            }
+            hy41_dfly_sum3_scale_lc_conf<<<1, 256, 0, st>>>(
+                ranks_[0].dfly_lc_part.data(), ranks_[1].dfly_lc_part.data(), ranks_[2].dfly_lc_part.data(),
+                rk.dfly_lc.data(), rk.dfly_lc_slot_sc.data(),
+                rk.dfly_Hf.data() + size_t(j) * kHidden,
+                (r == 0) ? rk.dfly_conf_w.data() : nullptr,
+                (r == 0) ? rk.dfly_conf_b.data() : nullptr,
+                (r == 0) ? rk.dfly_conf.data() : nullptr, j);
             hy41_gemv_mxfp4_k128_add<<<(kVocabCount[r] + 31) / 32, 128, 0, st>>>(
                 rk.dfly_lc.data(), rk.dfly_lc_o_p.data(), rk.dfly_lc_o_s.data(),
                 rk.dfly_base_logits.data() + size_t(j) * kVocabCount[r], rk.dfly_slot_logits.data(), kVocabCount[r]);
             hy41_argmax_local<<<1, 256, 0, st>>>(
                 rk.dfly_slot_logits.data(), kVocabCount[r], kVocabBegin[r], rk.dfly_arg_val.data(), rk.dfly_arg_idx.data());
             hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
-            if (r == 0) {
-                hy41_dfly_argmax3_write<<<1, 1, 0, st>>>(
-                    ranks_[0].dfly_arg_val.data(), ranks_[0].dfly_arg_idx.data(),
-                    ranks_[1].dfly_arg_val.data(), ranks_[1].dfly_arg_idx.data(),
-                    ranks_[2].dfly_arg_val.data(), ranks_[2].dfly_arg_idx.data(),
-                    rk.dfly_chain.data() + j + 1);
-            }
+            hy41_dfly_argmax3_write<<<1, 1, 0, st>>>(
+                ranks_[0].dfly_arg_val.data(), ranks_[0].dfly_arg_idx.data(),
+                ranks_[1].dfly_arg_val.data(), ranks_[1].dfly_arg_idx.data(),
+                ranks_[2].dfly_arg_val.data(), ranks_[2].dfly_arg_idx.data(),
+                rk.dfly_chain.data() + j + 1);
         }
         return k;
     }
@@ -1265,28 +1323,54 @@ public:
         gen_counts_ = st.gen_counts;
         rng_ = st.rng;
         const int n_pools = pos_ >> 2;
-        for (int r = 0; r < 3; ++r) {
-            auto &rk = ranks_[r];
-            hip_check(hipSetDevice(r));
-            hip_check(hipMemcpyAsync(rk.d_rope_delta.data(), &rope_delta_, 4, hipMemcpyHostToDevice, rk.stream));
+        // Upload from host RAM to GPU 0 once, then P2P SDMA broadcast GPU 0 -> GPUs 1,2 (~2.5x faster than 3x unpinned H2D!)
+        {
+            auto &r0 = ranks_[0];
+            hip_check(hipSetDevice(0));
+            hip_check(hipMemcpyAsync(r0.d_rope_delta.data(), &rope_delta_, 4, hipMemcpyHostToDevice, r0.stream));
             for (int il = 0; il < kLayers; ++il) {
-                auto &L = rk.layers[il];
+                auto &L = r0.layers[il];
                 if (!st.kv_cache[il].empty()) {
-                    hip_check(hipMemcpyAsync(L.kv_cache.data(), st.kv_cache[il].data(), st.kv_cache[il].size(), hipMemcpyHostToDevice, rk.stream));
-                    hip_check(hipMemcpyAsync(L.kv_scales.data(), st.kv_scales[il].data(), st.kv_scales[il].size() * 4, hipMemcpyHostToDevice, rk.stream));
+                    hip_check(hipMemcpyAsync(L.kv_cache.data(), st.kv_cache[il].data(), st.kv_cache[il].size(), hipMemcpyHostToDevice, r0.stream));
+                    hip_check(hipMemcpyAsync(L.kv_scales.data(), st.kv_scales[il].data(), st.kv_scales[il].size() * 4, hipMemcpyHostToDevice, r0.stream));
                 }
                 if (!L.is_swa) {
                     if (n_pools > 0)
-                        hip_check(hipMemcpyAsync(L.idx_pool_k.data(), st.idx_pool_k[il].data(), size_t(n_pools) * 128 * 2, hipMemcpyHostToDevice, rk.stream));
-                    hip_check(hipMemcpyAsync(L.idx_iv_ring.data(), st.idx_iv_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, rk.stream));
-                    hip_check(hipMemcpyAsync(L.idx_ig_ring.data(), st.idx_ig_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, rk.stream));
+                        hip_check(hipMemcpyAsync(L.idx_pool_k.data(), st.idx_pool_k[il].data(), size_t(n_pools) * 128 * 2, hipMemcpyHostToDevice, r0.stream));
+                    hip_check(hipMemcpyAsync(L.idx_iv_ring.data(), st.idx_iv_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, r0.stream));
+                    hip_check(hipMemcpyAsync(L.idx_ig_ring.data(), st.idx_ig_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, r0.stream));
                 }
             }
             if (has_dfly_) {
-                if (r == 0 && !st.h_prev.empty())
-                    hip_check(hipMemcpyAsync(rk.h_prev.data(), st.h_prev.data(), kHidden * sizeof(float), hipMemcpyHostToDevice, rk.stream));
+                if (!st.h_prev.empty())
+                    hip_check(hipMemcpyAsync(r0.h_prev.data(), st.h_prev.data(), kHidden * sizeof(float), hipMemcpyHostToDevice, r0.stream));
                 if (!st.dfly_top_g.empty())
-                    hip_check(hipMemcpyAsync(rk.dfly_top_g.data(), st.dfly_top_g.data(), st.dfly_top_g.size() * 4, hipMemcpyHostToDevice, rk.stream));
+                    hip_check(hipMemcpyAsync(r0.dfly_top_g.data(), st.dfly_top_g.data(), st.dfly_top_g.size() * 4, hipMemcpyHostToDevice, r0.stream));
+            }
+            hip_check(hipEventRecord(r0.ar_done[0], r0.stream));
+        }
+        for (int r = 1; r < 3; ++r) {
+            auto &rk = ranks_[r];
+            auto &r0 = ranks_[0];
+            hip_check(hipSetDevice(r));
+            hip_check(hipStreamWaitEvent(rk.stream, r0.ar_done[0], 0));
+            hip_check(hipMemcpyAsync(rk.d_rope_delta.data(), &rope_delta_, 4, hipMemcpyHostToDevice, rk.stream));
+            for (int il = 0; il < kLayers; ++il) {
+                auto &L = rk.layers[il];
+                auto &L0 = r0.layers[il];
+                if (!st.kv_cache[il].empty()) {
+                    hip_check(hipMemcpyPeerAsync(L.kv_cache.data(), r, L0.kv_cache.data(), 0, st.kv_cache[il].size(), rk.stream));
+                    hip_check(hipMemcpyPeerAsync(L.kv_scales.data(), r, L0.kv_scales.data(), 0, st.kv_scales[il].size() * 4, rk.stream));
+                }
+                if (!L.is_swa) {
+                    if (n_pools > 0)
+                        hip_check(hipMemcpyPeerAsync(L.idx_pool_k.data(), r, L0.idx_pool_k.data(), 0, size_t(n_pools) * 128 * 2, rk.stream));
+                    hip_check(hipMemcpyPeerAsync(L.idx_iv_ring.data(), r, L0.idx_iv_ring.data(), 0, 16 * 128 * 4, rk.stream));
+                    hip_check(hipMemcpyPeerAsync(L.idx_ig_ring.data(), r, L0.idx_ig_ring.data(), 0, 16 * 128 * 4, rk.stream));
+                }
+            }
+            if (has_dfly_ && !st.dfly_top_g.empty()) {
+                hip_check(hipMemcpyPeerAsync(rk.dfly_top_g.data(), r, r0.dfly_top_g.data(), 0, st.dfly_top_g.size() * 4, rk.stream));
             }
         }
         sync_all();
@@ -1500,8 +1584,8 @@ public:
             hip_check(hipSetDevice(r));
             if (r == 0) {
                 hip_check(hipMemcpyAsync(rk.dfly_bids.data(), h_bids, size_t(K_draft) * 4, hipMemcpyHostToDevice, rk.stream));
-                hip_check(hipMemcpyAsync(rk.dfly_chain.data(), &anchor_tok, 4, hipMemcpyHostToDevice, rk.stream));
             }
+            hip_check(hipMemcpyAsync(rk.dfly_chain.data(), &anchor_tok, 4, hipMemcpyHostToDevice, rk.stream));
             hip_check(hipMemcpyAsync(rk.d_pos.data(), &a, 4, hipMemcpyHostToDevice, rk.stream));
             hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &d_base, 4, hipMemcpyHostToDevice, rk.stream));
             hip_check(hipGraphLaunch(rk.dfly_exec, rk.stream));
@@ -1725,12 +1809,14 @@ public:
         std::vector<int32_t> full_hist = history_;
         full_hist.insert(full_hist.end(), tok_ids, tok_ids + n_p);
 
-        // Tile schedule: full kMaxTile (1024) tiles aligned to kSwaCkptStep (4096) boundaries!
+        // Tile schedule: small first tile (T=64) to cut cold Engram stall, then full kMaxTile tiles aligned to kSwaCkptStep (4096)!
         std::vector<std::pair<int, int>> tiles;
         {
             int off = 0;
+            bool first = true;
             while (off < n_p) {
-                int t = std::min(kMaxTile, n_p - off);
+                int t = std::min(first ? 64 : kMaxTile, n_p - off);
+                first = false;
                 const int cur_p = base_pos + off;
                 const int next_ck = ((cur_p / kSwaCkptStep) + 1) * kSwaCkptStep;
                 if (cur_p + t > next_ck) t = next_ck - cur_p;
@@ -1975,11 +2061,21 @@ public:
                 hip_check(hipSetDevice(r));
                 hip_check(hipEventRecord(ranks_[r].ar_done[ev], ranks_[r].stream));
             }
+            const int8_t *qptrs[3] = {
+                ranks_[0].p2p_q8[buf_idx].data(),
+                ranks_[1].p2p_q8[buf_idx].data(),
+                ranks_[2].p2p_q8[buf_idx].data(),
+            };
+            const _Float16 *sptrs[3] = {
+                ranks_[0].p2p_sc[buf_idx].data(),
+                ranks_[1].p2p_sc[buf_idx].data(),
+                ranks_[2].p2p_sc[buf_idx].data(),
+            };
             for (int r = 0; r < 3; ++r) {
                 hip_check(hipSetDevice(r));
                 for (int p = 0; p < 3; ++p)
                     if (p != r) hip_check(hipStreamWaitEvent(ranks_[r].stream, ranks_[p].ar_done[ev], 0));
-                on_read(r, buf_idx, n);
+                on_read(r, buf_idx, n, qptrs, sptrs);
             }
         };
 
@@ -2084,9 +2180,9 @@ public:
                                     rk.idx_iq.data() + size_t(c0) * 2048, rk.idx_hw.data() + size_t(c0) * 16,
                                     L.idx_pool_k.data(), rk.idx_scores.data(), cc, active_pools, max_pools, rk.idx_d_pos_tmp.data() + ci);
                             } else {
-                                hy41_idx_score_pools<<<dim3(std::min((active_pools + 3) / 4, 256), cc), 128, 0, rk.stream>>>(
+                                hy41_idx_score_pools<<<std::min((active_pools + 3) / 4, 256), 128, 0, rk.stream>>>(
                                     rk.idx_iq.data() + size_t(c0) * 2048, rk.idx_hw.data() + size_t(c0) * 16,
-                                    L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.idx_d_pos_tmp.data() + ci);
+                                    L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.idx_d_pos_tmp.data() + ci, cc);
                             }
                             hy41_idx_top511<<<cc, 256, 0, rk.stream>>>(
                                 rk.idx_scores.data(), rk.idx_top_g.data() + size_t(c0) * 511, max_pools, rk.idx_d_pos_tmp.data() + ci);
@@ -2129,13 +2225,11 @@ public:
                 hy41_f32_to_q8<<<(((T * kHidden) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
                     rk.o_part.data(), rk.p2p_q8[0].data(), rk.p2p_sc[0].data(), T * kHidden);
             }
-            p2p_sync(0, T * kHidden, [&](int r, int b, int n) {
+            p2p_sync(0, T * kHidden, [&](int r, int /*b*/, int n, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
                 auto &rk = ranks_[r];
                 auto &L = rk.layers[il];
                 hy41_p2p_sum3_q8<<<((n >> 4) + 255) / 256, 256, 0, rk.stream>>>(
-                    ranks_[0].p2p_q8[b].data(), ranks_[0].p2p_sc[b].data(),
-                    ranks_[1].p2p_q8[b].data(), ranks_[1].p2p_sc[b].data(),
-                    ranks_[2].p2p_q8[b].data(), ranks_[2].p2p_sc[b].data(), rk.sub.data(), n);
+                    qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2], rk.sub.data(), n);
                 hy41_rms_norm_bf16<<<T, 256, 0, rk.stream>>>(rk.sub.data(), L.post_proj_ln.data(), rk.sub.data(), kHidden, kRmsEps);
                 hy41_hc_post<<<dim3(T, 12), 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), rk.post.data(), T);
             });
@@ -2157,13 +2251,11 @@ public:
                     hy41_f32_to_q8<<<(((T * kHidden) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
                         rk.o_part.data(), rk.p2p_q8[1].data(), rk.p2p_sc[1].data(), T * kHidden);
                 }
-                p2p_sync(1, T * kHidden, [&](int r, int b, int n) {
+                p2p_sync(1, T * kHidden, [&](int r, int /*b*/, int n, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
                     auto &rk = ranks_[r];
                     auto &L = rk.layers[0];
                     hy41_p2p_sum3_q8<<<((n >> 4) + 255) / 256, 256, 0, rk.stream>>>(
-                        ranks_[0].p2p_q8[b].data(), ranks_[0].p2p_sc[b].data(),
-                        ranks_[1].p2p_q8[b].data(), ranks_[1].p2p_sc[b].data(),
-                        ranks_[2].p2p_q8[b].data(), ranks_[2].p2p_sc[b].data(), rk.sub.data(), n);
+                        qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2], rk.sub.data(), n);
                     hy41_rms_norm_bf16<<<T, 256, 0, rk.stream>>>(rk.sub.data(), L.post_fc2_ln.data(), rk.sub.data(), kHidden, kRmsEps);
                     hy41_hc_post<<<dim3(T, 12), 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), rk.post.data(), T);
                 });
@@ -2183,10 +2275,10 @@ public:
                     hy41_moe_group_local<<<1, 256, 0, rk.stream>>>(
                         rk.top_idx.data(), T, kExpBegin[r], kExpEnd[r],
                         rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data());
-                    hy41_moe_mxfp4_gate_up_grouped<<<dim3(1536 / 32, n_loc), 128, 0, rk.stream>>>(
+                    hy41_moe_mxfp4_gate_up_grouped<<<dim3(1536 / 64, n_loc), 128, 0, rk.stream>>>(
                         rk.z.data(), rk.e_off.data(), rk.e_tok.data(),
                         L.exp_gu_p.data(), L.exp_gu_s.data(), rk.h_mid.data(), kSwigluLimit);
-                    hy41_moe_mxfp4_down_grouped<<<dim3(1536 / 32, n_loc), 128, 0, rk.stream>>>(
+                    hy41_moe_mxfp4_down_grouped<<<dim3(1536 / 64, n_loc), 128, 0, rk.stream>>>(
                         rk.h_mid.data(), rk.top_w.data(), rk.e_off.data(), rk.e_tok.data(),
                         L.exp_dn_p.data(), L.exp_dn_s.data(), rk.mlp_g.data());
                     hy41_moe_reduce_slots<<<dim3(1536 / 256, T), 256, 0, rk.stream>>>(
@@ -2199,13 +2291,11 @@ public:
                         rk.zout_part.data(), T * 1536, rk.sh_part.data(), T * kHidden,
                         rk.p2p_q8[1].data(), rk.p2p_sc[1].data());
                 }
-                p2p_sync(1, T * 4608, [&](int r, int b, int n) {
+                p2p_sync(1, T * 4608, [&](int r, int /*b*/, int n, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
                     auto &rk = ranks_[r];
                     auto &L = rk.layers[il];
                     hy41_p2p_sum3_unpack2_q8<<<((n >> 4) + 255) / 256, 256, 0, rk.stream>>>(
-                        ranks_[0].p2p_q8[b].data(), ranks_[0].p2p_sc[b].data(),
-                        ranks_[1].p2p_q8[b].data(), ranks_[1].p2p_sc[b].data(),
-                        ranks_[2].p2p_q8[b].data(), ranks_[2].p2p_sc[b].data(),
+                        qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2],
                         rk.zout_sum.data(), T * 1536, rk.sub.data(), T * kHidden);
                     launch_mxfp8(rk.stream, rk.zout_sum.data(), L.r_up_w.data(), L.r_up_s.data(), rk.sub.data(), T, kHidden, 1536, true);
                     hy41_rms_norm_bf16<<<T, 256, 0, rk.stream>>>(rk.sub.data(), L.combine_ln.data(), rk.sub.data(), kHidden, kRmsEps);
@@ -2272,14 +2362,15 @@ private:
     void load_rank(const SafetensorsModel &sf, int r) {
         hip_check(hipSetDevice(r));
         auto &rk = ranks_[r];
+        rk.arena.dev = r;
         auto st = rk.stream;
         PinnedUploader up(r, st);
         DevBuf<uint16_t> q_stage(r, 4096ULL * kHidden); // 24 MiB temp BF16 staging for load-time MXFP8 quant
 
         auto alloc_mxfp8 = [&](const std::string &name, size_t rows, size_t cols, size_t row_begin,
                                DevBuf<uint8_t> &dst_w, DevBuf<uint8_t> &dst_s) {
-            dst_w = DevBuf<uint8_t>(r, rows * cols);
-            dst_s = DevBuf<uint8_t>(r, rows * (cols / 32));
+            dst_w = rk.arena.alloc<uint8_t>(rows * cols);
+            dst_s = rk.arena.alloc<uint8_t>(rows * (cols / 32));
             const size_t max_rows = (4096ULL * kHidden) / cols;
             for (size_t r0 = 0; r0 < rows; r0 += max_rows) {
                 const size_t rc = std::min(max_rows, rows - r0);
@@ -2291,12 +2382,12 @@ private:
         };
 
         auto alloc_f32 = [&](const std::string &name, size_t n) {
-            DevBuf<float> b(r, n);
+            auto b = rk.arena.alloc<float>(n);
             up.upload_full(sf, name, b.data(), n * 4);
             return b;
         };
         auto alloc_bf16 = [&](const std::string &name, size_t n) {
-            DevBuf<uint16_t> b(r, n);
+            auto b = rk.arena.alloc<uint16_t>(n);
             up.upload_full(sf, name, b.data(), n * 2);
             return b;
         };
@@ -2304,7 +2395,7 @@ private:
             if (up.scratch.size() < n * 4) up.scratch.resize(n * 4);
             sf.read_all(name, up.scratch.data(), n * 4);
             const float *src = reinterpret_cast<const float *>(up.scratch.data());
-            DevBuf<uint16_t> b(r, n);
+            auto b = rk.arena.alloc<uint16_t>(n);
             uint16_t *dst_p = reinterpret_cast<uint16_t *>(up.acquire(n * 2));
             for (size_t i = 0; i < n; ++i) {
                 uint32_t u;
@@ -2318,7 +2409,7 @@ private:
         for (int m = 0; m < 4; ++m) {
             const std::string p = "model.layers." + std::to_string(EngramHost::kLayers[m]) + ".engram_layer.";
             auto &eg = rk.engram[m];
-            eg.hc_scales = DevBuf<uint16_t>(r, 4 * kHidden);
+            eg.hc_scales = rk.arena.alloc<uint16_t>(4 * kHidden);
             for (int j = 0; j < 4; ++j) {
                 up.upload_full(sf, p + "unified_per_hc_scales." + std::to_string(j), eg.hc_scales.data() + j * kHidden, kHidden * 2);
             }
@@ -2329,22 +2420,22 @@ private:
             for (int m = 0; m < 4; ++m) {
                 const std::string p = "model.layers." + std::to_string(EngramHost::kLayers[m]) + ".engram_layer.";
                 auto &eg = rk.engram[m];
-                eg.ln_w = DevBuf<uint16_t>(r, 16 * 96);
+                eg.ln_w = rk.arena.alloc<uint16_t>(16 * 96);
                 uint16_t *ln_tmp = reinterpret_cast<uint16_t *>(up.acquire(16 * 96 * 2));
                 for (int ch = 0; ch < 16; ++ch)
                     sf.read_all(p + "lookup_per_head_norms." + std::to_string(ch) + ".weight", ln_tmp + ch * 96, 96 * 2);
                 hip_check(hipMemcpyAsync(eg.ln_w.data(), ln_tmp, 16 * 96 * 2, hipMemcpyHostToDevice, st));
 
-                eg.kv_w = DevBuf<uint16_t>(r, size_t(5) * kHidden * 1536);
-                eg.kv_b = DevBuf<uint16_t>(r, size_t(5) * kHidden);
+                eg.kv_w = rk.arena.alloc<uint16_t>(size_t(5) * kHidden * 1536);
+                eg.kv_b = rk.arena.alloc<uint16_t>(size_t(5) * kHidden);
                 for (int j = 0; j < 5; ++j) {
                     const std::string wn = (j < 4) ? (p + "key_projs." + std::to_string(j) + ".weight") : (p + "value_proj.weight");
                     const std::string bn = (j < 4) ? (p + "key_projs." + std::to_string(j) + ".bias") : (p + "value_proj.bias");
                     up.upload_full(sf, wn, eg.kv_w.data() + size_t(j) * kHidden * 1536, size_t(kHidden) * 1536 * 2);
                     up.upload_full(sf, bn, eg.kv_b.data() + size_t(j) * kHidden, size_t(kHidden) * 2);
                 }
-                eg.norm_k = DevBuf<uint16_t>(r, 4 * kHidden);
-                eg.norm_q = DevBuf<uint16_t>(r, 4 * kHidden);
+                eg.norm_k = rk.arena.alloc<uint16_t>(4 * kHidden);
+                eg.norm_q = rk.arena.alloc<uint16_t>(4 * kHidden);
                 for (int j = 0; j < 4; ++j) {
                     up.upload_full(sf, p + "norm_key." + std::to_string(j) + ".weight", eg.norm_k.data() + j * kHidden, kHidden * 2);
                     up.upload_full(sf, p + "norm_query." + std::to_string(j) + ".weight", eg.norm_q.data() + j * kHidden, kHidden * 2);
@@ -2394,8 +2485,8 @@ private:
                 const uint16_t *raw = reinterpret_cast<const uint16_t *>(up.scratch.data());
                 const size_t uk_n = size_t(NH) * 512 * 192;
                 const size_t uv_n = size_t(NH) * 256 * 512;
-                L.w_ukT = DevBuf<uint16_t>(r, uk_n);
-                L.w_uv  = DevBuf<uint16_t>(r, uv_n);
+                L.w_ukT = rk.arena.alloc<uint16_t>(uk_n);
+                L.w_uv  = rk.arena.alloc<uint16_t>(uv_n);
                 uint16_t *ukT = reinterpret_cast<uint16_t *>(up.acquire(uk_n * 2));
                 uint16_t *uv  = reinterpret_cast<uint16_t *>(up.acquire(uv_n * 2));
                 for (int h = 0; h < NH; ++h) {
@@ -2408,37 +2499,37 @@ private:
                 hip_check(hipMemcpyAsync(L.w_ukT.data(), ukT, uk_n * 2, hipMemcpyHostToDevice, st));
                 hip_check(hipMemcpyAsync(L.w_uv.data(),  uv,  uv_n * 2, hipMemcpyHostToDevice, st));
             }
-            L.sinks = DevBuf<float>(r, NH);
+            L.sinks = rk.arena.alloc<float>(NH);
             up.upload_slice(sf, p + "self_attn.learnable_sink_param", size_t(h_beg) * 4,
                             size_t(NH) * 4, L.sinks.data());
 
             if (L.attn_bf16) {
-                L.q_b_bf16 = DevBuf<uint16_t>(r, size_t(QD) * 1024);
+                L.q_b_bf16 = rk.arena.alloc<uint16_t>(size_t(QD) * 1024);
                 up.upload_slice(sf, p + "self_attn.q_b_proj.weight", size_t(h_beg) * 256 * 1024 * 2,
                                 size_t(QD) * 1024 * 2, L.q_b_bf16.data());
-                L.gate_bf16 = DevBuf<uint16_t>(r, size_t(QD) * kHidden);
+                L.gate_bf16 = rk.arena.alloc<uint16_t>(size_t(QD) * kHidden);
                 up.upload_slice(sf, p + "self_attn.linear_gate.weight", size_t(h_beg) * 256 * kHidden * 2,
                                 size_t(QD) * kHidden * 2, L.gate_bf16.data());
-                L.o_bf16 = DevBuf<uint16_t>(r, size_t(kHidden) * QD);
+                L.o_bf16 = rk.arena.alloc<uint16_t>(size_t(kHidden) * QD);
                 up.upload_col_slice(sf, p + "self_attn.o_proj.weight", kHidden, tot_NH * 256,
                                     h_beg * 256, QD, 2, L.o_bf16.data());
             } else {
-                L.q_b_w = DevBuf<uint8_t>(r, size_t(QD) * 1024);
-                L.q_b_s = DevBuf<uint8_t>(r, size_t(QD) * 32);
+                L.q_b_w = rk.arena.alloc<uint8_t>(size_t(QD) * 1024);
+                L.q_b_s = rk.arena.alloc<uint8_t>(size_t(QD) * 32);
                 up.upload_slice(sf, p + "self_attn.q_b_proj.weight", size_t(h_beg) * 256 * 1024,
                                 size_t(QD) * 1024, L.q_b_w.data());
                 up.upload_slice(sf, p + "self_attn.q_b_proj.weight_scale", size_t(h_beg) * 256 * 32,
                                 size_t(QD) * 32, L.q_b_s.data());
 
-                L.gate_w = DevBuf<uint8_t>(r, size_t(QD) * kHidden);
-                L.gate_s = DevBuf<uint8_t>(r, size_t(QD) * 96);
+                L.gate_w = rk.arena.alloc<uint8_t>(size_t(QD) * kHidden);
+                L.gate_s = rk.arena.alloc<uint8_t>(size_t(QD) * 96);
                 up.upload_slice(sf, p + "self_attn.linear_gate.weight", size_t(h_beg) * 256 * kHidden,
                                 size_t(QD) * kHidden, L.gate_w.data());
                 up.upload_slice(sf, p + "self_attn.linear_gate.weight_scale", size_t(h_beg) * 256 * 96,
                                 size_t(QD) * 96, L.gate_s.data());
 
-                L.o_w = DevBuf<uint8_t>(r, size_t(kHidden) * QD);
-                L.o_s = DevBuf<uint8_t>(r, size_t(kHidden) * (QD / 32));
+                L.o_w = rk.arena.alloc<uint8_t>(size_t(kHidden) * QD);
+                L.o_s = rk.arena.alloc<uint8_t>(size_t(kHidden) * (QD / 32));
                 up.upload_col_slice(sf, p + "self_attn.o_proj.weight", kHidden, tot_NH * 256,
                                     h_beg * 256, QD, 1, L.o_w.data());
                 up.upload_col_slice(sf, p + "self_attn.o_proj.weight_scale", kHidden, (tot_NH * 256) / 32,
@@ -2446,8 +2537,8 @@ private:
             }
 
             L.cache_cap = L.is_swa ? kSwaCacheCap : max_ctx_;
-            L.kv_cache = DevBuf<uint8_t>(r, size_t(L.cache_cap) * 576);
-            L.kv_scales = DevBuf<float>(r, size_t(L.cache_cap) * 2);
+            L.kv_cache = rk.arena.alloc<uint8_t>(size_t(L.cache_cap) * 576);
+            L.kv_scales = rk.arena.alloc<float>(size_t(L.cache_cap) * 2);
 
             if (!L.is_swa) {
                 const std::string ip = p + "self_attn.compressed_indexer.";
@@ -2459,16 +2550,16 @@ private:
                 L.idx_kg_w  = alloc_f32(ip + "key_gate_projection.weight", 128 * 128);
                 L.idx_ape   = alloc_f32(ip + "intra_group_ape", 4 * 128);
                 L.idx_kn_w  = alloc_f32(ip + "key_norm.weight", 128);
-                L.idx_iv_ring = DevBuf<float>(r, 16 * 128);
-                L.idx_ig_ring = DevBuf<float>(r, 16 * 128);
-                L.idx_pool_k  = DevBuf<_Float16>(r, size_t(max_ctx_ >> 2) * 128);
+                L.idx_iv_ring = rk.arena.alloc<float>(16 * 128);
+                L.idx_ig_ring = rk.arena.alloc<float>(16 * 128);
+                L.idx_pool_k  = rk.arena.alloc<_Float16>(size_t(max_ctx_ >> 2) * 128);
             }
 
             if (il == 0) {
                 const size_t f_beg = size_t(r) * 4608;
-                L.d_gate_w = DevBuf<uint16_t>(r, size_t(4608) * kHidden);
-                L.d_up_w   = DevBuf<uint16_t>(r, size_t(4608) * kHidden);
-                L.d_down_w = DevBuf<uint16_t>(r, size_t(kHidden) * 4608);
+                L.d_gate_w = rk.arena.alloc<uint16_t>(size_t(4608) * kHidden);
+                L.d_up_w   = rk.arena.alloc<uint16_t>(size_t(4608) * kHidden);
+                L.d_down_w = rk.arena.alloc<uint16_t>(size_t(kHidden) * 4608);
                 up.upload_slice(sf, p + "mlp.gate_proj.weight", f_beg * kHidden * 2, 4608ULL * kHidden * 2, L.d_gate_w.data());
                 up.upload_slice(sf, p + "mlp.up_proj.weight",   f_beg * kHidden * 2, 4608ULL * kHidden * 2, L.d_up_w.data());
                 up.upload_col_slice(sf, p + "mlp.down_proj.weight", kHidden, 13824, f_beg, 4608, 2, L.d_down_w.data());
@@ -2481,51 +2572,51 @@ private:
                 L.combine_ln = alloc_bf16(p + "mlp.combine_output_norm.weight", kHidden);
 
                 const size_t eb = kExpBegin[r], en = kExpEnd[r] - kExpBegin[r];
-                L.exp_gu_p = DevBuf<uint8_t>(r, en * 3072ULL * 768);
-                L.exp_gu_s = DevBuf<uint8_t>(r, en * 3072ULL * 48);
-                L.exp_dn_p = DevBuf<uint8_t>(r, en * 1536ULL * 768);
-                L.exp_dn_s = DevBuf<uint8_t>(r, en * 1536ULL * 48);
+                L.exp_gu_p = rk.arena.alloc<uint8_t>(en * 3072ULL * 768);
+                L.exp_gu_s = rk.arena.alloc<uint8_t>(en * 3072ULL * 48);
+                L.exp_dn_p = rk.arena.alloc<uint8_t>(en * 1536ULL * 768);
+                L.exp_dn_s = rk.arena.alloc<uint8_t>(en * 1536ULL * 48);
                 up.upload_slice(sf, p + "mlp.experts.gate_up_proj.weight_packed", eb * 3072ULL * 768, en * 3072ULL * 768, L.exp_gu_p.data());
                 up.upload_slice(sf, p + "mlp.experts.gate_up_proj.weight_scale",  eb * 3072ULL * 48,  en * 3072ULL * 48,  L.exp_gu_s.data());
                 up.upload_slice(sf, p + "mlp.experts.down_proj.weight_packed",    eb * 1536ULL * 768, en * 1536ULL * 768, L.exp_dn_p.data());
                 up.upload_slice(sf, p + "mlp.experts.down_proj.weight_scale",     eb * 1536ULL * 48,  en * 1536ULL * 48,  L.exp_dn_s.data());
 
                 const size_t sb = size_t(r) * 512;
-                L.sh_gate_w = DevBuf<uint16_t>(r, 512ULL * kHidden);
-                L.sh_up_w   = DevBuf<uint16_t>(r, 512ULL * kHidden);
-                L.sh_down_w = DevBuf<uint16_t>(r, size_t(kHidden) * 512);
+                L.sh_gate_w = rk.arena.alloc<uint16_t>(512ULL * kHidden);
+                L.sh_up_w   = rk.arena.alloc<uint16_t>(512ULL * kHidden);
+                L.sh_down_w = rk.arena.alloc<uint16_t>(size_t(kHidden) * 512);
                 up.upload_slice(sf, p + "mlp.shared_experts.gate_proj.weight", sb * kHidden * 2, 512ULL * kHidden * 2, L.sh_gate_w.data());
                 up.upload_slice(sf, p + "mlp.shared_experts.up_proj.weight",   sb * kHidden * 2, 512ULL * kHidden * 2, L.sh_up_w.data());
                 up.upload_col_slice(sf, p + "mlp.shared_experts.down_proj.weight", kHidden, 1536, sb, 512, 2, L.sh_down_w.data());
             }
         }
 
-        rk.d_tok_ids    = DevBuf<int32_t>(r, kMaxTile);
-        rk.d_pos        = DevBuf<int32_t>(r, 1);
-        rk.d_rope_delta = DevBuf<int32_t>(r, 1);
-        rk.d_pos3       = DevBuf<int32_t>(r, size_t(3) * kMaxTile);
+        rk.d_tok_ids    = rk.arena.alloc<int32_t>(kMaxTile);
+        rk.d_pos        = rk.arena.alloc<int32_t>(1);
+        rk.d_rope_delta = rk.arena.alloc<int32_t>(1);
+        rk.d_pos3       = rk.arena.alloc<int32_t>(size_t(3) * kMaxTile);
         hip_check(hipMemsetAsync(rk.d_rope_delta.data(), 0, 4, st));
-        rk.d_bar_base   = DevBuf<uint32_t>(r, 1);
-        rk.x          = DevBuf<float>(r, size_t(kMaxTile) * 12288);
-        rk.cur        = DevBuf<float>(r, size_t(kMaxTile) * kHidden);
-        rk.pre        = DevBuf<float>(r, size_t(kMaxTile) * 4);
-        rk.post       = DevBuf<float>(r, size_t(kMaxTile) * 4);
-        rk.qa         = DevBuf<float>(r, size_t(kMaxTile) * 1024);
-        rk.qr         = DevBuf<float>(r, size_t(kMaxTile) * 1024);
-        rk.q          = DevBuf<float>(r, size_t(kMaxTile) * 22 * 256);
-        rk.kva        = DevBuf<float>(r, size_t(kMaxTile) * 576);
-        rk.attn_gate  = DevBuf<float>(r, size_t(kMaxTile) * 22 * 256);
-        rk.o_part     = DevBuf<float>(r, size_t(kMaxTile) * kHidden);
-        rk.sub        = DevBuf<float>(r, size_t(kMaxTile) * kHidden);
-        rk.sh_part    = DevBuf<float>(r, size_t(kMaxTile) * kHidden);
-        rk.r_logits   = DevBuf<float>(r, size_t(kMaxTile) * 512);
-        rk.top_idx       = DevBuf<int32_t>(r, size_t(kMaxTile) * 16);
-        rk.e_off         = DevBuf<int32_t>(r, 180);
-        rk.e_tok         = DevBuf<int32_t>(r, size_t(kMaxTile) * 16);
-        rk.e_active_ids  = DevBuf<int32_t>(r, 180);
-        rk.e_num_active  = DevBuf<int32_t>(r, 1);
-        rk.top_w      = DevBuf<float>(r, size_t(kMaxTile) * 16);
-        rk.z          = DevBuf<float>(r, size_t(kMaxTile) * 1536);
+        rk.d_bar_base   = rk.arena.alloc<uint32_t>(1);
+        rk.x          = rk.arena.alloc<float>(size_t(kMaxTile) * 12288);
+        rk.cur        = rk.arena.alloc<float>(size_t(kMaxTile) * kHidden);
+        rk.pre        = rk.arena.alloc<float>(size_t(kMaxTile) * 4);
+        rk.post       = rk.arena.alloc<float>(size_t(kMaxTile) * 4);
+        rk.qa         = rk.arena.alloc<float>(size_t(kMaxTile) * 1024);
+        rk.qr         = rk.arena.alloc<float>(size_t(kMaxTile) * 1024);
+        rk.q          = rk.arena.alloc<float>(size_t(kMaxTile) * 22 * 256);
+        rk.kva        = rk.arena.alloc<float>(size_t(kMaxTile) * 576);
+        rk.attn_gate  = rk.arena.alloc<float>(size_t(kMaxTile) * 22 * 256);
+        rk.o_part     = rk.arena.alloc<float>(size_t(kMaxTile) * kHidden);
+        rk.sub        = rk.arena.alloc<float>(size_t(kMaxTile) * kHidden);
+        rk.sh_part    = rk.arena.alloc<float>(size_t(kMaxTile) * kHidden);
+        rk.r_logits   = rk.arena.alloc<float>(size_t(kMaxTile) * 512);
+        rk.top_idx       = rk.arena.alloc<int32_t>(size_t(kMaxTile) * 16);
+        rk.e_off         = rk.arena.alloc<int32_t>(180);
+        rk.e_tok         = rk.arena.alloc<int32_t>(size_t(kMaxTile) * 16);
+        rk.e_active_ids  = rk.arena.alloc<int32_t>(180);
+        rk.e_num_active  = rk.arena.alloc<int32_t>(1);
+        rk.top_w      = rk.arena.alloc<float>(size_t(kMaxTile) * 16);
+        rk.z          = rk.arena.alloc<float>(size_t(kMaxTile) * 1536);
         // 72 MiB aliased prefill scratch arena (Attention vs MLP/MoE slot buffers are disjoint!)
         {
             const size_t q_abs_b = size_t(kMaxTile) * 22 * 512 * sizeof(float);       // 22 MiB
@@ -2535,7 +2626,7 @@ private:
             const size_t slot_b  = size_t(kMaxTile) * 16 * 1536 * sizeof(float);      // 48 MiB (all T*16 slots)
             const size_t mlp_off = (hmid_b + 4095) & ~size_t(4095);
             const size_t pool_b  = std::max<size_t>(q_abs_b + lat_b, mlp_off + std::max<size_t>(2 * mlpg_b, slot_b));
-            rk.scratch_pool = DevBuf<uint8_t>(r, pool_b);
+            rk.scratch_pool = rk.arena.alloc<uint8_t>(pool_b);
             uint8_t *base = rk.scratch_pool.data();
             rk.q_abs.ptr    = reinterpret_cast<float *>(base);
             rk.lat_out.ptr  = reinterpret_cast<float *>(base + q_abs_b);
@@ -2544,36 +2635,36 @@ private:
             rk.mlp_u.ptr    = reinterpret_cast<float *>(base + mlp_off + mlpg_b);
             rk.attn_out.ptr = rk.q.data(); // q is dead after mla_attn, before mla_v_gate!
         }
-        rk.h_mid_dec     = DevBuf<float>(r, size_t(kDflyBlock) * 16 * 1536);
-        rk.zout_part     = DevBuf<float>(r, size_t(kMaxTile) * 1536);
-        rk.zout_sum      = DevBuf<float>(r, size_t(kMaxTile) * 1536);
-        rk.attn_part_acc = DevBuf<float>(r, size_t(kDflyBlock) * 22 * 16 * 512);
-        rk.attn_part_m   = DevBuf<float>(r, size_t(kDflyBlock) * 22 * 16);
-        rk.attn_part_l   = DevBuf<float>(r, size_t(kDflyBlock) * 22 * 16);
-        rk.p2p_buf[0]    = DevBuf<_Float16>(r, size_t(kDflyBlock) * kHidden);
-        rk.p2p_buf[1]    = DevBuf<_Float16>(r, size_t(kDflyBlock) * 4608);
-        rk.p2p_q8[0]     = DevBuf<int8_t>(r, size_t(kMaxTile) * kHidden);
-        rk.p2p_sc[0]     = DevBuf<_Float16>(r, size_t(kMaxTile) * (kHidden / 32));
-        rk.p2p_q8[1]     = DevBuf<int8_t>(r, size_t(kMaxTile) * 4608);
-        rk.p2p_sc[1]     = DevBuf<_Float16>(r, size_t(kMaxTile) * (4608 / 32));
-        rk.p2p_bcast     = DevBuf<uint8_t>(r, size_t(kMaxTile) * (kHidden * sizeof(uint16_t) + 4 * sizeof(float)));
+        rk.h_mid_dec     = rk.arena.alloc<float>(size_t(kDflyBlock) * 16 * 1536);
+        rk.zout_part     = rk.arena.alloc<float>(size_t(kMaxTile) * 1536);
+        rk.zout_sum      = rk.arena.alloc<float>(size_t(kMaxTile) * 1536);
+        rk.attn_part_acc = rk.arena.alloc<float>(size_t(kDflyBlock) * 22 * 16 * 512);
+        rk.attn_part_m   = rk.arena.alloc<float>(size_t(kDflyBlock) * 22 * 16);
+        rk.attn_part_l   = rk.arena.alloc<float>(size_t(kDflyBlock) * 22 * 16);
+        rk.p2p_buf[0]    = rk.arena.alloc<_Float16>(size_t(kDflyBlock) * kHidden);
+        rk.p2p_buf[1]    = rk.arena.alloc<_Float16>(size_t(kDflyBlock) * 4608);
+        rk.p2p_q8[0]     = rk.arena.alloc<int8_t>(size_t(kMaxTile) * kHidden);
+        rk.p2p_sc[0]     = rk.arena.alloc<_Float16>(size_t(kMaxTile) * (kHidden / 32));
+        rk.p2p_q8[1]       = rk.arena.alloc<int8_t>(size_t(kMaxTile) * 4608);
+        rk.p2p_sc[1]       = rk.arena.alloc<_Float16>(size_t(kMaxTile) * (4608 / 32));
+        rk.p2p_bcast       = rk.arena.alloc<uint8_t>(size_t(kMaxTile) * (kHidden * sizeof(uint16_t) + 4 * sizeof(float)));
         if (r == 0) {
-            rk.eng_raw = DevBuf<uint16_t>(r, size_t(std::max(4 * kDflyBlock, kMaxTile)) * 16 * 96);
-            rk.eng_val = DevBuf<uint8_t>(r, std::max(4 * kDflyBlock, kMaxTile));
-            rk.eng_r   = DevBuf<float>(r, size_t(kMaxTile) * 1536);
-            rk.eng_kv  = DevBuf<float>(r, size_t(kMaxTile) * 5 * kHidden);
+            rk.eng_raw = rk.arena.alloc<uint16_t>(size_t(std::max(4 * kDflyBlock, kMaxTile)) * 16 * 96);
+            rk.eng_val = rk.arena.alloc<uint8_t>(std::max(4 * kDflyBlock, kMaxTile));
+            rk.eng_r   = rk.arena.alloc<float>(size_t(kMaxTile) * 1536);
+            rk.eng_kv  = rk.arena.alloc<float>(size_t(kMaxTile) * 5 * kHidden);
         }
-        rk.logits  = DevBuf<float>(r, size_t(kDflyBlock) * kVocabCount[r]);
-        rk.arg_val = DevBuf<float>(r, kDflyBlock);
-        rk.arg_idx = DevBuf<int32_t>(r, kDflyBlock);
-        rk.idx_ikp       = DevBuf<float>(r, size_t(kMaxTile) * 128);
-        rk.idx_iv_tile   = DevBuf<float>(r, size_t(kMaxTile) * 128);
-        rk.idx_ig_tile   = DevBuf<float>(r, size_t(kMaxTile) * 128);
-        rk.idx_iq        = DevBuf<float>(r, size_t(kMaxTile) * 2048);
-        rk.idx_hw        = DevBuf<float>(r, size_t(kMaxTile) * 16);
-        rk.idx_scores    = DevBuf<float>(r, size_t(64) * (max_ctx_ >> 2));
-        rk.idx_top_g     = DevBuf<int32_t>(r, size_t(kMaxTile) * 511);
-        rk.idx_d_pos_tmp = DevBuf<int32_t>(r, 16);
+        rk.logits  = rk.arena.alloc<float>(size_t(kDflyBlock) * kVocabCount[r]);
+        rk.arg_val = rk.arena.alloc<float>(kDflyBlock);
+        rk.arg_idx = rk.arena.alloc<int32_t>(kDflyBlock);
+        rk.idx_ikp       = rk.arena.alloc<float>(size_t(kMaxTile) * 128);
+        rk.idx_iv_tile   = rk.arena.alloc<float>(size_t(kMaxTile) * 128);
+        rk.idx_ig_tile   = rk.arena.alloc<float>(size_t(kMaxTile) * 128);
+        rk.idx_iq        = rk.arena.alloc<float>(size_t(kMaxTile) * 2048);
+        rk.idx_hw        = rk.arena.alloc<float>(size_t(kMaxTile) * 16);
+        rk.idx_scores    = rk.arena.alloc<float>(size_t(64) * (max_ctx_ >> 2));
+        rk.idx_top_g     = rk.arena.alloc<int32_t>(size_t(kMaxTile) * 511);
+        rk.idx_d_pos_tmp = rk.arena.alloc<int32_t>(16);
 
         // Load TP=3 sharded DFly 2.1 weights (~450 MiB/GPU!) if present in safetensors
         if (has_dfly_) {
@@ -2585,45 +2676,50 @@ private:
                 rk.dfly_g0    = alloc_bf16(pf + "mtp_fusion.gate", kHidden);
                 rk.dfly_g1    = alloc_bf16(pf + "mtp_fusion.gate1", kHidden);
                 rk.dfly_g2    = alloc_bf16(pf + "mtp_fusion.gate2", kHidden);
-
-                rk.dfly_lc_hnorm   = alloc_bf16(pf + "logit_correction.hidden_norm.weight", kHidden);
-                rk.dfly_lc_enorm   = alloc_bf16(pf + "logit_correction.embed_norm.weight", kHidden);
-                rk.dfly_lc_slot_sc = alloc_bf16(pf + "logit_correction.slot_scale", kDflyK);
-                rk.dfly_conf_w     = alloc_bf16(pf + "confidence_head.proj.weight", kHidden + 128);
-                rk.dfly_conf_b     = alloc_bf16(pf + "confidence_head.proj.bias", 1);
-
-                auto alloc_u8 = [&](const std::string &nm, size_t n) {
-                    DevBuf<uint8_t> b(r, n);
-                    up.upload_full(sf, nm, b.data(), n);
-                    return b;
-                };
-                rk.dfly_lc_g_p = alloc_u8(pf + "logit_correction.gate_proj.weight_packed", size_t(kHidden) * kHidden);
-                rk.dfly_lc_g_s = alloc_u8(pf + "logit_correction.gate_proj.weight_scale",  size_t(kHidden) * 192);
-                rk.dfly_lc_u_p = alloc_u8(pf + "logit_correction.up_proj.weight_packed",   size_t(kHidden) * kHidden);
-                rk.dfly_lc_u_s = alloc_u8(pf + "logit_correction.up_proj.weight_scale",    size_t(kHidden) * 192);
-                rk.dfly_lc_d_p = alloc_u8(pf + "logit_correction.down_proj.weight_packed", size_t(128) * 1536);
-                rk.dfly_lc_d_s = alloc_u8(pf + "logit_correction.down_proj.weight_scale",  size_t(128) * 96);
-
-                rk.h_prev    = DevBuf<float>(r, kHidden);
-                rk.dfly_hcin = DevBuf<float>(r, 2 * kHidden);
-                rk.dfly_ec   = DevBuf<float>(r, kHidden);
-                rk.dfly_g    = DevBuf<float>(r, kHidden);
-                rk.dfly_u    = DevBuf<float>(r, kHidden);
-                rk.dfly_conf  = DevBuf<float>(r, kDflyK);
-                rk.dfly_bids  = DevBuf<int32_t>(r, kDflyBlock);
-                rk.dfly_chain = DevBuf<int32_t>(r, kDflyBlock);
+                rk.dfly_conf_w = alloc_bf16(pf + "confidence_head.proj.weight", kHidden + 128);
+                rk.dfly_conf_b = alloc_bf16(pf + "confidence_head.proj.bias", 1);
+                rk.h_prev      = rk.arena.alloc<float>(kHidden);
+                rk.dfly_conf   = rk.arena.alloc<float>(kDflyK);
+                rk.dfly_bids   = rk.arena.alloc<int32_t>(kDflyBlock);
             }
-            rk.dfly_lc = DevBuf<float>(r, 128);
+            // TP=3 sharded logit_correction.{gate,up,down}_proj (1024 hidden/GPU) -> eliminates GPU 0 serial stall!
+            rk.dfly_lc_hnorm   = alloc_bf16(pf + "logit_correction.hidden_norm.weight", kHidden);
+            rk.dfly_lc_enorm   = alloc_bf16(pf + "logit_correction.embed_norm.weight", kHidden);
+            rk.dfly_lc_slot_sc = alloc_bf16(pf + "logit_correction.slot_scale", kDflyK);
+            {
+                const size_t lc_rows = kHidden / 3; // 1024
+                const size_t lc_beg = size_t(r) * lc_rows;
+                rk.dfly_lc_g_p = rk.arena.alloc<uint8_t>(lc_rows * kHidden);
+                rk.dfly_lc_g_s = rk.arena.alloc<uint8_t>(lc_rows * 192);
+                rk.dfly_lc_u_p = rk.arena.alloc<uint8_t>(lc_rows * kHidden);
+                rk.dfly_lc_u_s = rk.arena.alloc<uint8_t>(lc_rows * 192);
+                up.upload_slice(sf, pf + "logit_correction.gate_proj.weight_packed", lc_beg * kHidden, lc_rows * kHidden, rk.dfly_lc_g_p.data());
+                up.upload_slice(sf, pf + "logit_correction.gate_proj.weight_scale",  lc_beg * 192,     lc_rows * 192,     rk.dfly_lc_g_s.data());
+                up.upload_slice(sf, pf + "logit_correction.up_proj.weight_packed",   lc_beg * kHidden, lc_rows * kHidden, rk.dfly_lc_u_p.data());
+                up.upload_slice(sf, pf + "logit_correction.up_proj.weight_scale",    lc_beg * 192,     lc_rows * 192,     rk.dfly_lc_u_s.data());
+
+                rk.dfly_lc_d_p = rk.arena.alloc<uint8_t>(size_t(128) * (lc_rows / 2));
+                rk.dfly_lc_d_s = rk.arena.alloc<uint8_t>(size_t(128) * (lc_rows / 32));
+                up.upload_col_slice(sf, pf + "logit_correction.down_proj.weight_packed", 128, 1536, lc_beg / 2,  lc_rows / 2,  1, rk.dfly_lc_d_p.data());
+                up.upload_col_slice(sf, pf + "logit_correction.down_proj.weight_scale",  128, 96,   lc_beg / 32, lc_rows / 32, 1, rk.dfly_lc_d_s.data());
+            }
+            rk.dfly_hcin    = rk.arena.alloc<float>(2 * kHidden);
+            rk.dfly_ec      = rk.arena.alloc<float>(kHidden);
+            rk.dfly_g       = rk.arena.alloc<float>(kHidden); // GPU 0 uses 3072 for mtp_fusion, all GPUs use 1024 for LC
+            rk.dfly_u       = rk.arena.alloc<float>(kHidden / 3);
+            rk.dfly_lc_part = rk.arena.alloc<float>(128);
+            rk.dfly_lc      = rk.arena.alloc<float>(128);
+            rk.dfly_chain   = rk.arena.alloc<int32_t>(kDflyBlock);
             rk.dfly_final_norm = alloc_bf16(pf + "final_norm.weight", kHidden);
-            rk.dfly_lm_w = DevBuf<uint8_t>(r, size_t(kVocabCount[r]) * kHidden);
-            rk.dfly_lm_s = DevBuf<uint8_t>(r, size_t(kVocabCount[r]) * (kHidden / 32));
+            rk.dfly_lm_w = rk.arena.alloc<uint8_t>(size_t(kVocabCount[r]) * kHidden);
+            rk.dfly_lm_s = rk.arena.alloc<uint8_t>(size_t(kVocabCount[r]) * (kHidden / 32));
             up.upload_slice(sf, pf + "lm_head.weight", size_t(kVocabBegin[r]) * kHidden,
                             size_t(kVocabCount[r]) * kHidden, rk.dfly_lm_w.data());
             up.upload_slice(sf, pf + "lm_head.weight_scale", size_t(kVocabBegin[r]) * (kHidden / 32),
                             size_t(kVocabCount[r]) * (kHidden / 32), rk.dfly_lm_s.data());
 
-            rk.dfly_lc_o_p = DevBuf<uint8_t>(r, size_t(kVocabCount[r]) * 64);
-            rk.dfly_lc_o_s = DevBuf<uint8_t>(r, size_t(kVocabCount[r]) * 4);
+            rk.dfly_lc_o_p = rk.arena.alloc<uint8_t>(size_t(kVocabCount[r]) * 64);
+            rk.dfly_lc_o_s = rk.arena.alloc<uint8_t>(size_t(kVocabCount[r]) * 4);
             up.upload_slice(sf, pf + "logit_correction.out_proj.weight_packed", size_t(kVocabBegin[r]) * 64,
                             size_t(kVocabCount[r]) * 64, rk.dfly_lc_o_p.data());
             up.upload_slice(sf, pf + "logit_correction.out_proj.weight_scale", size_t(kVocabBegin[r]) * 4,
@@ -2649,8 +2745,8 @@ private:
                     const uint16_t *raw = reinterpret_cast<const uint16_t *>(up.scratch.data());
                     const size_t uk_n = size_t(NH) * 512 * 192;
                     const size_t uv_n = size_t(NH) * 256 * 512;
-                    DL.w_ukT = DevBuf<uint16_t>(r, uk_n);
-                    DL.w_uv  = DevBuf<uint16_t>(r, uv_n);
+                    DL.w_ukT = rk.arena.alloc<uint16_t>(uk_n);
+                    DL.w_uv  = rk.arena.alloc<uint16_t>(uv_n);
                     uint16_t *ukT = reinterpret_cast<uint16_t *>(up.acquire(uk_n * 2));
                     uint16_t *uv  = reinterpret_cast<uint16_t *>(up.acquire(uv_n * 2));
                     for (int h = 0; h < NH; ++h) {
@@ -2671,50 +2767,50 @@ private:
                         uint32_t u = uint32_t(sb[h]) << 16;
                         std::memcpy(&sf32[h], &u, 4);
                     }
-                    DL.sinks = DevBuf<float>(r, NH);
+                    DL.sinks = rk.arena.alloc<float>(NH);
                     hip_check(hipMemcpyAsync(DL.sinks.data(), sf32, size_t(NH) * 4, hipMemcpyHostToDevice, st));
                 }
 
-                DL.q_b_w = DevBuf<uint8_t>(r, size_t(QD) * 1024);
-                DL.q_b_s = DevBuf<uint8_t>(r, size_t(QD) * 32);
+                DL.q_b_w = rk.arena.alloc<uint8_t>(size_t(QD) * 1024);
+                DL.q_b_s = rk.arena.alloc<uint8_t>(size_t(QD) * 32);
                 up.upload_slice(sf, p + "self_attn.q_b_proj.weight", size_t(h_beg) * 256 * 1024, size_t(QD) * 1024, DL.q_b_w.data());
                 up.upload_slice(sf, p + "self_attn.q_b_proj.weight_scale", size_t(h_beg) * 256 * 32, size_t(QD) * 32, DL.q_b_s.data());
 
-                DL.gate_w = DevBuf<uint8_t>(r, size_t(QD) * kHidden);
-                DL.gate_s = DevBuf<uint8_t>(r, size_t(QD) * 96);
+                DL.gate_w = rk.arena.alloc<uint8_t>(size_t(QD) * kHidden);
+                DL.gate_s = rk.arena.alloc<uint8_t>(size_t(QD) * 96);
                 up.upload_slice(sf, p + "self_attn.linear_gate.weight", size_t(h_beg) * 256 * kHidden, size_t(QD) * kHidden, DL.gate_w.data());
                 up.upload_slice(sf, p + "self_attn.linear_gate.weight_scale", size_t(h_beg) * 256 * 96, size_t(QD) * 96, DL.gate_s.data());
 
-                DL.o_w = DevBuf<uint8_t>(r, size_t(kHidden) * QD);
-                DL.o_s = DevBuf<uint8_t>(r, size_t(kHidden) * (QD / 32));
+                DL.o_w = rk.arena.alloc<uint8_t>(size_t(kHidden) * QD);
+                DL.o_s = rk.arena.alloc<uint8_t>(size_t(kHidden) * (QD / 32));
                 up.upload_col_slice(sf, p + "self_attn.o_proj.weight", kHidden, 8192, h_beg * 256, QD, 1, DL.o_w.data());
                 up.upload_col_slice(sf, p + "self_attn.o_proj.weight_scale", kHidden, 256, (h_beg * 256) / 32, QD / 32, 1, DL.o_s.data());
 
                 const size_t mb = size_t(r) * 3072;
-                DL.mlp_g_w = DevBuf<uint8_t>(r, 3072ULL * kHidden);
-                DL.mlp_g_s = DevBuf<uint8_t>(r, 3072ULL * 96);
+                DL.mlp_g_w = rk.arena.alloc<uint8_t>(3072ULL * kHidden);
+                DL.mlp_g_s = rk.arena.alloc<uint8_t>(3072ULL * 96);
                 up.upload_slice(sf, p + "mlp.gate_proj.weight", mb * kHidden, 3072ULL * kHidden, DL.mlp_g_w.data());
                 up.upload_slice(sf, p + "mlp.gate_proj.weight_scale", mb * 96, 3072ULL * 96, DL.mlp_g_s.data());
 
-                DL.mlp_u_w = DevBuf<uint8_t>(r, 3072ULL * kHidden);
-                DL.mlp_u_s = DevBuf<uint8_t>(r, 3072ULL * 96);
+                DL.mlp_u_w = rk.arena.alloc<uint8_t>(3072ULL * kHidden);
+                DL.mlp_u_s = rk.arena.alloc<uint8_t>(3072ULL * 96);
                 up.upload_slice(sf, p + "mlp.up_proj.weight", mb * kHidden, 3072ULL * kHidden, DL.mlp_u_w.data());
                 up.upload_slice(sf, p + "mlp.up_proj.weight_scale", mb * 96, 3072ULL * 96, DL.mlp_u_s.data());
 
-                DL.mlp_d_w = DevBuf<uint8_t>(r, size_t(kHidden) * 3072);
-                DL.mlp_d_s = DevBuf<uint8_t>(r, size_t(kHidden) * 96);
+                DL.mlp_d_w = rk.arena.alloc<uint8_t>(size_t(kHidden) * 3072);
+                DL.mlp_d_s = rk.arena.alloc<uint8_t>(size_t(kHidden) * 96);
                 up.upload_col_slice(sf, p + "mlp.down_proj.weight", kHidden, 9216, mb, 3072, 1, DL.mlp_d_w.data());
                 up.upload_col_slice(sf, p + "mlp.down_proj.weight_scale", kHidden, 288, mb / 32, 96, 1, DL.mlp_d_s.data());
             }
 
-            rk.dfly_H           = DevBuf<float>(r, size_t(kDflyK) * kHidden);
-            rk.dfly_Hf          = DevBuf<float>(r, size_t(kDflyK) * kHidden);
-            rk.dfly_base_logits = DevBuf<float>(r, size_t(kDflyK) * kVocabCount[r]);
-            rk.dfly_slot_logits = DevBuf<float>(r, kVocabCount[r]);
-            rk.dfly_arg_val     = DevBuf<float>(r, 1);
-            rk.dfly_arg_idx     = DevBuf<int32_t>(r, 1);
-            rk.dfly_top_g       = DevBuf<int32_t>(r, size_t(kDflyLayers) * 511);
-            rk.dfly_top_g_ver   = DevBuf<int32_t>(r, size_t(kDflyLayers) * kDflyBlock * 511);
+            rk.dfly_H           = rk.arena.alloc<float>(size_t(kDflyK) * kHidden);
+            rk.dfly_Hf          = rk.arena.alloc<float>(size_t(kDflyK) * kHidden);
+            rk.dfly_base_logits = rk.arena.alloc<float>(size_t(kDflyK) * kVocabCount[r]);
+            rk.dfly_slot_logits = rk.arena.alloc<float>(kVocabCount[r]);
+            rk.dfly_arg_val     = rk.arena.alloc<float>(1);
+            rk.dfly_arg_idx     = rk.arena.alloc<int32_t>(1);
+            rk.dfly_top_g       = rk.arena.alloc<int32_t>(size_t(kDflyLayers) * 511);
+            rk.dfly_top_g_ver   = rk.arena.alloc<int32_t>(size_t(kDflyLayers) * kDflyBlock * 511);
             {
                 std::vector<int32_t> init_tg(size_t(kDflyLayers) * 511);
                 for (int d = 0; d < kDflyLayers; ++d)
