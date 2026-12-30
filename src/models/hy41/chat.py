@@ -16,6 +16,20 @@ TOOL_CALL_START = 120033
 TOOL_CALL_END = 120034
 TOOL_CALLS_START = 120035
 TOOL_CALLS_END = 120036
+ARG_KEY_START = 120040
+ARG_KEY_END = 120041
+ARG_VALUE_START = 120042
+ARG_VALUE_END = 120043
+_STRAY_TOOL_CONTROL_IDS = frozenset(
+    {
+        TOOL_CALL_END,
+        TOOL_CALLS_END,
+        ARG_KEY_START,
+        ARG_KEY_END,
+        ARG_VALUE_START,
+        ARG_VALUE_END,
+    }
+)
 
 _TOOL_CALL_RE = re.compile(
     r"<tool_call:opensource>\s*([^<\s]+)(.*?)</tool_call:opensource>",
@@ -118,7 +132,7 @@ class Hy41Tokenizer:
             nonlocal emitted_text
             if not pending_ids:
                 return ""
-            full = self._tok.decode(pending_ids, skip_special_tokens=False)
+            full = self._tok.decode(pending_ids, skip_special_tokens=True)
             if full.endswith("\ufffd"):
                 return ""
             delta = full[len(emitted_text):]
@@ -190,6 +204,15 @@ class Hy41Tokenizer:
                         yield Delta(call=calls[-1])
                         continue
                 yield Delta()
+                continue
+            if tid in _STRAY_TOOL_CONTROL_IDS:
+                rem = _take_delta()
+                pending_ids.clear()
+                emitted_text = ""
+                if rem:
+                    yield Delta(reasoning_content=rem, reasoning=True) if in_think else Delta(content=rem)
+                else:
+                    yield Delta(reasoning=in_think)
                 continue
             pending_ids.append(tid)
             delta = _take_delta()
