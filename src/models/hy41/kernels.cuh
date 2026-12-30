@@ -1730,7 +1730,9 @@ static __global__ void hy41_idx_score_pools_wmma(
     if (t0 >= cc) return;
     const int pos0 = *d_pos;
     const int t_cnt = min(16, cc - t0);
-    if (((pos0 + t0 + t_cnt - 1) >> 2) <= 511) return;
+    const int max_grp = (pos0 + t0 + t_cnt - 1) >> 2;
+    if (max_grp <= 511) return;
+    if (active_pools <= 0) active_pools = max_grp;
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -1742,8 +1744,8 @@ static __global__ void hy41_idx_score_pools_wmma(
     const int grp_t = (pos0 + t_idx) >> 2;
     const float hscale = 0.0220970869f;
 
-    __shared__ _Float16 sK[4][16][128]; // 16 KB
-    __shared__ _Float16 sQ[16][128];    // 4 KB
+    __shared__ _Float16 sK[4][16][136]; // 17 KB (+8 pad -> 0 LDS bank conflicts)
+    __shared__ _Float16 sQ[16][136];    // 4.25 KB
     __shared__ float sHw[16][16];       // 1 KB
 
     // Load sHw[16][16] once (128 threads x 2 floats)
