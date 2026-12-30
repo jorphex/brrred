@@ -144,9 +144,9 @@ public:
     static constexpr int kHidden = 3072;
     static constexpr int kHc = 4;
     static constexpr int kVocab = 120832;
-    static constexpr int kMaxTile = 1024;
+    static constexpr int kMaxTile = 512;
     static constexpr int kSwaWindow = 512;
-    static constexpr int kSwaCacheCap = kSwaWindow + kMaxTile; // 1536: disjoint slots for full window + full prefill tile!
+    static constexpr int kSwaCacheCap = kSwaWindow + kMaxTile; // 1024: disjoint slots for full window + full prefill tile!
     static constexpr int kSwaCkptStep = 4096;                  // periodic 8.5 MiB SWA checkpoints for cross-chat >4K reuse
     static constexpr float kRmsEps = 1e-5f;
     static constexpr float kHcEps = 1e-6f;
@@ -229,7 +229,8 @@ public:
     struct Rank {
         int dev = 0;
         hipStream_t stream = nullptr;
-        hipEvent_t ar_done = nullptr;
+        static constexpr int kArEvents = 128; // >= 101 syncs per prefill_tile (no in-flight event reuse)
+        hipEvent_t ar_done[kArEvents] = {};
         hipGraphExec_t decode_exec = nullptr;
         hipGraphExec_t verify_exec[kDflyBlock + 1] = {}; // indexed by T_ver = 2..8
         hipGraphExec_t dfly_exec = nullptr;
@@ -900,11 +901,12 @@ public:
                     hy41_moe_mxfp4_gate_up_ver<<<dim3(1536 / 4, max_act), 128, 0, st>>>(
                         rk.z.data(), rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(),
                         L.exp_gu_p.data(), L.exp_gu_s.data(), rk.h_mid_dec.data(), kSwigluLimit);
-                    hip_check(hipMemsetAsync(rk.zout_part.data(), 0, size_t(T) * 1536 * sizeof(float), st));
                     hy41_moe_mxfp4_down_ver<<<dim3(1536 / 4, max_act), 128, 0, st>>>(
                         rk.h_mid_dec.data(), rk.top_w.data(), rk.e_off.data(), rk.e_tok.data(),
                         rk.e_active_ids.data(), rk.e_num_active.data(),
-                        L.exp_dn_p.data(), L.exp_dn_s.data(), rk.zout_part.data());
+                        L.exp_dn_p.data(), L.exp_dn_s.data(), rk.mlp_g.data());
+                    hy41_moe_reduce_slots<<<dim3(1536 / 256, T), 256, 0, st>>>(
+                        rk.mlp_g.data(), rk.top_idx.data(), kExpBegin[r], kExpEnd[r], rk.zout_part.data());
                 }
                 launch_bf16(st, rk.cur.data(), L.sh_gate_w.data(), nullptr, rk.mlp_g.data(), T, 512, kHidden, false);
                 launch_bf16(st, rk.cur.data(), L.sh_up_w.data(), nullptr, rk.mlp_u.data(), T, 512, kHidden, false);
@@ -1117,7 +1119,8 @@ public:
             ranks_[a].dev = a;
             init_constant_luts(a);
             hip_check(hipStreamCreate(&ranks_[a].stream));
-            hip_check(hipEventCreateWithFlags(&ranks_[a].ar_done, hipEventDisableTiming));
+            for (int e = 0; e < Rank::kArEvents; ++e)
+                hip_check(hipEventCreateWithFlags(&ranks_[a].ar_done[e], hipEventDisableTiming));
         }
 
         // Uncached P2P barrier flags on GPU 0
@@ -1151,7 +1154,8 @@ public:
             for (int t = 0; t <= kDflyBlock; ++t)
                 if (ranks_[r].verify_exec[t]) (void)hipGraphExecDestroy(ranks_[r].verify_exec[t]);
             if (ranks_[r].dfly_exec) (void)hipGraphExecDestroy(ranks_[r].dfly_exec);
-            if (ranks_[r].ar_done) (void)hipEventDestroy(ranks_[r].ar_done);
+            for (int e = 0; e < Rank::kArEvents; ++e)
+                if (ranks_[r].ar_done[e]) (void)hipEventDestroy(ranks_[r].ar_done[e]);
             if (ranks_[r].stream) (void)hipStreamDestroy(ranks_[r].stream);
         }
         if (p2p_flags_) {
@@ -1937,6 +1941,7 @@ public:
         }
 
         // 1. Embed on GPU 0 (+ optional visual embedding injection) -> 8x smaller BF16 [T, 3072] P2P broadcast!
+        int ar_seq = 0;
         {
             auto &r0 = ranks_[0];
             hip_check(hipSetDevice(0));
@@ -1950,13 +1955,14 @@ public:
                 hy41_inject_vis_hc<<<int(vis_t->size()), 256, 0, r0.stream>>>(r0.x.data(), d_vis.data(), d_vt.data());
                 hip_check(hipStreamSynchronize(r0.stream));
             }
+            const int ev0 = ar_seq++;
             uint16_t *r0_bf16 = reinterpret_cast<uint16_t *>(r0.p2p_bcast.data());
             hy41_x4_to_bf16<<<dim3(T, 12), 256, 0, r0.stream>>>(r0.x.data(), r0_bf16, T);
             const size_t bbytes = size_t(T) * kHidden * sizeof(uint16_t);
-            hip_check(hipEventRecord(r0.ar_done, r0.stream));
+            hip_check(hipEventRecord(r0.ar_done[ev0], r0.stream));
             for (int r = 1; r < 3; ++r) {
                 hip_check(hipSetDevice(r));
-                hip_check(hipStreamWaitEvent(ranks_[r].stream, r0.ar_done, 0));
+                hip_check(hipStreamWaitEvent(ranks_[r].stream, r0.ar_done[ev0], 0));
                 uint16_t *rk_bf16 = reinterpret_cast<uint16_t *>(ranks_[r].p2p_bcast.data());
                 hip_check(hipMemcpyPeerAsync(rk_bf16, r, r0_bf16, 0, bbytes, ranks_[r].stream));
                 hy41_bf16_to_x4<<<dim3(T, 12), 256, 0, ranks_[r].stream>>>(rk_bf16, ranks_[r].x.data(), T);
@@ -1964,14 +1970,15 @@ public:
         }
 
         auto p2p_sync = [&](int buf_idx, int n, auto on_read) {
+            const int ev = ar_seq++;
             for (int r = 0; r < 3; ++r) {
                 hip_check(hipSetDevice(r));
-                hip_check(hipEventRecord(ranks_[r].ar_done, ranks_[r].stream));
+                hip_check(hipEventRecord(ranks_[r].ar_done[ev], ranks_[r].stream));
             }
             for (int r = 0; r < 3; ++r) {
                 hip_check(hipSetDevice(r));
                 for (int p = 0; p < 3; ++p)
-                    if (p != r) hip_check(hipStreamWaitEvent(ranks_[r].stream, ranks_[p].ar_done, 0));
+                    if (p != r) hip_check(hipStreamWaitEvent(ranks_[r].stream, ranks_[p].ar_done[ev], 0));
                 on_read(r, buf_idx, n);
             }
         };
@@ -1999,10 +2006,11 @@ public:
                     eg.hc_scales.data(), eg.pre_gamma.data(), r0.eng_val.data(),
                     r0_bv, r0_g);
                 const size_t total_bytes = size_t(T) * (kHidden * sizeof(uint16_t) + 4 * sizeof(float));
-                hip_check(hipEventRecord(r0.ar_done, r0.stream));
+                const int ev_eg = ar_seq++;
+                hip_check(hipEventRecord(r0.ar_done[ev_eg], r0.stream));
                 for (int r = 1; r < 3; ++r) {
                     hip_check(hipSetDevice(r));
-                    hip_check(hipStreamWaitEvent(ranks_[r].stream, r0.ar_done, 0));
+                    hip_check(hipStreamWaitEvent(ranks_[r].stream, r0.ar_done[ev_eg], 0));
                     uint16_t *rk_bv = reinterpret_cast<uint16_t *>(ranks_[r].p2p_bcast.data());
                     const float *rk_g = reinterpret_cast<const float *>(rk_bv + size_t(T) * kHidden);
                     hip_check(hipMemcpyPeerAsync(rk_bv, r, r0_bv, 0, total_bytes, ranks_[r].stream));
@@ -2178,10 +2186,11 @@ public:
                     hy41_moe_mxfp4_gate_up_grouped<<<dim3(1536 / 32, n_loc), 128, 0, rk.stream>>>(
                         rk.z.data(), rk.e_off.data(), rk.e_tok.data(),
                         L.exp_gu_p.data(), L.exp_gu_s.data(), rk.h_mid.data(), kSwigluLimit);
-                    hip_check(hipMemsetAsync(rk.zout_part.data(), 0, size_t(T) * 1536 * sizeof(float), rk.stream));
                     hy41_moe_mxfp4_down_grouped<<<dim3(1536 / 32, n_loc), 128, 0, rk.stream>>>(
                         rk.h_mid.data(), rk.top_w.data(), rk.e_off.data(), rk.e_tok.data(),
-                        L.exp_dn_p.data(), L.exp_dn_s.data(), rk.zout_part.data());
+                        L.exp_dn_p.data(), L.exp_dn_s.data(), rk.mlp_g.data());
+                    hy41_moe_reduce_slots<<<dim3(1536 / 256, T), 256, 0, rk.stream>>>(
+                        rk.mlp_g.data(), rk.top_idx.data(), kExpBegin[r], kExpEnd[r], rk.zout_part.data());
                     launch_bf16(rk.stream, rk.cur.data(), L.sh_gate_w.data(), nullptr, rk.mlp_g.data(), T, 512, kHidden, false);
                     launch_bf16(rk.stream, rk.cur.data(), L.sh_up_w.data(), nullptr, rk.mlp_u.data(), T, 512, kHidden, false);
                     hy41_swiglu_mul<<<(T * 512 + 255) / 256, 256, 0, rk.stream>>>(rk.mlp_g.data(), rk.mlp_u.data(), T * 512);
@@ -2207,7 +2216,13 @@ public:
 
         pos_ += T;
         swa_valid_from_ = std::max(swa_valid_from_, pos_ - kSwaCacheCap);
-        if (!want_next_token) return -1;
+        if (!want_next_token) {
+            for (int r = 0; r < 3; ++r) {
+                hip_check(hipSetDevice(r));
+                hip_check(hipStreamSynchronize(ranks_[r].stream));
+            }
+            return -1;
+        }
 
         for (int r = 0; r < 3; ++r) {
             auto &rk = ranks_[r];
@@ -2511,19 +2526,20 @@ private:
         rk.e_num_active  = DevBuf<int32_t>(r, 1);
         rk.top_w      = DevBuf<float>(r, size_t(kMaxTile) * 16);
         rk.z          = DevBuf<float>(r, size_t(kMaxTile) * 1536);
-        // 92 MiB aliased prefill scratch arena (saves 111 MiB/GPU: Attention vs MLP buffers are disjoint!)
+        // 72 MiB aliased prefill scratch arena (Attention vs MLP/MoE slot buffers are disjoint!)
         {
-            const size_t q_abs_b = size_t(kMaxTile) * 22 * 512 * sizeof(float); // 46 MiB
-            const size_t lat_b   = size_t(kMaxTile) * 22 * 512 * sizeof(float); // 46 MiB
-            const size_t hmid_b  = size_t(kMaxTile) * 16 * 1536 * sizeof(_Float16); // 50.3 MiB
-            const size_t mlpg_b  = size_t(kMaxTile) * 4608 * sizeof(float); // 18.8 MiB
-            const size_t pool_b  = std::max<size_t>(q_abs_b + lat_b, ((hmid_b + 4095) & ~size_t(4095)) + 2 * mlpg_b);
+            const size_t q_abs_b = size_t(kMaxTile) * 22 * 512 * sizeof(float);       // 22 MiB
+            const size_t lat_b   = size_t(kMaxTile) * 22 * 512 * sizeof(float);       // 22 MiB
+            const size_t hmid_b  = size_t(kMaxTile) * 16 * 1536 * sizeof(_Float16);   // 24 MiB
+            const size_t mlpg_b  = size_t(kMaxTile) * 4608 * sizeof(float);           //  9 MiB
+            const size_t slot_b  = size_t(kMaxTile) * 16 * 1536 * sizeof(float);      // 48 MiB (all T*16 slots)
+            const size_t mlp_off = (hmid_b + 4095) & ~size_t(4095);
+            const size_t pool_b  = std::max<size_t>(q_abs_b + lat_b, mlp_off + std::max<size_t>(2 * mlpg_b, slot_b));
             rk.scratch_pool = DevBuf<uint8_t>(r, pool_b);
             uint8_t *base = rk.scratch_pool.data();
             rk.q_abs.ptr    = reinterpret_cast<float *>(base);
             rk.lat_out.ptr  = reinterpret_cast<float *>(base + q_abs_b);
             rk.h_mid.ptr    = reinterpret_cast<_Float16 *>(base);
-            const size_t mlp_off = (hmid_b + 4095) & ~4095ULL;
             rk.mlp_g.ptr    = reinterpret_cast<float *>(base + mlp_off);
             rk.mlp_u.ptr    = reinterpret_cast<float *>(base + mlp_off + mlpg_b);
             rk.attn_out.ptr = rk.q.data(); // q is dead after mla_attn, before mla_v_gate!

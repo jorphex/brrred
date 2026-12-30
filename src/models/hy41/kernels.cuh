@@ -322,6 +322,7 @@ static __global__ void hy41_hc_head_norm(
     }
     __syncthreads();
     const float inv_fl = smem[0];
+    __syncthreads();
 
     float m[4] = {0, 0, 0, 0};
     for (int i = tid; i < 12288; i += 256) {
@@ -440,6 +441,7 @@ static __global__ void hy41_engram_gate_add(
     }
     __syncthreads();
     const float vinv = smem[0];
+    __syncthreads();
 
     if (base_v_out) {
         uint16_t *bv_dst = base_v_out + size_t(t) * 3072;
@@ -462,14 +464,16 @@ static __global__ void hy41_engram_gate_add(
         for (int off = 16; off; off >>= 1) { sx += __shfl_xor(sx, off, 32); sk += __shfl_xor(sk, off, 32); }
         if (tid % 32 == 0) smem[tid / 32] = sx;
         __syncthreads();
-        if (tid < 8) { float v = smem[tid]; for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8); smem[0] = rsqrtf(v / 3072.0f + EPS); }
+        if (tid < 8) { float v = smem[tid]; for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8); if (tid == 0) smem[0] = rsqrtf(v / 3072.0f + EPS); }
         __syncthreads();
         const float xinv = smem[0];
+        __syncthreads();
         if (tid % 32 == 0) smem[tid / 32] = sk;
         __syncthreads();
-        if (tid < 8) { float v = smem[tid]; for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8); smem[0] = rsqrtf(v / 3072.0f + EPS); }
+        if (tid < 8) { float v = smem[tid]; for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8); if (tid == 0) smem[0] = rsqrtf(v / 3072.0f + EPS); }
         __syncthreads();
         const float kinv = smem[0];
+        __syncthreads();
 
         float dot = 0.0f;
         for (int d = tid; d < 3072; d += 256)
@@ -482,10 +486,11 @@ static __global__ void hy41_engram_gate_add(
             for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
             float dotf = v * 0.018042195912175808f;
             float mag = sqrtf(fmaxf(fabsf(dotf), 1e-6f));
-            smem[0] = hy_sig(dotf < 0.0f ? -mag : mag);
+            if (tid == 0) smem[0] = hy_sig(dotf < 0.0f ? -mag : mag);
         }
         __syncthreads();
         const float gate = smem[0];
+        __syncthreads();
         if (gates_out && tid == 0) gates_out[size_t(t) * 4 + j] = gate;
         if (base_v_out) {
             const uint16_t *bv_src = base_v_out + size_t(t) * 3072;
@@ -1830,7 +1835,6 @@ static __global__ void hy41_idx_top511(
     __shared__ int hist[256];
     __shared__ uint32_t prefix_s;
     __shared__ int need_s;
-    __shared__ int cnt;
     __shared__ uint32_t thr_s;
     if (tid == 0) { prefix_s = 0; need_s = 511; }
     __syncthreads();
@@ -1859,21 +1863,52 @@ static __global__ void hy41_idx_top511(
         }
         __syncthreads();
     }
-    if (tid == 0) { thr_s = prefix_s; cnt = 0; }
+    if (tid == 0) { thr_s = prefix_s; }
     __syncthreads();
     const uint32_t thr = thr_s;
-    for (int g = tid; g < grp; g += 256) {
-        if (idx_f2key(sc[g]) > thr) {
-            int p = atomicAdd(&cnt, 1);
-            if (p < 511) out[p] = g;
+    const uint32_t rank = uint32_t(need_s);
+    // Deterministic parallel compaction: ascending pool order, cutoff ties broken by smallest pool g.
+    __shared__ uint32_t wtot[8];
+    __shared__ uint32_t chunk_tot;
+    const int wave = tid >> 5, lane = tid & 31;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+    uint32_t gt_running = 0, eq_running = 0;
+    for (int base = 0; base < grp; base += 256) {
+        const int g = base + tid;
+        const bool ok = g < grp;
+        const uint32_t k = ok ? idx_f2key(sc[g]) : 0u;
+        const bool is_gt = ok && k > thr;
+        const bool is_eq = ok && k == thr;
+        const uint32_t gt_mask = uint32_t(__ballot(is_gt));
+        const uint32_t eq_mask = uint32_t(__ballot(is_eq));
+        const uint32_t gt_in_wave = __popc(gt_mask & lane_mask);
+        const uint32_t eq_in_wave = __popc(eq_mask & lane_mask);
+        if (lane == 0) wtot[wave] = uint32_t(__popc(gt_mask)) | (uint32_t(__popc(eq_mask)) << 10);
+        __syncthreads();
+        if (wave == 0) {
+            uint32_t wt = (lane < 8) ? wtot[lane] : 0u;
+            uint32_t incl = wt;
+#pragma unroll
+            for (int step = 1; step < 8; step <<= 1) {
+                const uint32_t other = __shfl_up(incl, step, 32);
+                if (lane >= step) incl += other;
+            }
+            if (lane < 8) wtot[lane] = incl - wt;
+            if (lane == 7) chunk_tot = incl;
         }
-    }
-    __syncthreads();
-    for (int g = tid; g < grp; g += 256) {
-        if (idx_f2key(sc[g]) == thr) {
-            int p = atomicAdd(&cnt, 1);
-            if (p < 511) out[p] = g;
+        __syncthreads();
+        const uint32_t w_excl = wtot[wave];
+        const uint32_t gt_before = gt_running + (w_excl & 0x3FFu) + gt_in_wave;
+        const uint32_t eq_before = eq_running + (w_excl >> 10) + eq_in_wave;
+        if (is_gt || (is_eq && eq_before < rank)) {
+            const uint32_t slot = gt_before + (eq_before < rank ? eq_before : rank);
+            if (slot < 511u) out[slot] = g;
         }
+        const uint32_t ct = chunk_tot;
+        gt_running += ct & 0x3FFu;
+        eq_running += ct >> 10;
+        if (gt_running + (eq_running < rank ? eq_running : rank) >= 511u) break;
+        __syncthreads();
     }
 }
 
@@ -2584,7 +2619,7 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
     const int32_t *__restrict__ e_tok,
     const uint8_t *__restrict__ dn_packed,
     const uint8_t *__restrict__ dn_scale,
-    float *__restrict__ zout) {
+    float *__restrict__ slot_out) {
     const int le = blockIdx.y;
     const int start = e_off[le], end = e_off[le + 1];
     const int n_tok = end - start;
@@ -2661,11 +2696,31 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
         if (m_ok) {
             const int d0 = bd + w_n * 16;
             const float w = top_w[ts];
-            float *out = zout + size_t(ts >> 4) * 1536 + d0 + half;
+            float *dst = slot_out + size_t(ts) * 1536 + d0 + half;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) atomicAdd(&out[i], acc[i] * w);
+            for (int i = 0; i < 8; ++i) dst[i] = acc[i] * w;
         }
     }
+}
+
+// Deterministic fixed-order (slot 0..15) reduction of per-(t, slot) MoE down_proj outputs.
+// Shared by prefill (down_grouped) and speculative verify (down_ver).
+// Grid: (1536/256, T), block: 256 threads.
+static __global__ void hy41_moe_reduce_slots(
+    const float *__restrict__ slot_out,
+    const int32_t *__restrict__ top_idx,
+    int e_begin, int e_end,
+    float *__restrict__ zout) {
+    const int t = blockIdx.y;
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    const int32_t *ti = top_idx + size_t(t) * 16;
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < 16; ++s) {
+        const int e = ti[s];
+        if (e >= e_begin && e < e_end) sum += slot_out[size_t(t * 16 + s) * 1536 + d];
+    }
+    zout[size_t(t) * 1536 + d] = sum;
 }
 
 // Grouped-expert MXFP4 gate_up for T=2..8 speculative verify: reads each unique active expert ONCE!
@@ -2787,7 +2842,7 @@ static __global__ void hy41_moe_mxfp4_down_ver(
     const int32_t *__restrict__ e_num_active,
     const uint8_t *__restrict__ dn_packed,
     const uint8_t *__restrict__ dn_scale,
-    float *__restrict__ zout) {
+    float *__restrict__ slot_out) {
     const int ai = blockIdx.y;
     if (ai >= *e_num_active) return;
     const int le = e_active_ids[ai];
@@ -2810,7 +2865,7 @@ static __global__ void hy41_moe_mxfp4_down_ver(
         for (int b = lane; b < 48; b += 32)
             a0 = fmaf(e8m0_to_f32(ds[b]), dot_fp4_blk32(dp[b], h0 + (b << 3)), a0);
         for (int off = 16; off; off >>= 1) a0 += __shfl_xor(a0, off, 32);
-        if (lane == 0) atomicAdd(&zout[size_t(ts0 >> 4) * 1536 + d], a0 * top_w[ts0]);
+        if (lane == 0) slot_out[size_t(ts0) * 1536 + d] = a0 * top_w[ts0];
         return;
     }
     if (cnt == 2) {
@@ -2829,17 +2884,16 @@ static __global__ void hy41_moe_mxfp4_down_ver(
             a1 += __shfl_xor(a1, off, 32);
         }
         if (lane == 0) {
-            atomicAdd(&zout[size_t(ts0 >> 4) * 1536 + d], a0 * top_w[ts0]);
-            atomicAdd(&zout[size_t(ts1 >> 4) * 1536 + d], a1 * top_w[ts1]);
+            slot_out[size_t(ts0) * 1536 + d] = a0 * top_w[ts0];
+            slot_out[size_t(ts1) * 1536 + d] = a1 * top_w[ts1];
         }
         return;
     }
 
-    int ts[8], tok[8];
+    int ts[8];
     float acc[8];
     for (int c = 0; c < cnt; ++c) {
         ts[c] = e_tok[start + c];
-        tok[c] = ts[c] >> 4;
         acc[c] = 0.0f;
     }
 
@@ -2854,7 +2908,7 @@ static __global__ void hy41_moe_mxfp4_down_ver(
     for (int c = 0; c < cnt; ++c) {
         float v = acc[c];
         for (int off = 16; off; off >>= 1) v += __shfl_xor(v, off, 32);
-        if (lane == 0) atomicAdd(&zout[size_t(tok[c]) * 1536 + d], v * top_w[ts[c]]);
+        if (lane == 0) slot_out[size_t(ts[c]) * 1536 + d] = v * top_w[ts[c]];
     }
 }
 
