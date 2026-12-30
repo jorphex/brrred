@@ -14,6 +14,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 
 import uvicorn
 
@@ -112,6 +113,7 @@ class _Hy41Resident:
         self._last_cached = 0
         self._last_pp = 0.0
         self._last_tg = 0.0
+        self._tls = threading.local()
         self._next_id = 0
         self._queues: dict[int, queue.Queue] = {}
         self._demux: threading.Thread | None = None
@@ -188,21 +190,32 @@ class _Hy41Resident:
         }
 
     def request_status(self):
+        alive = self.proc is not None and self.proc.poll() is None
+        req = getattr(self._tls, "status", None)
+        if req is not None:
+            return {"ready": self.ready and alive and not self.closed, **req}
         return self.status()
 
     def _parse_done(self, line: str):
         parts = line.split()
+        cached = self._last_cached
+        pp = self._last_pp
+        tg = self._last_tg
         if len(parts) >= 4:
             try:
-                self._last_cached = int(parts[2])
+                cached = int(parts[2])
+                self._last_cached = cached
             except ValueError:
                 pass
         if len(parts) >= 7:
             try:
-                self._last_pp = float(parts[5])
-                self._last_tg = float(parts[6])
+                pp = float(parts[5])
+                tg = float(parts[6])
+                self._last_pp = pp
+                self._last_tg = tg
             except ValueError:
                 pass
+        self._tls.status = {"cached_tokens": cached, "pp": pp, "tg": tg}
 
     def _signal_cancel(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -286,13 +299,27 @@ class _Hy41Resident:
                     raise RuntimeError("HY4.1 worker terminated unexpectedly")
         finally:
             if not finished:
+                sent_cancel = False
                 with self.stdin_lock:
                     if self.proc is not None and self.proc.poll() is None:
                         try:
                             self.proc.stdin.write(f"CANCEL {rid}\n")
                             self.proc.stdin.flush()
+                            sent_cancel = True
                         except OSError:
                             pass
+                if sent_cancel:
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        try:
+                            kind, payload = q.get(timeout=0.05)
+                        except queue.Empty:
+                            continue
+                        if kind == "DONE":
+                            self._parse_done("DONE " + payload)
+                            break
+                        if kind in ("ERR", "EOF"):
+                            break
             with self.stdin_lock:
                 self._queues.pop(rid, None)
             if tmpdir is not None:

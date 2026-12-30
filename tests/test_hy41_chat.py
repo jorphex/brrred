@@ -99,5 +99,51 @@ class Hy41ChatDeltaTests(unittest.TestCase):
         self.assertEqual("".join(d.content for d in deltas), "")
 
 
+class Hy41SessionTelemetryTests(unittest.TestCase):
+    def test_concurrent_early_close_drains_done_telemetry(self):
+        import io
+        import threading
+        from types import SimpleNamespace
+        from src.serve import _Hy41Resident
+
+        sess = _Hy41Resident("/bin/true", "/tmp", max_concurrent=4)
+        sess.ready = True
+
+        class _FakeStdin(io.StringIO):
+            def write(self, s):
+                super().write(s)
+                if s.startswith("REQ "):
+                    rid = int(s.split()[1])
+                    q = sess._queues[rid]
+                    q.put(("TOK", "10"))
+                    q.put(("TOK", "11"))
+                elif s.startswith("CANCEL "):
+                    rid = int(s.split()[1])
+                    q = sess._queues[rid]
+                    q.put(("DONE", "100 64 2 cancel 1042.5 118.3"))
+                return len(s)
+
+        sess.proc = SimpleNamespace(stdin=_FakeStdin(), poll=lambda: None)
+        sess._ensure_started = lambda: None
+        req = SimpleNamespace(ids=[1, 2, 3], limit=32, images=[], row={})
+
+        gen = sess.tokens(req)
+        self.assertEqual(next(gen), 10)
+        gen.close()  # simulates stop-sequence or non-parallel tool-call early close
+
+        st = sess.request_status()
+        self.assertEqual(st["cached_tokens"], 64)
+        self.assertAlmostEqual(st["pp"], 1042.5)
+        self.assertAlmostEqual(st["tg"], 118.3)
+
+        # Verify another thread's _parse_done does not clobber this thread's request_status
+        other_done = threading.Thread(target=sess._parse_done, args=("DONE 50 0 1 stop 900.0 0.0",))
+        other_done.start()
+        other_done.join()
+        self.assertAlmostEqual(sess.request_status()["tg"], 118.3)
+        self.assertAlmostEqual(sess.status()["tg"], 0.0)
+
+
+
 if __name__ == "__main__":
     unittest.main()
