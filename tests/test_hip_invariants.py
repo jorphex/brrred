@@ -138,6 +138,22 @@ class HipDeterminismInvariantsTest(unittest.TestCase):
             r"target_compile_options\(\s*\$\{model\}\s+[^\n]*-ffp-contract=off",
         )
 
+    def test_supervisor_shebang_glimmer_pair_and_mxfp8_clamp(self) -> None:
+        sup = (ROOT / "src/supervisor.py").read_text(encoding="utf-8")
+        first_line = sup.splitlines()[0]
+        self.assertEqual(first_line, "#!/usr/bin/env -S python3 -B")
+
+        serve = (ROOT / "src/serve.py").read_text(encoding="utf-8")
+        self.assertIn('"engine-glimmer-long"', serve)
+
+        for rel in ("benchmarks/glimmer-pair.hip", "benchmarks/glimmer-resident.hpp"):
+            self.assertTrue((ROOT / rel).is_file(), f"Required by engine-glimmer-long: {rel}")
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertRegex(cmake, r"benchmarks/glimmer-pair\.hip[^\n]*-fno-offload-lto")
+
+        hy_kernels = (ROOT / "src/models/hy41/kernels.cuh").read_text(encoding="utf-8")
+        self.assertIn("if (e < 113) e = 113;", hy_kernels)
+
 
 if __name__ == "__main__":
     unittest.main()
