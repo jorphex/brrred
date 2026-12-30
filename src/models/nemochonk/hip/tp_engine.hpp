@@ -1299,6 +1299,13 @@ class NemoChonkTpEngine {
                     engine::hip::check(hipEventRecord(ranks[r]->ev_cf, ranks[r]->stream.get()));
                     engine::hip::check(hipStreamWaitEvent(ranks[r]->copy_stream.get(), ranks[r]->ev_cf, 0));
                 }
+                // Ensure all ranks finished reading peer_qa / reduced_q from branch AR before MoE AR reuses them.
+                for (int r = 0; r < 3; ++r) {
+                    ScopedDevice d(r);
+                    const int o1 = (r + 1) % 3, o2 = (r + 2) % 3;
+                    engine::hip::check(hipStreamWaitEvent(ranks[r]->copy_stream.get(), ranks[o1]->ev_db, 0));
+                    engine::hip::check(hipStreamWaitEvent(ranks[r]->copy_stream.get(), ranks[o2]->ev_db, 0));
+                }
                 // Overlap 2: MoE all-reduce runs on copy_stream while shared FFN runs on stream!
                 allreduce_3_prefill(n * moe_latent, f_slot, false, true, true);
                 for (int r = 0; r < 3; ++r) {
@@ -1310,6 +1317,13 @@ class NemoChonkTpEngine {
                     ranks[r]->blocks[il]->forward_shexp_local(ranks[r]->stream.get(), ranks[r]->scratch, b_src, n);
                     engine::hip::check(hipStreamWaitEvent(ranks[r]->stream.get(), ranks[r]->ev_df, 0));
                     ranks[r]->blocks[il]->forward_ffn_finish(ranks[r]->stream.get(), ranks[r]->scratch, n);
+                }
+                // Ensure all ranks finished MoE AR before next layer's branch AR reuses peer_qa / ev / ev2.
+                for (int r = 0; r < 3; ++r) {
+                    ScopedDevice d(r);
+                    const int o1 = (r + 1) % 3, o2 = (r + 2) % 3;
+                    engine::hip::check(hipStreamWaitEvent(ranks[r]->copy_stream.get(), ranks[o1]->ev_df, 0));
+                    engine::hip::check(hipStreamWaitEvent(ranks[r]->copy_stream.get(), ranks[o2]->ev_df, 0));
                 }
             } else {
                 for (int r = 0; r < 3; ++r) {

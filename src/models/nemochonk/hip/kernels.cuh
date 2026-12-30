@@ -120,16 +120,18 @@ static __device__ __forceinline__ int dot8_i8(const int8_t *w, const int8_t *x) 
     return __builtin_amdgcn_sudot4(true, v[1], true, u[1], d, false);
 }
 
-static __device__ __forceinline__ void pack_lane(float val, Activation *dst, int idx) {
+static __device__ __forceinline__ float pack_lane(float val, Activation *dst, int idx) {
     const int lane = threadIdx.x & 31;
     float peak = isfinite(val) ? fabsf(val) : INFINITY;
 #pragma unroll
     for (int step = 1; step < 32; step *= 2) peak = fmaxf(peak, __shfl_xor(peak, step, 32));
     const float scale = peak / 127.f;
     const float safe = (scale <= 0x1p-128f) ? 0.f : scale;
-    const int q = safe > 0.f ? int(roundf(val / safe)) : 0;
-    dst[idx / 32].qs[lane] = int8_t(q);
-    if (!lane) dst[idx / 32].data = {_Float16(safe), _Float16(0)};
+    const _Float16 d = _Float16(safe);
+    const int8_t q = int8_t(safe > 0.f ? int(roundf(val / safe)) : 0);
+    dst[idx / 32].qs[lane] = q;
+    if (!lane) dst[idx / 32].data = {d, _Float16(0)};
+    return float(d) * float(q);
 }
 
 // ---------------- Embeddings & Packing ----------------
@@ -1505,26 +1507,41 @@ static __global__ __launch_bounds__(1024) void idx_select_top2048(const float *_
         matched |= 255u << shift;
     }
 
-    // Stream write in 4096-element chunks (no large shared bitmask needed).
-    __shared__ unsigned gt_cnt, eq_cnt;
-    if (!i) { gt_cnt = 0; eq_cnt = 0; }
-    __syncthreads();
+    // Deterministic parallel compaction: ascending position order, cutoff ties broken by smallest position.
+    __shared__ unsigned chunk_tot;
+    unsigned gt_running = 0, eq_running = 0;
+    const unsigned lane_mask = (1u << lane) - 1u;
     for (int base = 0; base < vis; base += 1024) {
         const int id = base + i;
         const bool ok = id < vis;
         const unsigned key = ok ? score_key(sc[id]) : 0u;
         const bool is_gt = ok && key > prefix;
         const bool is_eq = ok && key == prefix;
-        if (is_gt) {
-            const unsigned slot = atomicAdd(&gt_cnt, 1u);
-            if (slot < idx_top_k) dst[slot] = id;
-        } else if (is_eq) {
-            const unsigned eq_slot = atomicAdd(&eq_cnt, 1u);
-            if (eq_slot < rank) {
-                const unsigned slot = (idx_top_k - rank) + eq_slot;
-                dst[slot] = id;
-            }
+        const unsigned gt_mask = unsigned(__ballot(is_gt));
+        const unsigned eq_mask = unsigned(__ballot(is_eq));
+        const unsigned gt_in_wave = __popc(gt_mask & lane_mask);
+        const unsigned eq_in_wave = __popc(eq_mask & lane_mask);
+        if (!lane) totals[wave] = __popc(gt_mask) | (__popc(eq_mask) << 12);
+        __syncthreads();
+        if (!wave) {
+            const unsigned wt = totals[lane];
+            const unsigned incl = scan32(wt, lane);
+            totals[lane] = incl - wt;
+            if (lane == 31) chunk_tot = incl;
         }
+        __syncthreads();
+        const unsigned w_excl = totals[wave];
+        const unsigned gt_before = gt_running + (w_excl & 0xFFFu) + gt_in_wave;
+        const unsigned eq_before = eq_running + (w_excl >> 12) + eq_in_wave;
+        if (is_gt || (is_eq && eq_before < rank)) {
+            const unsigned slot = gt_before + (eq_before < rank ? eq_before : rank);
+            if (slot < idx_top_k) dst[slot] = id;
+        }
+        const unsigned ct = chunk_tot;
+        gt_running += ct & 0xFFFu;
+        eq_running += ct >> 12;
+        if (gt_running + (eq_running < rank ? eq_running : rank) >= idx_top_k) break;
+        __syncthreads();
     }
 }
 

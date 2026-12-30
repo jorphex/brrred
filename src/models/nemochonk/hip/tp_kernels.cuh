@@ -685,8 +685,7 @@ static __global__ void tp_rs_q8(float *__restrict__ dst_chunk, Activation *__res
     const float va = float(a[blk].data.d) * float(a[blk].qs[lane]);
     const float vb = float(b[blk].data.d) * float(b[blk].qs[lane]);
     const float sum = self_chunk[i] + va + vb;
-    pack_lane(sum, red_q + blk, lane);
-    dst_chunk[i] = float(red_q[blk].data.d) * float(red_q[blk].qs[lane]);
+    dst_chunk[i] = pack_lane(sum, red_q + blk, lane);
 }
 
 // Q8_0 all-gather unpack: dequantize both peer Q8_0 chunks into destination FP32 slices in one launch.

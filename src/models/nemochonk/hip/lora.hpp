@@ -124,6 +124,7 @@ public:
         auto pair = std::make_unique<LoraPair>(in_len, out_len, rank, sc, think_only);
         pair->a.upload(s, sa.data(), sa.size());
         pair->b.upload(s, sb.data(), sb.size());
+        s.sync();
         matched.insert(base);
         return pair;
     }
