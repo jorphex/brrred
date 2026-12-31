@@ -152,8 +152,8 @@ static __global__ void vit_gemm_bf16_wmma(
     const int wm = (wave >> 1) * 16; // 0 or 16
     const int wn = (wave & 1) * 32;  // 0 or 32
 
-    __shared__ uint16_t sA[32][32]; // 32 rows x 32 K
-    __shared__ uint16_t sB[64][32]; // 64 cols x 32 K
+    __shared__ uint16_t sA[32][40]; // 32 rows x 32 K (+8 pad, bank-free)
+    __shared__ uint16_t sB[64][40]; // 64 cols x 32 K (+8 pad, bank-free)
 
     Float8 c0 = {0, 0, 0, 0, 0, 0, 0, 0};
     Float8 c1 = {0, 0, 0, 0, 0, 0, 0, 0};
