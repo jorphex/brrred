@@ -922,7 +922,7 @@ public:
         } else if (M <= 16) {
             hy41_gemm_mxfp8_wmma_m16<<<(N + 63) / 64, 128, 0, st>>>(X, W, S, Y, M, N, K, add_out);
         } else {
-            hy41_gemm_mxfp8_wmma<<<dim3((N + 63) / 64, (M + 63) / 64), 128, 0, st>>>(X, W, S, Y, M, N, K, add_out);
+            hy41_gemm_mxfp8_wmma<<<dim3((N + 127) / 128, (M + 63) / 64), 128, 0, st>>>(X, W, S, Y, M, N, K, add_out);
         }
     }
 
