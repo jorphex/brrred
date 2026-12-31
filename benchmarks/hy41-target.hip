@@ -373,6 +373,12 @@ int main(int argc, char **argv) try {
                 }
                 if (active.empty()) continue;
 
+                // Keep running the just-admitted resident slot first instead of immediately swapping it out!
+                if (!incoming.empty() && resident_id >= 0) {
+                    for (size_t i = 0; i < active.size(); ++i) {
+                        if (active[i].id == resident_id) { rr_idx = i; break; }
+                    }
+                }
                 rr_idx %= active.size();
                 auto &slot = active[rr_idx];
                 if (slot.cancelled) {
@@ -393,8 +399,10 @@ int main(int argc, char **argv) try {
                         resident_id = slot.id;
                     }
 
-                    // Single active slot: 1 step/iter (zero swap overhead!). Multi-slot: 8 spec steps (~35-40 tok) quantum!
-                    const int quantum = (active.size() == 1) ? 1 : (slot.eff_k > 0 ? 8 : 24);
+                    // Single active slot: 1 step/iter (zero swap!). Multi-slot: adaptive quantum (8/12/16) vs ctx len.
+                    const int pos_cur = eng.pos();
+                    const int quantum = (active.size() == 1) ? 1
+                        : (slot.eff_k > 0 ? (pos_cur >= 24576 ? 16 : (pos_cur >= 8192 ? 12 : 8)) : 24);
                     for (int q = 0; q < quantum && !hit_stop && !slot.cancelled && slot.emitted < slot.limit; ++q) {
                         if (slot.eff_k > 0 && eng.has_dfly() && eng.pos() + slot.eff_k + 1 <= max_ctx) {
                             std::vector<int32_t> step_toks;

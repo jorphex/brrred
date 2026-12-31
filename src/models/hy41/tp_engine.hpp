@@ -545,6 +545,45 @@ public:
     PinnedBuf<StepHostIO> h_step_;
     std::vector<std::pair<int32_t, float>> last_logprobs_;
 
+    // 16 MiB double-buffered pinned host staging for zero-bounce KV slot & LRU restores (0 MiB VRAM).
+    static constexpr size_t kKvStageBytes = 8ULL << 20;
+    uint8_t *kv_stage_[2] = {nullptr, nullptr};
+    hipEvent_t kv_stage_ev_[2] = {nullptr, nullptr};
+    bool kv_stage_used_[2] = {false, false};
+    int kv_stage_cur_ = 0;
+
+    void ensure_kv_stage() {
+        if (kv_stage_[0] && kv_stage_[1] && kv_stage_ev_[0] && kv_stage_ev_[1]) return;
+        hip_check(hipSetDevice(0));
+        for (int i = 0; i < 2; ++i) {
+            if (!kv_stage_[i]) hip_check(hipHostMalloc(&kv_stage_[i], kKvStageBytes, hipHostMallocDefault), "kv_stage hipHostMalloc");
+            if (!kv_stage_ev_[i]) hip_check(hipEventCreateWithFlags(&kv_stage_ev_[i], hipEventDisableTiming), "kv_stage event");
+        }
+    }
+
+    void staged_h2d(void *dst_gpu0, const void *src_host, size_t nbytes, hipStream_t st) {
+        if (nbytes == 0) return;
+        ensure_kv_stage();
+        const uint8_t *sp = static_cast<const uint8_t *>(src_host);
+        uint8_t *dp = static_cast<uint8_t *>(dst_gpu0);
+        while (nbytes > 0) {
+            const size_t chunk = std::min(nbytes, kKvStageBytes);
+            const int cur = kv_stage_cur_;
+            if (kv_stage_used_[cur]) {
+                hip_check(hipEventSynchronize(kv_stage_ev_[cur]));
+                kv_stage_used_[cur] = false;
+            }
+            std::memcpy(kv_stage_[cur], sp, chunk);
+            hip_check(hipMemcpyAsync(dp, kv_stage_[cur], chunk, hipMemcpyHostToDevice, st));
+            hip_check(hipEventRecord(kv_stage_ev_[cur], st));
+            kv_stage_used_[cur] = true;
+            kv_stage_cur_ ^= 1;
+            sp += chunk;
+            dp += chunk;
+            nbytes -= chunk;
+        }
+    }
+
     bool can_use_gpu_topk() const {
         return sampling_.temperature > 0.0f && sampling_.top_k > 0 && sampling_.top_k <= kTopMaxK &&
                sampling_.presence_penalty == 0.0f && sampling_.frequency_penalty == 0.0f &&
@@ -1366,6 +1405,11 @@ public:
             (void)hipSetDevice(0);
             (void)hipFree(const_cast<uint32_t *>(p2p_flags_));
         }
+        (void)hipSetDevice(0);
+        for (int i = 0; i < 2; ++i) {
+            if (kv_stage_ev_[i]) (void)hipEventDestroy(kv_stage_ev_[i]);
+            if (kv_stage_[i]) (void)hipHostFree(kv_stage_[i]);
+        }
     }
 
     void set_sampling(const SamplingParams &sp) {
@@ -1453,17 +1497,20 @@ public:
                                                      L.kv_scales.data() + size_t(r0_off) * 2, size_t(cnt) * 2 * 4, hipMemcpyDeviceToHost, r0.stream));
                         }
                     } else {
-                        // Ring wrapped: copy only active window [pos_ - kSwaWindow .. pos_) (512 rows vs 1536 = 3x less!)
-                        const int win_start = (pos_ - kSwaWindow) % L.cache_cap;
-                        const int first = std::min(kSwaWindow, L.cache_cap - win_start);
-                        const int second = kSwaWindow - first;
-                        hip_check(hipMemcpyAsync(st.kv_cache[il].data() + size_t(win_start) * 576,
-                                                 L.kv_cache.data() + size_t(win_start) * 576, size_t(first) * 576, hipMemcpyDeviceToHost, r0.stream));
-                        hip_check(hipMemcpyAsync(st.kv_scales[il].data() + size_t(win_start) * 2,
-                                                 L.kv_scales.data() + size_t(win_start) * 2, size_t(first) * 2 * 4, hipMemcpyDeviceToHost, r0.stream));
-                        if (second > 0) {
-                            hip_check(hipMemcpyAsync(st.kv_cache[il].data(), L.kv_cache.data(), size_t(second) * 576, hipMemcpyDeviceToHost, r0.stream));
-                            hip_check(hipMemcpyAsync(st.kv_scales[il].data(), L.kv_scales.data(), size_t(second) * 2 * 4, hipMemcpyDeviceToHost, r0.stream));
+                        // Ring wrapped: on delta save copy only newly written rows (< 512); else copy active 512-row window!
+                        const int n_copy = (is_delta && (pos_ - prev_saved) < kSwaWindow) ? (pos_ - prev_saved) : kSwaWindow;
+                        if (n_copy > 0) {
+                            const int win_start = (pos_ - n_copy) % L.cache_cap;
+                            const int first = std::min(n_copy, L.cache_cap - win_start);
+                            const int second = n_copy - first;
+                            hip_check(hipMemcpyAsync(st.kv_cache[il].data() + size_t(win_start) * 576,
+                                                     L.kv_cache.data() + size_t(win_start) * 576, size_t(first) * 576, hipMemcpyDeviceToHost, r0.stream));
+                            hip_check(hipMemcpyAsync(st.kv_scales[il].data() + size_t(win_start) * 2,
+                                                     L.kv_scales.data() + size_t(win_start) * 2, size_t(first) * 2 * 4, hipMemcpyDeviceToHost, r0.stream));
+                            if (second > 0) {
+                                hip_check(hipMemcpyAsync(st.kv_cache[il].data(), L.kv_cache.data(), size_t(second) * 576, hipMemcpyDeviceToHost, r0.stream));
+                                hip_check(hipMemcpyAsync(st.kv_scales[il].data(), L.kv_scales.data(), size_t(second) * 2 * 4, hipMemcpyDeviceToHost, r0.stream));
+                            }
                         }
                     }
                 }
@@ -1502,6 +1549,14 @@ public:
     }
 
     void restore_slot_state(const SlotKvState &st) {
+        // Compute shared prefix already resident in VRAM across all 3 GPUs (skips identical MLA KV & pools!).
+        int common = 0;
+        if (img_sig_ == st.img_sig && rope_delta_ == st.rope_delta) {
+            const int lim = std::min(pos_, st.pos);
+            while (common < lim && history_[common] == st.history[common]) ++common;
+        }
+        const int prev_pos = pos_;
+        const int prev_swa_valid_from = swa_valid_from_;
         history_ = st.history;
         pos_ = st.pos;
         swa_valid_from_ = st.swa_valid_from;
@@ -1511,57 +1566,125 @@ public:
         sampling_ = st.sampling;
         gen_counts_ = st.gen_counts;
         rng_ = st.rng;
+
+        const int mla_off = common;
+        const int mla_cnt = pos_ - mla_off;
+        const int pool_off = common >> 2;
         const int n_pools = pos_ >> 2;
-        // Per-layer pipelined H2D (host -> GPU 0) overlapped with P2P SDMA broadcast (GPU 0 -> GPUs 1,2)!
-        {
-            auto &r0 = ranks_[0];
-            hip_check(hipSetDevice(0));
-            hip_check(hipMemcpyAsync(r0.d_rope_delta.data(), &rope_delta_, 4, hipMemcpyHostToDevice, r0.stream));
-            for (int il = 0; il < kLayers; ++il) {
-                auto &L = r0.layers[il];
-                if (!st.kv_cache[il].empty()) {
-                    hip_check(hipMemcpyAsync(L.kv_cache.data(), st.kv_cache[il].data(), st.kv_cache[il].size(), hipMemcpyHostToDevice, r0.stream));
-                    hip_check(hipMemcpyAsync(L.kv_scales.data(), st.kv_scales[il].data(), st.kv_scales[il].size() * 4, hipMemcpyHostToDevice, r0.stream));
+        const int pool_cnt = n_pools - pool_off;
+
+        auto &r0 = ranks_[0];
+        auto &r1 = ranks_[1];
+        auto &r2 = ranks_[2];
+        for (int r = 0; r < 3; ++r) {
+            hip_check(hipSetDevice(r));
+            hip_check(hipMemcpyAsync(ranks_[r].d_rope_delta.data(), &rope_delta_, 4, hipMemcpyHostToDevice, ranks_[r].stream));
+        }
+
+        // Per-layer pipelined pinned H2D (Host -> GPU 0) + daisy-chain P2P SDMA (GPU 0 -> GPU 1 -> GPU 2)!
+        // All 3 PCIe links run concurrently at 1x bytes each; SWA copies only active 512-row window when wrapped.
+        for (int il = 0; il < kLayers; ++il) {
+            auto &L0 = r0.layers[il];
+            auto &L1 = r1.layers[il];
+            auto &L2 = r2.layers[il];
+            if (L0.is_swa) {
+                if (pos_ <= 0 || st.kv_cache[il].empty()) continue;
+                int off1 = 0, cnt1 = 0, cnt2 = 0;
+                if (pos_ <= L0.cache_cap) {
+                    off1 = (prev_swa_valid_from == 0 && prev_pos <= L0.cache_cap && common > 0) ? common : 0;
+                    cnt1 = pos_ - off1;
+                } else {
+                    off1 = (pos_ - kSwaWindow) % L0.cache_cap;
+                    cnt1 = std::min(kSwaWindow, L0.cache_cap - off1);
+                    cnt2 = kSwaWindow - cnt1;
                 }
-                if (!L.is_swa) {
-                    if (n_pools > 0)
-                        hip_check(hipMemcpyAsync(L.idx_pool_k.data(), st.idx_pool_k[il].data(), size_t(n_pools) * 128 * 2, hipMemcpyHostToDevice, r0.stream));
-                    hip_check(hipMemcpyAsync(L.idx_iv_ring.data(), st.idx_iv_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, r0.stream));
-                    hip_check(hipMemcpyAsync(L.idx_ig_ring.data(), st.idx_ig_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, r0.stream));
+                if (cnt1 == 0 && cnt2 == 0) continue;
+
+                hip_check(hipSetDevice(0));
+                if (cnt1 > 0) {
+                    staged_h2d(L0.kv_cache.data() + size_t(off1) * 576, st.kv_cache[il].data() + size_t(off1) * 576, size_t(cnt1) * 576, r0.stream);
+                    staged_h2d(L0.kv_scales.data() + size_t(off1) * 2, st.kv_scales[il].data() + size_t(off1) * 2, size_t(cnt1) * 8, r0.stream);
+                }
+                if (cnt2 > 0) {
+                    staged_h2d(L0.kv_cache.data(), st.kv_cache[il].data(), size_t(cnt2) * 576, r0.stream);
+                    staged_h2d(L0.kv_scales.data(), st.kv_scales[il].data(), size_t(cnt2) * 8, r0.stream);
                 }
                 hip_check(hipEventRecord(r0.ar_done[il], r0.stream));
+
+                hip_check(hipSetDevice(1));
+                hip_check(hipStreamWaitEvent(r1.stream, r0.ar_done[il], 0));
+                if (cnt1 > 0) {
+                    hip_check(hipMemcpyPeerAsync(L1.kv_cache.data() + size_t(off1) * 576, 1, L0.kv_cache.data() + size_t(off1) * 576, 0, size_t(cnt1) * 576, r1.stream));
+                    hip_check(hipMemcpyPeerAsync(L1.kv_scales.data() + size_t(off1) * 2, 1, L0.kv_scales.data() + size_t(off1) * 2, 0, size_t(cnt1) * 8, r1.stream));
+                }
+                if (cnt2 > 0) {
+                    hip_check(hipMemcpyPeerAsync(L1.kv_cache.data(), 1, L0.kv_cache.data(), 0, size_t(cnt2) * 576, r1.stream));
+                    hip_check(hipMemcpyPeerAsync(L1.kv_scales.data(), 1, L0.kv_scales.data(), 0, size_t(cnt2) * 8, r1.stream));
+                }
+                hip_check(hipEventRecord(r1.ar_done[il], r1.stream));
+
+                hip_check(hipSetDevice(2));
+                hip_check(hipStreamWaitEvent(r2.stream, r1.ar_done[il], 0));
+                if (cnt1 > 0) {
+                    hip_check(hipMemcpyPeerAsync(L2.kv_cache.data() + size_t(off1) * 576, 2, L1.kv_cache.data() + size_t(off1) * 576, 1, size_t(cnt1) * 576, r2.stream));
+                    hip_check(hipMemcpyPeerAsync(L2.kv_scales.data() + size_t(off1) * 2, 2, L1.kv_scales.data() + size_t(off1) * 2, 1, size_t(cnt1) * 8, r2.stream));
+                }
+                if (cnt2 > 0) {
+                    hip_check(hipMemcpyPeerAsync(L2.kv_cache.data(), 2, L1.kv_cache.data(), 1, size_t(cnt2) * 576, r2.stream));
+                    hip_check(hipMemcpyPeerAsync(L2.kv_scales.data(), 2, L1.kv_scales.data(), 1, size_t(cnt2) * 8, r2.stream));
+                }
+            } else {
+                hip_check(hipSetDevice(0));
+                if (mla_cnt > 0 && !st.kv_cache[il].empty()) {
+                    staged_h2d(L0.kv_cache.data() + size_t(mla_off) * 576, st.kv_cache[il].data() + size_t(mla_off) * 576, size_t(mla_cnt) * 576, r0.stream);
+                    staged_h2d(L0.kv_scales.data() + size_t(mla_off) * 2, st.kv_scales[il].data() + size_t(mla_off) * 2, size_t(mla_cnt) * 8, r0.stream);
+                }
+                if (pool_cnt > 0) {
+                    staged_h2d(L0.idx_pool_k.data() + size_t(pool_off) * 128, st.idx_pool_k[il].data() + size_t(pool_off) * 128, size_t(pool_cnt) * 256, r0.stream);
+                }
+                staged_h2d(L0.idx_iv_ring.data(), st.idx_iv_ring[il].data(), 16 * 128 * 4, r0.stream);
+                staged_h2d(L0.idx_ig_ring.data(), st.idx_ig_ring[il].data(), 16 * 128 * 4, r0.stream);
+                hip_check(hipEventRecord(r0.ar_done[il], r0.stream));
+
+                hip_check(hipSetDevice(1));
+                hip_check(hipStreamWaitEvent(r1.stream, r0.ar_done[il], 0));
+                if (mla_cnt > 0 && !st.kv_cache[il].empty()) {
+                    hip_check(hipMemcpyPeerAsync(L1.kv_cache.data() + size_t(mla_off) * 576, 1, L0.kv_cache.data() + size_t(mla_off) * 576, 0, size_t(mla_cnt) * 576, r1.stream));
+                    hip_check(hipMemcpyPeerAsync(L1.kv_scales.data() + size_t(mla_off) * 2, 1, L0.kv_scales.data() + size_t(mla_off) * 2, 0, size_t(mla_cnt) * 8, r1.stream));
+                }
+                if (pool_cnt > 0) {
+                    hip_check(hipMemcpyPeerAsync(L1.idx_pool_k.data() + size_t(pool_off) * 128, 1, L0.idx_pool_k.data() + size_t(pool_off) * 128, 0, size_t(pool_cnt) * 256, r1.stream));
+                }
+                hip_check(hipMemcpyPeerAsync(L1.idx_iv_ring.data(), 1, L0.idx_iv_ring.data(), 0, 16 * 128 * 4, r1.stream));
+                hip_check(hipMemcpyPeerAsync(L1.idx_ig_ring.data(), 1, L0.idx_ig_ring.data(), 0, 16 * 128 * 4, r1.stream));
+                hip_check(hipEventRecord(r1.ar_done[il], r1.stream));
+
+                hip_check(hipSetDevice(2));
+                hip_check(hipStreamWaitEvent(r2.stream, r1.ar_done[il], 0));
+                if (mla_cnt > 0 && !st.kv_cache[il].empty()) {
+                    hip_check(hipMemcpyPeerAsync(L2.kv_cache.data() + size_t(mla_off) * 576, 2, L1.kv_cache.data() + size_t(mla_off) * 576, 1, size_t(mla_cnt) * 576, r2.stream));
+                    hip_check(hipMemcpyPeerAsync(L2.kv_scales.data() + size_t(mla_off) * 2, 2, L1.kv_scales.data() + size_t(mla_off) * 2, 1, size_t(mla_cnt) * 8, r2.stream));
+                }
+                if (pool_cnt > 0) {
+                    hip_check(hipMemcpyPeerAsync(L2.idx_pool_k.data() + size_t(pool_off) * 128, 2, L1.idx_pool_k.data() + size_t(pool_off) * 128, 1, size_t(pool_cnt) * 256, r2.stream));
+                }
+                hip_check(hipMemcpyPeerAsync(L2.idx_iv_ring.data(), 2, L1.idx_iv_ring.data(), 1, 16 * 128 * 4, r2.stream));
+                hip_check(hipMemcpyPeerAsync(L2.idx_ig_ring.data(), 2, L1.idx_ig_ring.data(), 1, 16 * 128 * 4, r2.stream));
             }
-            if (has_dfly_) {
-                if (!st.h_prev.empty())
-                    hip_check(hipMemcpyAsync(r0.h_prev.data(), st.h_prev.data(), kHidden * sizeof(float), hipMemcpyHostToDevice, r0.stream));
-                if (!st.dfly_top_g.empty())
-                    hip_check(hipMemcpyAsync(r0.dfly_top_g.data(), st.dfly_top_g.data(), st.dfly_top_g.size() * 4, hipMemcpyHostToDevice, r0.stream));
-            }
-            hip_check(hipEventRecord(r0.ar_done[kLayers], r0.stream));
         }
-        for (int r = 1; r < 3; ++r) {
-            auto &rk = ranks_[r];
-            auto &r0 = ranks_[0];
-            hip_check(hipSetDevice(r));
-            hip_check(hipMemcpyAsync(rk.d_rope_delta.data(), &rope_delta_, 4, hipMemcpyHostToDevice, rk.stream));
-            for (int il = 0; il < kLayers; ++il) {
-                auto &L = rk.layers[il];
-                auto &L0 = r0.layers[il];
-                hip_check(hipStreamWaitEvent(rk.stream, r0.ar_done[il], 0));
-                if (!st.kv_cache[il].empty()) {
-                    hip_check(hipMemcpyPeerAsync(L.kv_cache.data(), r, L0.kv_cache.data(), 0, st.kv_cache[il].size(), rk.stream));
-                    hip_check(hipMemcpyPeerAsync(L.kv_scales.data(), r, L0.kv_scales.data(), 0, st.kv_scales[il].size() * 4, rk.stream));
-                }
-                if (!L.is_swa) {
-                    if (n_pools > 0)
-                        hip_check(hipMemcpyPeerAsync(L.idx_pool_k.data(), r, L0.idx_pool_k.data(), 0, size_t(n_pools) * 128 * 2, rk.stream));
-                    hip_check(hipMemcpyPeerAsync(L.idx_iv_ring.data(), r, L0.idx_iv_ring.data(), 0, 16 * 128 * 4, rk.stream));
-                    hip_check(hipMemcpyPeerAsync(L.idx_ig_ring.data(), r, L0.idx_ig_ring.data(), 0, 16 * 128 * 4, rk.stream));
-                }
-            }
-            if (has_dfly_ && !st.dfly_top_g.empty()) {
-                hip_check(hipStreamWaitEvent(rk.stream, r0.ar_done[kLayers], 0));
-                hip_check(hipMemcpyPeerAsync(rk.dfly_top_g.data(), r, r0.dfly_top_g.data(), 0, st.dfly_top_g.size() * 4, rk.stream));
+        if (has_dfly_) {
+            hip_check(hipSetDevice(0));
+            if (!st.h_prev.empty()) staged_h2d(r0.h_prev.data(), st.h_prev.data(), kHidden * sizeof(float), r0.stream);
+            if (!st.dfly_top_g.empty()) staged_h2d(r0.dfly_top_g.data(), st.dfly_top_g.data(), st.dfly_top_g.size() * 4, r0.stream);
+            hip_check(hipEventRecord(r0.ar_done[kLayers], r0.stream));
+            if (!st.dfly_top_g.empty()) {
+                hip_check(hipSetDevice(1));
+                hip_check(hipStreamWaitEvent(r1.stream, r0.ar_done[kLayers], 0));
+                hip_check(hipMemcpyPeerAsync(r1.dfly_top_g.data(), 1, r0.dfly_top_g.data(), 0, st.dfly_top_g.size() * 4, r1.stream));
+                hip_check(hipEventRecord(r1.ar_done[kLayers], r1.stream));
+                hip_check(hipSetDevice(2));
+                hip_check(hipStreamWaitEvent(r2.stream, r1.ar_done[kLayers], 0));
+                hip_check(hipMemcpyPeerAsync(r2.dfly_top_g.data(), 2, r1.dfly_top_g.data(), 1, st.dfly_top_g.size() * 4, r2.stream));
             }
         }
         sync_all();
@@ -1684,24 +1807,61 @@ public:
             auto &snap = kv_pool_[best_src];
             snap.lru = ++kv_pool_tick_;
             const int n_pools = best_pos >> 2;
-            for (int r = 0; r < 3; ++r) {
-                auto &rk = ranks_[r];
-                hip_check(hipSetDevice(r));
-                for (int il = 0; il < kLayers; ++il) {
-                    auto &L = rk.layers[il];
-                    if (L.is_swa) {
-                        if (best_ck < 0) {
-                            hip_check(hipMemcpyAsync(L.kv_cache.data(), snap.kv_cache[il].data(), snap.kv_cache[il].size(), hipMemcpyHostToDevice, rk.stream));
-                            hip_check(hipMemcpyAsync(L.kv_scales.data(), snap.kv_scales[il].data(), snap.kv_scales[il].size() * 4, hipMemcpyHostToDevice, rk.stream));
-                        }
-                    } else {
-                        hip_check(hipMemcpyAsync(L.kv_cache.data(), snap.kv_cache[il].data(), size_t(best_pos) * 576, hipMemcpyHostToDevice, rk.stream));
-                        hip_check(hipMemcpyAsync(L.kv_scales.data(), snap.kv_scales[il].data(), size_t(best_pos) * 8, hipMemcpyHostToDevice, rk.stream));
-                        if (n_pools > 0)
-                            hip_check(hipMemcpyAsync(L.idx_pool_k.data(), snap.idx_pool_k[il].data(), size_t(n_pools) * 128 * 2, hipMemcpyHostToDevice, rk.stream));
-                        hip_check(hipMemcpyAsync(L.idx_iv_ring.data(), snap.idx_iv_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, rk.stream));
-                        hip_check(hipMemcpyAsync(L.idx_ig_ring.data(), snap.idx_ig_ring[il].data(), 16 * 128 * 4, hipMemcpyHostToDevice, rk.stream));
-                    }
+            auto &r0 = ranks_[0];
+            auto &r1 = ranks_[1];
+            auto &r2 = ranks_[2];
+            // Pinned H2D (Host -> GPU 0) + daisy-chain P2P SDMA (GPU 0 -> GPU 1 -> GPU 2) instead of 3x pageable H2D!
+            for (int il = 0; il < kLayers; ++il) {
+                auto &L0 = r0.layers[il];
+                auto &L1 = r1.layers[il];
+                auto &L2 = r2.layers[il];
+                if (L0.is_swa) {
+                    if (best_ck >= 0 || snap.kv_cache[il].empty()) continue;
+                    const size_t kvb = snap.kv_cache[il].size();
+                    const size_t scb = snap.kv_scales[il].size() * 4;
+                    hip_check(hipSetDevice(0));
+                    staged_h2d(L0.kv_cache.data(), snap.kv_cache[il].data(), kvb, r0.stream);
+                    staged_h2d(L0.kv_scales.data(), snap.kv_scales[il].data(), scb, r0.stream);
+                    hip_check(hipEventRecord(r0.ar_done[il], r0.stream));
+
+                    hip_check(hipSetDevice(1));
+                    hip_check(hipStreamWaitEvent(r1.stream, r0.ar_done[il], 0));
+                    hip_check(hipMemcpyPeerAsync(L1.kv_cache.data(), 1, L0.kv_cache.data(), 0, kvb, r1.stream));
+                    hip_check(hipMemcpyPeerAsync(L1.kv_scales.data(), 1, L0.kv_scales.data(), 0, scb, r1.stream));
+                    hip_check(hipEventRecord(r1.ar_done[il], r1.stream));
+
+                    hip_check(hipSetDevice(2));
+                    hip_check(hipStreamWaitEvent(r2.stream, r1.ar_done[il], 0));
+                    hip_check(hipMemcpyPeerAsync(L2.kv_cache.data(), 2, L1.kv_cache.data(), 1, kvb, r2.stream));
+                    hip_check(hipMemcpyPeerAsync(L2.kv_scales.data(), 2, L1.kv_scales.data(), 1, scb, r2.stream));
+                } else {
+                    const size_t kvb = size_t(best_pos) * 576;
+                    const size_t scb = size_t(best_pos) * 8;
+                    const size_t pb = size_t(n_pools) * 256;
+                    hip_check(hipSetDevice(0));
+                    staged_h2d(L0.kv_cache.data(), snap.kv_cache[il].data(), kvb, r0.stream);
+                    staged_h2d(L0.kv_scales.data(), snap.kv_scales[il].data(), scb, r0.stream);
+                    if (n_pools > 0) staged_h2d(L0.idx_pool_k.data(), snap.idx_pool_k[il].data(), pb, r0.stream);
+                    staged_h2d(L0.idx_iv_ring.data(), snap.idx_iv_ring[il].data(), 16 * 128 * 4, r0.stream);
+                    staged_h2d(L0.idx_ig_ring.data(), snap.idx_ig_ring[il].data(), 16 * 128 * 4, r0.stream);
+                    hip_check(hipEventRecord(r0.ar_done[il], r0.stream));
+
+                    hip_check(hipSetDevice(1));
+                    hip_check(hipStreamWaitEvent(r1.stream, r0.ar_done[il], 0));
+                    hip_check(hipMemcpyPeerAsync(L1.kv_cache.data(), 1, L0.kv_cache.data(), 0, kvb, r1.stream));
+                    hip_check(hipMemcpyPeerAsync(L1.kv_scales.data(), 1, L0.kv_scales.data(), 0, scb, r1.stream));
+                    if (n_pools > 0) hip_check(hipMemcpyPeerAsync(L1.idx_pool_k.data(), 1, L0.idx_pool_k.data(), 0, pb, r1.stream));
+                    hip_check(hipMemcpyPeerAsync(L1.idx_iv_ring.data(), 1, L0.idx_iv_ring.data(), 0, 16 * 128 * 4, r1.stream));
+                    hip_check(hipMemcpyPeerAsync(L1.idx_ig_ring.data(), 1, L0.idx_ig_ring.data(), 0, 16 * 128 * 4, r1.stream));
+                    hip_check(hipEventRecord(r1.ar_done[il], r1.stream));
+
+                    hip_check(hipSetDevice(2));
+                    hip_check(hipStreamWaitEvent(r2.stream, r1.ar_done[il], 0));
+                    hip_check(hipMemcpyPeerAsync(L2.kv_cache.data(), 2, L1.kv_cache.data(), 1, kvb, r2.stream));
+                    hip_check(hipMemcpyPeerAsync(L2.kv_scales.data(), 2, L1.kv_scales.data(), 1, scb, r2.stream));
+                    if (n_pools > 0) hip_check(hipMemcpyPeerAsync(L2.idx_pool_k.data(), 2, L1.idx_pool_k.data(), 1, pb, r2.stream));
+                    hip_check(hipMemcpyPeerAsync(L2.idx_iv_ring.data(), 2, L1.idx_iv_ring.data(), 1, 16 * 128 * 4, r2.stream));
+                    hip_check(hipMemcpyPeerAsync(L2.idx_ig_ring.data(), 2, L1.idx_ig_ring.data(), 1, 16 * 128 * 4, r2.stream));
                 }
             }
             sync_all();
