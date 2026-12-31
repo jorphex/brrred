@@ -2056,6 +2056,10 @@ public:
                 }
             }
         });
+        struct JoinGuard {
+            std::thread &t;
+            ~JoinGuard() { if (t.joinable()) t.join(); }
+        } producer_guard{producer};
 
         int32_t next_tok = -1;
         for (int ti = 0; ti < n_tiles; ++ti) {
@@ -2175,6 +2179,10 @@ public:
                 }
             }
         });
+        struct JoinGuard {
+            std::thread &t;
+            ~JoinGuard() { if (t.joinable()) t.join(); }
+        } producer_guard{producer};
 
         int32_t next_tok = -1;
         for (int ti = 0; ti < n_tiles; ++ti) {

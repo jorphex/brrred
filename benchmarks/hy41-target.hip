@@ -234,6 +234,11 @@ int main(int argc, char **argv) try {
                 cv.notify_one();
             });
 
+            struct ReaderGuard {
+                std::thread &t;
+                ~ReaderGuard() { if (t.joinable()) t.detach(); }
+            } reader_guard{reader};
+
             auto emit_tok_id = [&](int64_t id, int n_lp, int32_t t) {
                 if (n_lp > 0 && !eng.last_logprobs().empty()) {
                     const auto &lps = eng.last_logprobs();
@@ -301,13 +306,13 @@ int main(int argc, char **argv) try {
                         std::fflush(stdout);
                         continue;
                     }
-                    save_resident_if_any();
-                    eng.set_sampling(qr.sp);
                     const auto t_pp0 = Clock::now();
                     int cached = 0;
                     int32_t first_tok = -1;
                     uint64_t sig = 0;
                     try {
+                        save_resident_if_any();
+                        eng.set_sampling(qr.sp);
                         if (qr.imgs.empty()) {
                             cached = eng.reuse_prefix(qr.ids.data(), n_p);
                             first_tok = eng.prefill(qr.ids.data() + cached, n_p - cached, true);
@@ -330,6 +335,7 @@ int main(int argc, char **argv) try {
                             first_tok = eng.prefill_with_images(qr.ids.data(), n_p, cached, enc_imgs, true);
                         }
                     } catch (const std::exception &e) {
+                        std::fprintf(stderr, "hy41 prefill error (req %lld): %s\n", (long long)qr.id, e.what());
                         std::printf("ERR %lld %s\n", (long long)qr.id, e.what());
                         std::fflush(stdout);
                         continue;
@@ -340,7 +346,9 @@ int main(int argc, char **argv) try {
                     std::fflush(stdout);
                     const int limit = std::min(qr.req_max, max_ctx - n_p);
                     if (first_tok == 120025 || limit <= 1) {
-                        eng.save_kv_snapshot(sig);
+                        try { eng.save_kv_snapshot(sig); } catch (const std::exception &e) {
+                            std::fprintf(stderr, "hy41 snapshot error (req %lld): %s\n", (long long)qr.id, e.what());
+                        }
                         const char *why = (first_tok == 120025) ? "stop" : "length";
                         std::printf("DONE %lld %d %d 1 %s %.1f 0.0\n", (long long)qr.id, n_p, cached, why, pp_tps);
                         std::fflush(stdout);
@@ -376,47 +384,60 @@ int main(int argc, char **argv) try {
                     active.erase(active.begin() + ptrdiff_t(rr_idx));
                     continue;
                 }
-                if (resident_id != slot.id) {
-                    save_resident_if_any();
-                    eng.restore_slot_state(slot.kv);
-                    resident_id = slot.id;
-                }
-
-                // Single active slot: 1 step/iter (zero swap overhead!). Multi-slot: 8 spec steps (~35-40 tok) quantum!
-                const int quantum = (active.size() == 1) ? 1 : (slot.eff_k > 0 ? 8 : 24);
                 bool hit_stop = false;
-                for (int q = 0; q < quantum && !hit_stop && !slot.cancelled && slot.emitted < slot.limit; ++q) {
-                    if (slot.eff_k > 0 && eng.has_dfly() && eng.pos() + slot.eff_k + 1 <= max_ctx) {
-                        std::vector<int32_t> step_toks;
-                        slot.cur_tok = eng.speculative_step(slot.cur_tok, step_toks, slot.eff_k, conf_thresh);
-                        for (int32_t t : step_toks) {
-                            emit_tok_id(slot.id, slot.req_n_lp, t);
+                try {
+                    if (resident_id != slot.id) {
+                        save_resident_if_any();
+                        eng.restore_slot_state(slot.kv);
+                        resident_id = slot.id;
+                    }
+
+                    // Single active slot: 1 step/iter (zero swap overhead!). Multi-slot: 8 spec steps (~35-40 tok) quantum!
+                    const int quantum = (active.size() == 1) ? 1 : (slot.eff_k > 0 ? 8 : 24);
+                    for (int q = 0; q < quantum && !hit_stop && !slot.cancelled && slot.emitted < slot.limit; ++q) {
+                        if (slot.eff_k > 0 && eng.has_dfly() && eng.pos() + slot.eff_k + 1 <= max_ctx) {
+                            std::vector<int32_t> step_toks;
+                            slot.cur_tok = eng.speculative_step(slot.cur_tok, step_toks, slot.eff_k, conf_thresh);
+                            for (int32_t t : step_toks) {
+                                emit_tok_id(slot.id, slot.req_n_lp, t);
+                                ++slot.emitted;
+                                if (t == 120025) { hit_stop = true; break; }
+                                if (slot.emitted >= slot.limit) break;
+                            }
+                            std::fflush(stdout);
+                        } else {
+                            slot.cur_tok = eng.forward_tile(&slot.cur_tok, 1, true);
+                            emit_tok_id(slot.id, slot.req_n_lp, slot.cur_tok);
+                            std::fflush(stdout);
                             ++slot.emitted;
-                            if (t == 120025) { hit_stop = true; break; }
-                            if (slot.emitted >= slot.limit) break;
+                            if (slot.cur_tok == 120025) hit_stop = true;
                         }
-                        std::fflush(stdout);
-                    } else {
-                        slot.cur_tok = eng.forward_tile(&slot.cur_tok, 1, true);
-                        emit_tok_id(slot.id, slot.req_n_lp, slot.cur_tok);
-                        std::fflush(stdout);
-                        ++slot.emitted;
-                        if (slot.cur_tok == 120025) hit_stop = true;
-                    }
-                    // Check for mid-quantum cancel
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        if (cancel_set.count(slot.id)) {
-                            slot.cancelled = true;
-                            cancel_set.erase(slot.id);
+                        // Check for mid-quantum cancel
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (cancel_set.count(slot.id)) {
+                                slot.cancelled = true;
+                                cancel_set.erase(slot.id);
+                            }
                         }
                     }
+                } catch (const std::exception &e) {
+                    std::fprintf(stderr, "hy41 decode error (req %lld): %s\n", (long long)slot.id, e.what());
+                    std::printf("ERR %lld %s\n", (long long)slot.id, e.what());
+                    std::fflush(stdout);
+                    if (resident_id == slot.id) resident_id = -1;
+                    active.erase(active.begin() + ptrdiff_t(rr_idx));
+                    continue;
                 }
 
                 if (hit_stop || slot.cancelled || slot.emitted >= slot.limit) {
                     const double tg_s = std::chrono::duration<double>(Clock::now() - slot.t_tg0).count();
                     const double tg_tps = (tg_s > 0.0 && slot.emitted > 1) ? double(slot.emitted - 1) / tg_s : 0.0;
-                    if (!slot.cancelled) eng.save_kv_snapshot(slot.img_sig);
+                    if (!slot.cancelled) {
+                        try { eng.save_kv_snapshot(slot.img_sig); } catch (const std::exception &e) {
+                            std::fprintf(stderr, "hy41 snapshot error (req %lld): %s\n", (long long)slot.id, e.what());
+                        }
+                    }
                     const char *why = hit_stop ? "stop" : (slot.cancelled ? "cancel" : "length");
                     std::printf("DONE %lld %d %d %d %s %.1f %.1f\n",
                                 (long long)slot.id, slot.n_p, slot.cached, slot.emitted, why, slot.pp_tps, tg_tps);
