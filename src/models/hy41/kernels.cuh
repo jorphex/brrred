@@ -843,6 +843,61 @@ static __global__ void hy41_gemv_bf16_m(
     }
 }
 
+// Fused BF16 gate + up + SwiGLU GEMV for decode/verify (M=1..8): 1x X read, -2 launches/layer!
+template <int M>
+static __global__ void hy41_gemv_bf16_swiglu_m(
+    const float *__restrict__ X,
+    const uint16_t *__restrict__ Wg,
+    const uint16_t *__restrict__ Wu,
+    float *__restrict__ Y,
+    int N, int K) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + wave;
+    if (n >= N) return;
+    const int k8 = K >> 3;
+    const int k4 = K >> 2;
+    const uint4 *wg8 = reinterpret_cast<const uint4 *>(Wg + size_t(n) * K);
+    const uint4 *wu8 = reinterpret_cast<const uint4 *>(Wu + size_t(n) * K);
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    float ag[M], au[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+    for (int i = lane; i < k8; i += 32) {
+        const uint4 gv = wg8[i], uv = wu8[i];
+        const float g0 = bf16_to_f32(gv.x & 0xFFFFu), g1 = bf16_to_f32(gv.x >> 16);
+        const float g2 = bf16_to_f32(gv.y & 0xFFFFu), g3 = bf16_to_f32(gv.y >> 16);
+        const float g4 = bf16_to_f32(gv.z & 0xFFFFu), g5 = bf16_to_f32(gv.z >> 16);
+        const float g6 = bf16_to_f32(gv.w & 0xFFFFu), g7 = bf16_to_f32(gv.w >> 16);
+        const float u0 = bf16_to_f32(uv.x & 0xFFFFu), u1 = bf16_to_f32(uv.x >> 16);
+        const float u2 = bf16_to_f32(uv.y & 0xFFFFu), u3 = bf16_to_f32(uv.y >> 16);
+        const float u4 = bf16_to_f32(uv.z & 0xFFFFu), u5 = bf16_to_f32(uv.z >> 16);
+        const float u6 = bf16_to_f32(uv.w & 0xFFFFu), u7 = bf16_to_f32(uv.w >> 16);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float4 xa = x4[size_t(m) * k4 + 2 * i];
+            const float4 xb = x4[size_t(m) * k4 + 2 * i + 1];
+            float a = ag[m];
+            a = fmaf(xa.x, g0, a); a = fmaf(xa.y, g1, a); a = fmaf(xa.z, g2, a); a = fmaf(xa.w, g3, a);
+            a = fmaf(xb.x, g4, a); a = fmaf(xb.y, g5, a); a = fmaf(xb.z, g6, a); a = fmaf(xb.w, g7, a);
+            ag[m] = a;
+            float b = au[m];
+            b = fmaf(xa.x, u0, b); b = fmaf(xa.y, u1, b); b = fmaf(xa.z, u2, b); b = fmaf(xa.w, u3, b);
+            b = fmaf(xb.x, u4, b); b = fmaf(xb.y, u5, b); b = fmaf(xb.z, u6, b); b = fmaf(xb.w, u7, b);
+            au[m] = b;
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float a = ag[m], b = au[m];
+        for (int off = 16; off; off >>= 1) {
+            a += __shfl_xor(a, off, 32);
+            b += __shfl_xor(b, off, 32);
+        }
+        if (lane == 0) Y[size_t(m) * N + n] = hy_silu(a) * b;
+    }
+}
+
 // Fast LDS-coalesced RDNA4 WMMA BF16 GEMM for 2 <= M <= 16 (DFly 2.1 B=7 & Verify T=8): 64x16 tile, 5 KB LDS!
 // Grid: (ceil(N/64), 1), block: 128 threads.
 static __global__ void hy41_gemm_bf16_wmma_m16(
@@ -1107,6 +1162,69 @@ static __global__ void hy41_gemv_mxfp8_m(
             if (add_out) Y[size_t(m) * N + n] += a;
             else Y[size_t(m) * N + n] = a;
         }
+    }
+}
+
+// Fused MXFP8 gate + up + SwiGLU GEMV for DFly MLP (M=1..8): 1x X read, -2 launches/layer!
+template <int M>
+static __global__ void hy41_gemv_mxfp8_swiglu_m(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ Wg, const uint8_t *__restrict__ Sg,
+    const uint8_t *__restrict__ Wu, const uint8_t *__restrict__ Su,
+    float *__restrict__ Y,
+    int N, int K) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + wave;
+    if (n >= N) return;
+    const int nblk = K >> 5;
+    const int k4 = K >> 2;
+    const uint4 *wg16 = reinterpret_cast<const uint4 *>(Wg + size_t(n) * K);
+    const uint8_t *sg = Sg + size_t(n) * nblk;
+    const uint4 *wu16 = reinterpret_cast<const uint4 *>(Wu + size_t(n) * K);
+    const uint8_t *su = Su + size_t(n) * nblk;
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    float ag[M], au[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+    for (int b = lane; b < nblk; b += 32) {
+        const float scg = e8m0_to_f32(sg[b]), scu = e8m0_to_f32(su[b]);
+        const uint4 ga = wg16[2 * b], gb = wg16[2 * b + 1];
+        const uint4 ua = wu16[2 * b], ub = wu16[2 * b + 1];
+        const uint32_t gw[8] = {ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w};
+        const uint32_t uw[8] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+        const int xb = b << 3;
+        float sg_m[M], su_m[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) { sg_m[m] = 0.0f; su_m[m] = 0.0f; }
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t w1 = gw[g], w2 = uw[g];
+            const float g0 = kFp8Lut[w1 & 0xFFu], g1 = kFp8Lut[(w1 >> 8) & 0xFFu],
+                        g2 = kFp8Lut[(w1 >> 16) & 0xFFu], g3 = kFp8Lut[(w1 >> 24) & 0xFFu];
+            const float u0 = kFp8Lut[w2 & 0xFFu], u1 = kFp8Lut[(w2 >> 8) & 0xFFu],
+                        u2 = kFp8Lut[(w2 >> 16) & 0xFFu], u3 = kFp8Lut[(w2 >> 24) & 0xFFu];
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float4 xv = x4[size_t(m) * k4 + xb + g];
+                sg_m[m] = fmaf(g0, xv.x, fmaf(g1, xv.y, fmaf(g2, xv.z, fmaf(g3, xv.w, sg_m[m]))));
+                su_m[m] = fmaf(u0, xv.x, fmaf(u1, xv.y, fmaf(u2, xv.z, fmaf(u3, xv.w, su_m[m]))));
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            ag[m] = fmaf(scg, sg_m[m], ag[m]);
+            au[m] = fmaf(scu, su_m[m], au[m]);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float a = ag[m], b = au[m];
+        for (int off = 16; off; off >>= 1) {
+            a += __shfl_xor(a, off, 32);
+            b += __shfl_xor(b, off, 32);
+        }
+        if (lane == 0) Y[size_t(m) * N + n] = hy_silu(a) * b;
     }
 }
 
@@ -3890,26 +4008,128 @@ static __global__ void hy41_gemv_mxfp4(
     }
 }
 
-// Fast 4-lane-per-row MXFP4 GEMV for K=128 (4 blocks = 1 block/lane!) -> DFly 2.1 logit_correction.out_proj [V_local, 128]!
+// Fused MXFP4 gate + up + SwiGLU GEMV for DFly LC (M=1): 1x X read, -2 launches/slot!
+static __global__ void hy41_gemv_mxfp4_swiglu(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ Wg_p, const uint8_t *__restrict__ Wg_s,
+    const uint8_t *__restrict__ Wu_p, const uint8_t *__restrict__ Wu_s,
+    float *__restrict__ Y, int N, int K) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + wave;
+    if (n >= N) return;
+    const int nblk = K >> 5;
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    const uint4 *gp = reinterpret_cast<const uint4 *>(Wg_p + size_t(n) * (K >> 1));
+    const uint8_t *gs = Wg_s + size_t(n) * nblk;
+    const uint4 *up = reinterpret_cast<const uint4 *>(Wu_p + size_t(n) * (K >> 1));
+    const uint8_t *us = Wu_s + size_t(n) * nblk;
+    float ag = 0.0f, au = 0.0f;
+    for (int b = lane; b < nblk; b += 32) {
+        const float4 *xb = x4 + (b << 3);
+        ag = fmaf(e8m0_to_f32(gs[b]), dot_fp4_blk32(gp[b], xb), ag);
+        au = fmaf(e8m0_to_f32(us[b]), dot_fp4_blk32(up[b], xb), au);
+    }
+    for (int off = 16; off; off >>= 1) {
+        ag += __shfl_xor(ag, off, 32);
+        au += __shfl_xor(au, off, 32);
+    }
+    if (lane == 0) Y[n] = hy_silu(ag) * au;
+}
+
+// Fast 4-lane-per-row MXFP4 GEMV for K=128 + fused 32-row block argmax (eliminates 805 KB dfly_slot_logits writes!).
 // Grid: (ceil(N/32), 1), block: 128 threads (32 rows/block!).
-static __global__ void hy41_gemv_mxfp4_k128_add(
+static __global__ void hy41_gemv_mxfp4_k128_add_argmax(
     const float *__restrict__ X,
     const uint8_t *__restrict__ W_packed,
     const uint8_t *__restrict__ W_scale,
     const float *__restrict__ base_logits,
-    float *__restrict__ out_logits,
-    int N) {
+    int N, int vbeg,
+    float *__restrict__ blk_val,
+    int32_t *__restrict__ blk_idx) {
     const int row_in_blk = threadIdx.x >> 2; // 0..31
     const int b = threadIdx.x & 3;           // 0..3 (K=128 = 4 blocks!)
     const int n = blockIdx.x * 32 + row_in_blk;
-    if (n >= N) return;
-    const float4 *x4 = reinterpret_cast<const float4 *>(X);
-    const uint4 wb = reinterpret_cast<const uint4 *>(W_packed + size_t(n) * 64)[b];
-    const float sc = e8m0_to_f32(W_scale[size_t(n) * 4 + b]);
-    float acc = sc * dot_fp4_blk32(wb, x4 + (b << 3));
-    acc += __shfl_xor(acc, 2, 32);
-    acc += __shfl_xor(acc, 1, 32);
-    if (b == 0) out_logits[n] = base_logits[n] + acc;
+    float val = -1e30f;
+    if (n < N) {
+        const float4 *x4 = reinterpret_cast<const float4 *>(X);
+        const uint4 wb = reinterpret_cast<const uint4 *>(W_packed + size_t(n) * 64)[b];
+        const float sc = e8m0_to_f32(W_scale[size_t(n) * 4 + b]);
+        float acc = sc * dot_fp4_blk32(wb, x4 + (b << 3));
+        acc += __shfl_xor(acc, 2, 32);
+        acc += __shfl_xor(acc, 1, 32);
+        if (b == 0) val = base_logits[n] + acc;
+    }
+    __shared__ float sv[32];
+    if (b == 0) sv[row_in_blk] = val;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const int g_n = int(blockIdx.x) * 32 + int(threadIdx.x);
+        float bv = sv[threadIdx.x];
+        int32_t bi = vbeg + g_n;
+        if (g_n >= N) { bv = -1e30f; bi = 0; }
+        for (int off = 16; off; off >>= 1) {
+            float ov = __shfl_xor(bv, off, 32);
+            int32_t oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (threadIdx.x == 0) {
+            blk_val[blockIdx.x] = bv;
+            blk_idx[blockIdx.x] = bi;
+        }
+    }
+}
+
+// Reduce ~1,259 (val, idx) block-argmax pairs into 1 shard argmax (32x less work than scanning 40,288 floats!).
+static __global__ void hy41_argmax_pairs(
+    const float *__restrict__ vals,
+    const int32_t *__restrict__ idxs,
+    int n,
+    float *__restrict__ out_val,
+    int32_t *__restrict__ out_idx) {
+    const int tid = threadIdx.x;
+    float bv = -1e30f;
+    int32_t bi = 0;
+    for (int i = tid; i < n; i += 256) {
+        const float v = vals[i];
+        const int32_t id = idxs[i];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    }
+    for (int off = 16; off; off >>= 1) {
+        float ov = __shfl_xor(bv, off, 32);
+        int32_t oi = __shfl_xor(bi, off, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid < 8) {
+        float wv = sv[tid];
+        int32_t wi = si[tid];
+        for (int off = 4; off; off >>= 1) {
+            float ov = __shfl_xor(wv, off, 8);
+            int32_t oi = __shfl_xor(wi, off, 8);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (tid == 0) { *out_val = wv; *out_idx = wi; }
+    }
+}
+
+// In-graph 3-rank greedy argmax reduction on GPU 0 for T=1..8 verify rows (1 pinned D2H + 1 sync instead of 3!).
+static __global__ void hy41_verify_argmax3(
+    const float *__restrict__ v0, const int32_t *__restrict__ i0,
+    const float *__restrict__ v1, const int32_t *__restrict__ i1,
+    const float *__restrict__ v2, const int32_t *__restrict__ i2,
+    int32_t *__restrict__ out_best_id, int T) {
+    const int t = threadIdx.x;
+    if (t >= T) return;
+    float bv = v0[t]; int32_t bi = i0[t];
+    float v = v1[t]; int32_t id = i1[t];
+    if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    v = v2[t]; id = i2[t];
+    if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    out_best_id[t] = bi;
 }
 
 // ---------------------------------------------------------------------------
