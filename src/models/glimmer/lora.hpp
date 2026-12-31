@@ -17,12 +17,13 @@
 namespace engine::glimmer {
 
 constexpr int max_lora_rank = 128;
+constexpr int fused_lora_max_rank = 16;
 
 struct LoraPair {
     int in_dim = 0, out_dim = 0, rank = 0;
     float scale = 1.f;
     hip::Buffer<float> a; // [rank, in_dim] (or [vocab, rank] for token_embd)
-    hip::Buffer<float> b; // [out_dim, rank]
+    hip::Buffer<float> b; // [rank, out_dim] (transposed for coalesced reads)
 
     LoraPair(int in_d, int out_d, int r, float sc)
         : in_dim(in_d), out_dim(out_d), rank(r), scale(sc),
@@ -215,8 +216,11 @@ public:
                         fa.data() + size_t(r) * in_full + in_off,
                         size_t(in_len) * sizeof(float));
         }
-        out.b.resize(size_t(out_len) * rank);
-        std::memcpy(out.b.data(), fb.data() + size_t(out_off) * rank, size_t(out_len) * rank * sizeof(float));
+        // Transpose GGUF B[out_len, rank] -> [rank, out_len] for coalesced GPU loads.
+        out.b.resize(size_t(rank) * out_len);
+        for (int o = 0; o < out_len; ++o)
+            for (int r = 0; r < rank; ++r)
+                out.b[size_t(r) * out_len + o] = fb[size_t(out_off + o) * rank + r];
         matched_.insert(base);
         return true;
     }
@@ -260,7 +264,11 @@ public:
         const float eff_alpha = alpha_ > 0.f ? alpha_ : float(rank);
         out.scale = (eff_alpha / float(rank)) * user_scale_;
         out.a = std::move(fa);
-        out.b = std::move(fb);
+        // Transpose GGUF B[hidden, rank] -> [rank, hidden] for coalesced GPU loads.
+        out.b.resize(size_t(rank) * hidden_sz);
+        for (int h = 0; h < hidden_sz; ++h)
+            for (int r = 0; r < rank; ++r)
+                out.b[size_t(r) * hidden_sz + h] = fb[size_t(h) * rank + r];
         matched_.insert(base);
         return true;
     }
@@ -356,17 +364,14 @@ public:
             hip::check(hipStreamSynchronize(s));
             return pair;
         }
-        // Concatenate A[r_tot, in_len] vertically and sc_i * B_i[out_len, r_i] horizontally (scale=1.0).
+        // Concatenate A[r_tot, in_len] and sc_i * B_i[r_i, out_len] vertically (scale=1.0).
         std::vector<float> ca(size_t(r_tot) * in_len);
-        std::vector<float> cb(size_t(out_len) * r_tot);
+        std::vector<float> cb(size_t(r_tot) * out_len);
         int r_off = 0;
         for (const auto &hp : parts) {
             std::memcpy(ca.data() + size_t(r_off) * in_len, hp.a.data(), hp.a.size() * sizeof(float));
-            for (int o = 0; o < out_len; ++o) {
-                for (int r = 0; r < hp.rank; ++r) {
-                    cb[size_t(o) * r_tot + r_off + r] = hp.scale * hp.b[size_t(o) * hp.rank + r];
-                }
-            }
+            const size_t b_base = size_t(r_off) * out_len;
+            for (size_t idx = 0; idx < hp.b.size(); ++idx) cb[b_base + idx] = hp.scale * hp.b[idx];
             r_off += hp.rank;
         }
         auto pair = std::make_unique<LoraPair>(in_len, out_len, r_tot, 1.f);
@@ -398,14 +403,13 @@ public:
             return pair;
         }
         std::vector<float> ca(size_t(vocab_sz) * r_tot);
-        std::vector<float> cb(size_t(hidden_sz) * r_tot);
+        std::vector<float> cb(size_t(r_tot) * hidden_sz);
         int r_off = 0;
         for (const auto &hp : parts) {
             for (int v = 0; v < vocab_sz; ++v)
                 std::memcpy(&ca[size_t(v) * r_tot + r_off], &hp.a[size_t(v) * hp.rank], size_t(hp.rank) * sizeof(float));
-            for (int h = 0; h < hidden_sz; ++h)
-                for (int r = 0; r < hp.rank; ++r)
-                    cb[size_t(h) * r_tot + r_off + r] = hp.scale * hp.b[size_t(h) * hp.rank + r];
+            const size_t b_base = size_t(r_off) * hidden_sz;
+            for (size_t idx = 0; idx < hp.b.size(); ++idx) cb[b_base + idx] = hp.scale * hp.b[idx];
             r_off += hp.rank;
         }
         auto pair = std::make_unique<LoraPair>(vocab_sz, hidden_sz, r_tot, 1.f);

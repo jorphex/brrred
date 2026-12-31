@@ -1074,7 +1074,11 @@ static __device__ __forceinline__ float4 load_bar_f4(const _Float16 *p, int i) {
 
 template<typename PeerT = float>
 static __global__ void p2p_sum2_post_norm_res(float *__restrict__ x, const PeerT *__restrict__ b0,
-                                              const PeerT *__restrict__ b1, const float *__restrict__ post) {
+                                              const PeerT *__restrict__ b1, const float *__restrict__ post,
+                                              const float *__restrict__ lp0 = nullptr,
+                                              const float *__restrict__ lp1 = nullptr,
+                                              const float *__restrict__ lb = nullptr,
+                                              int lora_rank = 0, int lora_blks = 0, float lora_scale = 0.f) {
     const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, tok = blockIdx.x;
     float4 *x4 = reinterpret_cast<float4 *>(x + tok * hidden);
     const PeerT *a = b0 + tok * hidden;
@@ -1082,13 +1086,36 @@ static __global__ void p2p_sum2_post_norm_res(float *__restrict__ x, const PeerT
     const float4 *p4 = reinterpret_cast<const float4 *>(post);
     constexpr int n4 = hidden / 4; // 1664
     __shared__ double parts[8];
-    __shared__ float s1;
+    __shared__ float s1, sh_mid[fused_lora_max_rank];
+    if (lora_rank > 0) {
+        for (int r = 0; r < lora_rank; ++r) {
+            const size_t base = (size_t(tok) * lora_rank + r) * lora_blks;
+            float acc = 0.f;
+            for (int blk = tid; blk < lora_blks; blk += 256) acc += lp0[base + blk] + lp1[base + blk];
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
+            if (!lane) parts[wave] = acc;
+            __syncthreads();
+            if (!tid) {
+                float tot = 0.f;
+                for (int w = 0; w < 8; ++w) tot += float(parts[w]);
+                sh_mid[r] = tot * lora_scale;
+            }
+            __syncthreads();
+        }
+    }
     float4 bv[7];
     double sum = 0;
     int idx = 0;
     for (int i = tid; i < n4; i += 256, ++idx) {
         const float4 va = load_bar_f4(a, i), vb = load_bar_f4(b, i);
-        const float4 v{va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w};
+        float4 v{va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w};
+        if (lora_rank > 0) {
+            for (int r = 0; r < lora_rank; ++r) {
+                const float m = sh_mid[r];
+                const float4 br = reinterpret_cast<const float4 *>(lb + size_t(r) * hidden)[i];
+                v.x += m * br.x; v.y += m * br.y; v.z += m * br.z; v.w += m * br.w;
+            }
+        }
         bv[idx] = v;
         sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
@@ -1266,7 +1293,11 @@ template<typename PeerT = float>
 static __global__ void p2p_sum2_post_norm_res_pre_norm_pack(float *__restrict__ x, const PeerT *__restrict__ b0,
                                                             const PeerT *__restrict__ b1, const float *__restrict__ post,
                                                             const float *__restrict__ pre, Activation *__restrict__ packed,
-                                                            int *error) {
+                                                            int *error,
+                                                            const float *__restrict__ lp0 = nullptr,
+                                                            const float *__restrict__ lp1 = nullptr,
+                                                            const float *__restrict__ lb = nullptr,
+                                                            int lora_rank = 0, int lora_blks = 0, float lora_scale = 0.f) {
     const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, tok = blockIdx.x;
     float4 *x4 = reinterpret_cast<float4 *>(x + tok * hidden);
     const PeerT *a = b0 + tok * hidden;
@@ -1275,15 +1306,38 @@ static __global__ void p2p_sum2_post_norm_res_pre_norm_pack(float *__restrict__ 
     packed += tok * (hidden / 256);
     constexpr int n4 = hidden / 4; // 1664
     __shared__ double parts[8];
-    __shared__ float s1, s2;
+    __shared__ float s1, s2, sh_mid[fused_lora_max_rank];
     __shared__ float sh_x[hidden];
     __shared__ int qbuf[8][8][32];
+    if (lora_rank > 0) {
+        for (int r = 0; r < lora_rank; ++r) {
+            const size_t base = (size_t(tok) * lora_rank + r) * lora_blks;
+            float acc = 0.f;
+            for (int blk = tid; blk < lora_blks; blk += 256) acc += lp0[base + blk] + lp1[base + blk];
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
+            if (!lane) parts[wave] = acc;
+            __syncthreads();
+            if (!tid) {
+                float tot = 0.f;
+                for (int w = 0; w < 8; ++w) tot += float(parts[w]);
+                sh_mid[r] = tot * lora_scale;
+            }
+            __syncthreads();
+        }
+    }
     float4 bv[7];
     double sum = 0;
     int idx = 0;
     for (int i = tid; i < n4; i += 256, ++idx) {
         const float4 va = load_bar_f4(a, i), vb = load_bar_f4(b, i);
-        const float4 v{va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w};
+        float4 v{va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w};
+        if (lora_rank > 0) {
+            for (int r = 0; r < lora_rank; ++r) {
+                const float m = sh_mid[r];
+                const float4 br = reinterpret_cast<const float4 *>(lb + size_t(r) * hidden)[i];
+                v.x += m * br.x; v.y += m * br.y; v.z += m * br.z; v.w += m * br.w;
+            }
+        }
         bv[idx] = v;
         sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
@@ -1438,9 +1492,8 @@ static __global__ void lora_embed_add_dev(const int *__restrict__ ids, const flo
     if (j >= hidden) return;
     const int id = ids[tok];
     const float *ar = a + size_t(id) * rank;
-    const float *br = b + size_t(j) * rank;
     float acc = 0.f;
-    for (int r = 0; r < rank; ++r) acc += ar[r] * br[r];
+    for (int r = 0; r < rank; ++r) acc += ar[r] * b[size_t(r) * hidden + j];
     x[size_t(tok) * hidden + j] += acc * scale;
 }
 
@@ -1452,9 +1505,8 @@ static __global__ void lora_embed_add_batch(TokenRows ids, const float *__restri
     if (j >= hidden) return;
     const int id = ids.id[tok];
     const float *ar = a + size_t(id) * rank;
-    const float *br = b + size_t(j) * rank;
     float acc = 0.f;
-    for (int r = 0; r < rank; ++r) acc += ar[r] * br[r];
+    for (int r = 0; r < rank; ++r) acc += ar[r] * b[size_t(r) * hidden + j];
     x[size_t(tok) * hidden + j] += acc * scale;
 }
 
@@ -1529,9 +1581,8 @@ static __global__ void lora_b_add(const float *__restrict__ mid, const float *__
     const int tok = blockIdx.y;
     if (j >= out_dim) return;
     const float *mt = mid + size_t(tok) * rank;
-    const float *bj = b + size_t(j) * rank;
     float acc = 0.f;
-    for (int r = 0; r < rank; ++r) acc += mt[r] * bj[r];
+    for (int r = 0; r < rank; ++r) acc += mt[r] * b[size_t(r) * out_dim + j];
     const size_t idx = size_t(tok) * out_dim + j;
     out[idx] = OutT(float(out[idx]) + acc * scale);
 }
@@ -1555,7 +1606,7 @@ struct TpRank {
     std::unique_ptr<LoraPair> lora_emb;
 
     Buffer<_Float16> keys, vals;
-    Buffer<float> x, work, branch_a, branch_b, q, k, v, gate, context, attention, g, up, output, lora_mid;
+    Buffer<float> x, work, branch_a, branch_b, q, k, v, gate, context, attention, g, up, output, lora_mid, lora_part_a, lora_part_b;
     Buffer<_Float16> branch_a_h, branch_b_h;
     Buffer<float> rotation;
     Buffer<_Float16> half_strips;
@@ -1595,6 +1646,8 @@ struct TpRank {
           attention(B * tp_heads * flash_stride(target_capacity, B)),
           g(B * tp_ff), up(B * tp_ff), output(max_batch_decode * v_cnt),
           lora_mid(size_t(B) * max_lora_rank),
+          lora_part_a(size_t(max_batch_decode) * fused_lora_max_rank * (tp_heads * dim / 256)),
+          lora_part_b(size_t(max_batch_decode) * fused_lora_max_rank * (tp_ff / 256)),
           branch_a_h(max_batch_decode * hidden), branch_b_h(max_batch_decode * hidden),
           rotation(size_t(target_capacity) * dim),
           half_strips(ord == 0 ? B * features : B * tp_ff),
@@ -2023,14 +2076,23 @@ public:
                         flash_merge_tp_batch<<<dim3(tp_heads, width), dim, 0, s>>>(
                             r[k]->attention.data(), r[k]->context.data(), r[k]->d_batch_pos.data(), attn_stride, sliding);
                     }
+                    const bool o_fused = l.lora_o && l.lora_o->rank <= fused_lora_max_rank;
                     apply_gate_quantize<<<width * (tp_heads * dim / 256), 32, 0, s>>>(
-                        r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data());
+                        r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data(),
+                        o_fused ? l.lora_o->a.data() : nullptr, o_fused ? r[k]->lora_part_a.data() : nullptr,
+                        o_fused ? l.lora_o->rank : 0, tp_heads * dim / 256);
                     r[k]->mul_decode<_Float16>(l.o, r[k]->branch_a_h, tp_heads * dim, width, hidden);
-                    r[k]->apply_lora_q8(l.lora_o, r[k]->branch_a_h.data(), width);
+                    if (!o_fused) r[k]->apply_lora_q8(l.lora_o, r[k]->branch_a_h.data(), width);
                     p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
                     p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
                         r[k]->x.data(), r[k]->branch_a_h.data(), r[peer]->branch_a_h.data(),
-                        l.post->data(), l.pre_ff->data(), r[k]->packed.data(), r[k]->error.data());
+                        l.post->data(), l.pre_ff->data(), r[k]->packed.data(), r[k]->error.data(),
+                        o_fused ? r[k]->lora_part_a.data() : nullptr,
+                        o_fused ? r[peer]->lora_part_a.data() : nullptr,
+                        o_fused ? l.lora_o->b.data() : nullptr,
+                        o_fused ? l.lora_o->rank : 0,
+                        o_fused ? (tp_heads * dim / 256) : 0,
+                        o_fused ? l.lora_o->scale : 0.f);
                     if (width == 8) {
                         ff_gate_up_tp<8><<<dim3(1, 2 * tp_ff_tiles), 128, 0, s>>>(
                             {l.ff_gate->data(), r[k]->g.data()}, {l.up->data(), r[k]->up.data()}, r[k]->packed.data());
@@ -2040,18 +2102,33 @@ public:
                     }
                     r[k]->apply_lora_q8(l.lora_ff_gate, r[k]->g.data(), width);
                     r[k]->apply_lora_q8(l.lora_up, r[k]->up.data(), width);
+                    const bool d_fused = l.lora_down && l.lora_down->rank <= fused_lora_max_rank;
                     activate_quantize<<<width * (tp_ff / 256), 32, 0, s>>>(
-                        r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data());
+                        r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data(),
+                        d_fused ? l.lora_down->a.data() : nullptr, d_fused ? r[k]->lora_part_b.data() : nullptr,
+                        d_fused ? l.lora_down->rank : 0, tp_ff / 256);
                     r[k]->mul_decode<_Float16>(l.down, r[k]->branch_b_h, tp_ff, width, hidden);
-                    r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b_h.data(), width);
+                    if (!d_fused) r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b_h.data(), width);
                     p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
                     if (i + 1 < 52) {
                         p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
                             r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(),
-                            l.post_ff->data(), r[k]->layers[i + 1].pre->data(), r[k]->packed.data(), r[k]->error.data());
+                            l.post_ff->data(), r[k]->layers[i + 1].pre->data(), r[k]->packed.data(), r[k]->error.data(),
+                            d_fused ? r[k]->lora_part_b.data() : nullptr,
+                            d_fused ? r[peer]->lora_part_b.data() : nullptr,
+                            d_fused ? l.lora_down->b.data() : nullptr,
+                            d_fused ? l.lora_down->rank : 0,
+                            d_fused ? (tp_ff / 256) : 0,
+                            d_fused ? l.lora_down->scale : 0.f);
                     } else {
                         p2p_sum2_post_norm_res<_Float16><<<width, 256, 0, s>>>(
-                            r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(), l.post_ff->data());
+                            r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(), l.post_ff->data(),
+                            d_fused ? r[k]->lora_part_b.data() : nullptr,
+                            d_fused ? r[peer]->lora_part_b.data() : nullptr,
+                            d_fused ? l.lora_down->b.data() : nullptr,
+                            d_fused ? l.lora_down->rank : 0,
+                            d_fused ? (tp_ff / 256) : 0,
+                            d_fused ? l.lora_down->scale : 0.f);
                     }
                 }
                 p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
@@ -2203,10 +2280,13 @@ public:
                     flash_merge_tp_batch<<<dim3(tp_heads, width), dim, 0, s>>>(
                         r[k]->attention.data(), r[k]->context.data(), r[k]->d_batch_pos.data(), attn_stride, sliding);
                 }
+                const bool o_fused = l.lora_o && l.lora_o->rank <= fused_lora_max_rank;
                 apply_gate_quantize<<<width * (tp_heads * dim / 256), 32, 0, s>>>(
-                    r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data());
+                    r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data(),
+                    o_fused ? l.lora_o->a.data() : nullptr, o_fused ? r[k]->lora_part_a.data() : nullptr,
+                    o_fused ? l.lora_o->rank : 0, tp_heads * dim / 256);
                 r[k]->mul_decode<_Float16>(l.o, r[k]->branch_a_h, tp_heads * dim, width, hidden);
-                r[k]->apply_lora_q8(l.lora_o, r[k]->branch_a_h.data(), width);
+                if (!o_fused) r[k]->apply_lora_q8(l.lora_o, r[k]->branch_a_h.data(), width);
             }
             ++barrier_seq;
             for (int k = 0; k < 2; ++k) {
@@ -2214,18 +2294,28 @@ public:
                 auto s = r[k]->stream.get();
                 const int peer = 1 - k;
                 const auto &l = r[k]->layers[i];
+                const bool o_fused = l.lora_o && l.lora_o->rank <= fused_lora_max_rank;
                 p2p_barrier2<<<1, 1, 0, s>>>(flags, k, barrier_seq);
                 p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
                     r[k]->x.data(), r[k]->branch_a_h.data(), r[peer]->branch_a_h.data(),
-                    l.post->data(), l.pre_ff->data(), r[k]->packed.data(), r[k]->error.data());
+                    l.post->data(), l.pre_ff->data(), r[k]->packed.data(), r[k]->error.data(),
+                    o_fused ? r[k]->lora_part_a.data() : nullptr,
+                    o_fused ? r[peer]->lora_part_a.data() : nullptr,
+                    o_fused ? l.lora_o->b.data() : nullptr,
+                    o_fused ? l.lora_o->rank : 0,
+                    o_fused ? (tp_heads * dim / 256) : 0,
+                    o_fused ? l.lora_o->scale : 0.f);
                 r[k]->mul_decode(l.ff_gate, r[k]->g, hidden, width, tp_ff);
                 r[k]->mul_decode(l.up, r[k]->up, hidden, width, tp_ff);
                 r[k]->apply_lora_q8(l.lora_ff_gate, r[k]->g.data(), width);
                 r[k]->apply_lora_q8(l.lora_up, r[k]->up.data(), width);
+                const bool d_fused = l.lora_down && l.lora_down->rank <= fused_lora_max_rank;
                 activate_quantize<<<width * (tp_ff / 256), 32, 0, s>>>(
-                    r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data());
+                    r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data(),
+                    d_fused ? l.lora_down->a.data() : nullptr, d_fused ? r[k]->lora_part_b.data() : nullptr,
+                    d_fused ? l.lora_down->rank : 0, tp_ff / 256);
                 r[k]->mul_decode<_Float16>(l.down, r[k]->branch_b_h, tp_ff, width, hidden);
-                r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b_h.data(), width);
+                if (!d_fused) r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b_h.data(), width);
             }
             ++barrier_seq;
             for (int k = 0; k < 2; ++k) {
@@ -2233,14 +2323,27 @@ public:
                 auto s = r[k]->stream.get();
                 const int peer = 1 - k;
                 const auto &l = r[k]->layers[i];
+                const bool d_fused = l.lora_down && l.lora_down->rank <= fused_lora_max_rank;
                 p2p_barrier2<<<1, 1, 0, s>>>(flags, k, barrier_seq);
                 if (i + 1 < 52) {
                     p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
                         r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(),
-                        l.post_ff->data(), r[k]->layers[i + 1].pre->data(), r[k]->packed.data(), r[k]->error.data());
+                        l.post_ff->data(), r[k]->layers[i + 1].pre->data(), r[k]->packed.data(), r[k]->error.data(),
+                        d_fused ? r[k]->lora_part_b.data() : nullptr,
+                        d_fused ? r[peer]->lora_part_b.data() : nullptr,
+                        d_fused ? l.lora_down->b.data() : nullptr,
+                        d_fused ? l.lora_down->rank : 0,
+                        d_fused ? (tp_ff / 256) : 0,
+                        d_fused ? l.lora_down->scale : 0.f);
                 } else {
                     p2p_sum2_post_norm_res<_Float16><<<width, 256, 0, s>>>(
-                        r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(), l.post_ff->data());
+                        r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(), l.post_ff->data(),
+                        d_fused ? r[k]->lora_part_b.data() : nullptr,
+                        d_fused ? r[peer]->lora_part_b.data() : nullptr,
+                        d_fused ? l.lora_down->b.data() : nullptr,
+                        d_fused ? l.lora_down->rank : 0,
+                        d_fused ? (tp_ff / 256) : 0,
+                        d_fused ? l.lora_down->scale : 0.f);
                 }
             }
         }
@@ -2359,14 +2462,23 @@ public:
                             flash_merge_tp_dyn<<<dim3(tp_heads, width), dim, 0, s>>>(
                                 r[k]->attention.data(), r[k]->context.data(), r[k]->d_pos.data(), width, attn_stride, sliding);
                         }
+                        const bool o_fused = l.lora_o && l.lora_o->rank <= fused_lora_max_rank;
                         apply_gate_quantize<<<width * (tp_heads * dim / 256), 32, 0, s>>>(
-                            r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data());
+                            r[k]->context.data(), r[k]->gate.data(), r[k]->powers.data(), r[k]->packed.data(), r[k]->error.data(),
+                            o_fused ? l.lora_o->a.data() : nullptr, o_fused ? r[k]->lora_part_a.data() : nullptr,
+                            o_fused ? l.lora_o->rank : 0, tp_heads * dim / 256);
                         r[k]->mul_decode<_Float16>(l.o, r[k]->branch_a_h, tp_heads * dim, width, hidden);
-                        r[k]->apply_lora_q8(l.lora_o, r[k]->branch_a_h.data(), width);
+                        if (!o_fused) r[k]->apply_lora_q8(l.lora_o, r[k]->branch_a_h.data(), width);
                         p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
                         p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
                             r[k]->x.data(), r[k]->branch_a_h.data(), r[peer]->branch_a_h.data(),
-                            l.post->data(), l.pre_ff->data(), r[k]->packed.data(), r[k]->error.data());
+                            l.post->data(), l.pre_ff->data(), r[k]->packed.data(), r[k]->error.data(),
+                            o_fused ? r[k]->lora_part_a.data() : nullptr,
+                            o_fused ? r[peer]->lora_part_a.data() : nullptr,
+                            o_fused ? l.lora_o->b.data() : nullptr,
+                            o_fused ? l.lora_o->rank : 0,
+                            o_fused ? (tp_heads * dim / 256) : 0,
+                            o_fused ? l.lora_o->scale : 0.f);
                         if (width == 1)
                             ff_gate_up_tp<1><<<2 * tp_ff_tiles, 128, 0, s>>>(
                                 {l.ff_gate->data(), r[k]->g.data()}, {l.up->data(), r[k]->up.data()}, r[k]->packed.data());
@@ -2378,18 +2490,33 @@ public:
                                 {l.ff_gate->data(), r[k]->g.data()}, {l.up->data(), r[k]->up.data()}, r[k]->packed.data());
                         r[k]->apply_lora_q8(l.lora_ff_gate, r[k]->g.data(), width);
                         r[k]->apply_lora_q8(l.lora_up, r[k]->up.data(), width);
+                        const bool d_fused = l.lora_down && l.lora_down->rank <= fused_lora_max_rank;
                         activate_quantize<<<width * (tp_ff / 256), 32, 0, s>>>(
-                            r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data());
+                            r[k]->g.data(), r[k]->up.data(), r[k]->packed.data(), r[k]->error.data(),
+                            d_fused ? l.lora_down->a.data() : nullptr, d_fused ? r[k]->lora_part_b.data() : nullptr,
+                            d_fused ? l.lora_down->rank : 0, tp_ff / 256);
                         r[k]->mul_decode<_Float16>(l.down, r[k]->branch_b_h, tp_ff, width, hidden);
-                        r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b_h.data(), width);
+                        if (!d_fused) r[k]->apply_lora_q8(l.lora_down, r[k]->branch_b_h.data(), width);
                         p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);
                         if (i + 1 < 52) {
                             p2p_sum2_post_norm_res_pre_norm_pack<_Float16><<<width, 256, 0, s>>>(
                                 r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(),
-                                l.post_ff->data(), r[k]->layers[i + 1].pre->data(), r[k]->packed.data(), r[k]->error.data());
+                                l.post_ff->data(), r[k]->layers[i + 1].pre->data(), r[k]->packed.data(), r[k]->error.data(),
+                                d_fused ? r[k]->lora_part_b.data() : nullptr,
+                                d_fused ? r[peer]->lora_part_b.data() : nullptr,
+                                d_fused ? l.lora_down->b.data() : nullptr,
+                                d_fused ? l.lora_down->rank : 0,
+                                d_fused ? (tp_ff / 256) : 0,
+                                d_fused ? l.lora_down->scale : 0.f);
                         } else {
                             p2p_sum2_post_norm_res<_Float16><<<width, 256, 0, s>>>(
-                                r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(), l.post_ff->data());
+                                r[k]->x.data(), r[k]->branch_b_h.data(), r[peer]->branch_b_h.data(), l.post_ff->data(),
+                                d_fused ? r[k]->lora_part_b.data() : nullptr,
+                                d_fused ? r[peer]->lora_part_b.data() : nullptr,
+                                d_fused ? l.lora_down->b.data() : nullptr,
+                                d_fused ? l.lora_down->rank : 0,
+                                d_fused ? (tp_ff / 256) : 0,
+                                d_fused ? l.lora_down->scale : 0.f);
                         }
                     }
                     p2p_barrier2_graph<<<1, 1, 0, s>>>(flags, k, r[k]->d_bar_base.data(), ++bk);

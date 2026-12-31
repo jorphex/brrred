@@ -613,7 +613,9 @@ static __device__ __forceinline__ void wave_pack_q8(const float (&x)[8],Activati
 }
 
 static __global__ void apply_gate_quantize(const float *__restrict__ ctx,const float *__restrict__ gate,
-                                           const double *__restrict__ powers,Activation *__restrict__ packed,int *error) {
+                                           const double *__restrict__ powers,Activation *__restrict__ packed,int *error,
+                                           const float *__restrict__ lora_a=nullptr,float *__restrict__ lora_part=nullptr,
+                                           int lora_rank=0,int n_blks=0) {
     const int lane=threadIdx.x, b=blockIdx.x;
     ctx+=256*b; gate+=256*b;
     float x[8];
@@ -622,12 +624,26 @@ static __global__ void apply_gate_quantize(const float *__restrict__ ctx,const f
         const int j=32*i+lane;
         x[i]=ctx[j]*__fdiv_rn(1.f,1.f+gate_exp(-gate[j],powers));
     }
+    if (lora_rank > 0) {
+        const int tok = b / n_blks, blk = b % n_blks;
+        const size_t stride = size_t(n_blks) * 256;
+        for (int r = 0; r < lora_rank; ++r) {
+            const float *ar = lora_a + size_t(r) * stride + size_t(blk) * 256;
+            float acc = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc += x[i] * ar[32 * i + lane];
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
+            if (lane == 0) lora_part[(size_t(tok) * lora_rank + r) * n_blks + blk] = acc;
+        }
+    }
     __shared__ int s[8][32];
     wave_pack_q8(x,packed[b],error,s);
 }
 
 static __global__ void activate_quantize(const float *__restrict__ g,const float *__restrict__ up,
-                                         Activation *__restrict__ packed,int *error) {
+                                         Activation *__restrict__ packed,int *error,
+                                         const float *__restrict__ lora_a=nullptr,float *__restrict__ lora_part=nullptr,
+                                         int lora_rank=0,int n_blks=0) {
     const int lane=threadIdx.x, b=blockIdx.x;
     g+=256*b; up+=256*b;
     float x[8];
@@ -636,6 +652,18 @@ static __global__ void activate_quantize(const float *__restrict__ g,const float
         const int j=32*i+lane;
         const float gv=g[j];
         x[i]=__fdiv_rn(gv,1.f+vector_exp(-gv))*up[j];
+    }
+    if (lora_rank > 0) {
+        const int tok = b / n_blks, blk = b % n_blks;
+        const size_t stride = size_t(n_blks) * 256;
+        for (int r = 0; r < lora_rank; ++r) {
+            const float *ar = lora_a + size_t(r) * stride + size_t(blk) * 256;
+            float acc = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc += x[i] * ar[32 * i + lane];
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off);
+            if (lane == 0) lora_part[(size_t(tok) * lora_rank + r) * n_blks + blk] = acc;
+        }
     }
     __shared__ int s[8][32];
     wave_pack_q8(x,packed[b],error,s);
