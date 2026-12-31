@@ -978,14 +978,8 @@ public:
         auto st = rk.stream;
         uint32_t k = 0;
 
-        // 1. Embed on GPU 0 -> barrier -> GPUs 1,2 copy x[T, 12288] from GPU 0
-        if (r == 0) {
-            hy41_embed_init<<<dim3(T, 12), 256, 0, st>>>(rk.embed_w.data(), rk.d_tok_ids.data(), rk.x.data(), T);
-        }
-        hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
-        if (r != 0) {
-            hy41_copy_f32_peer<<<((T * 12288) / 4 + 255) / 256, 256, 0, st>>>(ranks_[0].x.data(), rk.x.data(), T * 12288);
-        }
+        // 1. Direct portable pinned embed_w lookup on all 3 GPUs (eliminates 1 P2P barrier + 768 KB peer copy!)
+        hy41_embed_init<<<dim3(T, 12), 256, 0, st>>>(ranks_[0].embed_w.data(), rk.d_tok_ids.data(), rk.x.data(), T);
 
         // 2. 42 Layers
         for (int il = 0; il < kLayers; ++il) {
@@ -1983,8 +1977,8 @@ public:
         for (int r = 0; r < 3; ++r) {
             auto &rk = ranks_[r];
             hip_check(hipSetDevice(r));
+            hip_check(hipMemcpyAsync(rk.d_tok_ids.data(), io->chain, size_t(B_ver) * 4, hipMemcpyHostToDevice, rk.stream));
             if (r == 0) {
-                hip_check(hipMemcpyAsync(rk.d_tok_ids.data(), io->chain, size_t(B_ver) * 4, hipMemcpyHostToDevice, rk.stream));
                 hip_check(hipMemcpyAsync(rk.eng_raw.data(), io->h_eng_raw, size_t(4) * B_ver * 16 * 96 * 2, hipMemcpyHostToDevice, rk.stream));
                 hip_check(hipMemcpyAsync(rk.eng_val.data(), io->h_eng_val, size_t(4) * B_ver, hipMemcpyHostToDevice, rk.stream));
             }
@@ -2109,61 +2103,51 @@ public:
         const int pos0 = pos_;
         history_.push_back(tok_id);
 
-        // Fetch all 4 Engram modules upfront in parallel across 16 threads (QD=16 NVMe)
-        uint16_t h_eng_raw[4 * 16 * 96];
-        uint8_t h_eng_val[4];
+        // Fetch all 4 Engram modules upfront in parallel into pinned StepHostIO (0 pageable H2D bounce!)
+        if (!h_step_.host()) h_step_ = PinnedBuf<StepHostIO>(0, 1);
+        auto *io = h_step_.host();
         const auto te0 = std::chrono::steady_clock::now();
-        engram_host_.fetch_all4_decode(history_.data(), pos0, h_eng_raw, h_eng_val);
+        engram_host_.fetch_all4_decode(history_.data(), pos0, io->h_eng_anchor, io->h_eng_anchor_val);
         engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
 
-        const uint32_t base = bar_seq_;
+        io->anchor_tok = tok_id;
+        io->pos_a = pos0;
+        io->d_base = bar_seq_;
         bar_seq_ += decode_bar_steps_;
 
         // Upload small per-step inputs + launch all 3 GPU graphs
         for (int r = 0; r < 3; ++r) {
             auto &rk = ranks_[r];
             hip_check(hipSetDevice(r));
+            hip_check(hipMemcpyAsync(rk.d_tok_ids.data(), &io->anchor_tok, 4, hipMemcpyHostToDevice, rk.stream));
             if (r == 0) {
-                hip_check(hipMemcpyAsync(rk.d_tok_ids.data(), &tok_id, 4, hipMemcpyHostToDevice, rk.stream));
-                hip_check(hipMemcpyAsync(rk.eng_raw.data(), h_eng_raw, sizeof(h_eng_raw), hipMemcpyHostToDevice, rk.stream));
-                hip_check(hipMemcpyAsync(rk.eng_val.data(), h_eng_val, 4, hipMemcpyHostToDevice, rk.stream));
+                hip_check(hipMemcpyAsync(rk.eng_raw.data(), io->h_eng_anchor, sizeof(io->h_eng_anchor), hipMemcpyHostToDevice, rk.stream));
+                hip_check(hipMemcpyAsync(rk.eng_val.data(), io->h_eng_anchor_val, 4, hipMemcpyHostToDevice, rk.stream));
             }
-            hip_check(hipMemcpyAsync(rk.d_pos.data(), &pos0, 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &base, 4, hipMemcpyHostToDevice, rk.stream));
+            hip_check(hipMemcpyAsync(rk.d_pos.data(), &io->pos_a, 4, hipMemcpyHostToDevice, rk.stream));
+            hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &io->d_base, 4, hipMemcpyHostToDevice, rk.stream));
             hip_check(hipGraphLaunch(rk.decode_exec, rk.stream));
         }
 
         int32_t best_id = 0;
         if (sampling_.is_greedy_nopenalty()) {
-            float best_v = -1e30f;
-            for (int r = 0; r < 3; ++r) {
-                float v = 0.0f;
-                int32_t idx = 0;
-                hip_check(hipSetDevice(r));
-                hip_check(hipMemcpyAsync(&v, ranks_[r].arg_val.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
-                hip_check(hipMemcpyAsync(&idx, ranks_[r].arg_idx.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
-                hip_check(hipStreamSynchronize(ranks_[r].stream));
-                if (v > best_v) { best_v = v; best_id = idx; }
-            }
+            hip_check(hipSetDevice(0));
+            hip_check(hipMemcpyAsync(io->ver_best, ranks_[0].ver_best_id.data(), 4, hipMemcpyDeviceToHost, ranks_[0].stream));
+            hip_check(hipStreamSynchronize(ranks_[0].stream));
+            best_id = io->ver_best[0];
         } else {
             copy_logits_to_host(1);
             best_id = sample_row(h_logits_.host());
         }
         if (has_dfly_) {
+            const bool copy_tg = (pos0 >= 2048);
             for (int r = 0; r < 3; ++r) {
+                if (!copy_tg && r != 0) continue;
                 hip_check(hipSetDevice(r));
-                if (r == 0) {
-                    hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data(),
-                                             kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
-                }
-                if (pos0 >= 2048) {
-                    for (int d = 0; d < kDflyLayers; ++d) {
-                        hip_check(hipMemcpyAsync(
-                            ranks_[r].dfly_top_g.data() + size_t(d) * 511,
-                            ranks_[r].dfly_top_g_ver.data() + size_t(d) * kDflyBlock * 511,
-                            511 * 4, hipMemcpyDeviceToDevice, ranks_[r].stream));
-                    }
-                }
+                hy41_spec_commit_state<<<(r == 0 ? kDflyLayers + 1 : kDflyLayers), 256, 0, ranks_[r].stream>>>(
+                    ranks_[r].cur.data(), ranks_[r].h_prev.data(),
+                    ranks_[r].dfly_top_g_ver.data(), ranks_[r].dfly_top_g.data(),
+                    0, kDflyLayers, kDflyBlock, r == 0, copy_tg);
             }
         }
         pos_ += 1;
@@ -2676,15 +2660,14 @@ public:
                     launch_bf16(rk.stream, rk.cur.data(), L.router_w.data(), nullptr, rk.r_logits.data(), T, 512, kHidden, false);
                     hy41_moe_router<<<T, 32, 0, rk.stream>>>(rk.r_logits.data(), L.router_b.data(), rk.top_idx.data(), rk.top_w.data(), kRoutedScale);
                     launch_mxfp8(rk.stream, rk.cur.data(), L.r_down_w.data(), L.r_down_s.data(), rk.z.data(), T, 1536, kHidden, false);
-                    const int n_loc = kExpEnd[r] - kExpBegin[r];
                     hy41_moe_group_local<<<1, 256, 0, rk.stream>>>(
                         rk.top_idx.data(), T, kExpBegin[r], kExpEnd[r],
-                        rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data());
-                    hy41_moe_mxfp4_gate_up_grouped<<<dim3(1536 / 64, n_loc), 128, 0, rk.stream>>>(
-                        rk.z.data(), rk.e_off.data(), rk.e_tok.data(),
+                        rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(), true);
+                    hy41_moe_mxfp4_gate_up_grouped<<<dim3(1536 / 64, 256), 128, 0, rk.stream>>>(
+                        rk.z.data(), rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(),
                         L.exp_gu_p.data(), L.exp_gu_s.data(), rk.h_mid.data(), kSwigluLimit);
-                    hy41_moe_mxfp4_down_grouped<<<dim3(1536 / 64, n_loc), 128, 0, rk.stream>>>(
-                        rk.h_mid.data(), rk.top_w.data(), rk.e_off.data(), rk.e_tok.data(),
+                    hy41_moe_mxfp4_down_grouped<<<dim3(1536 / 64, 256), 128, 0, rk.stream>>>(
+                        rk.h_mid.data(), rk.top_w.data(), rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(),
                         L.exp_dn_p.data(), L.exp_dn_s.data(), rk.mlp_g.data());
                     hy41_moe_reduce_slots<<<dim3(1536 / 256, T), 256, 0, rk.stream>>>(
                         rk.mlp_g.data(), rk.top_idx.data(), kExpBegin[r], kExpEnd[r], rk.zout_part.data());
@@ -3011,7 +2994,7 @@ private:
         rk.top_idx       = rk.arena.alloc<int32_t>(size_t(kMaxTile) * 16);
         rk.e_off         = rk.arena.alloc<int32_t>(180);
         rk.e_tok         = rk.arena.alloc<int32_t>(size_t(kMaxTile) * 16);
-        rk.e_active_ids  = rk.arena.alloc<int32_t>(180);
+        rk.e_active_ids  = rk.arena.alloc<int32_t>(512);
         rk.e_num_active  = rk.arena.alloc<int32_t>(1);
         rk.top_w      = rk.arena.alloc<float>(size_t(kMaxTile) * 16);
         rk.z          = rk.arena.alloc<float>(size_t(kMaxTile) * 1536);

@@ -3438,8 +3438,9 @@ static __global__ void hy41_moe_group_local(
     int T, int e_begin, int e_end,
     int32_t *__restrict__ e_off,         // [n_local + 1]
     int32_t *__restrict__ e_tok,         // [T * 16] (packed: t*16 + slot)
-    int32_t *__restrict__ e_active_ids,  // [n_local] (local expert IDs with count > 0)
-    int32_t *__restrict__ e_num_active)  // [1]
+    int32_t *__restrict__ e_active_ids,  // [n_local] (or [512] packed (base<<16)|le when flat_tiles=true)
+    int32_t *__restrict__ e_num_active,  // [1]
+    bool flat_tiles = false)
 {
     const int tid = threadIdx.x;
     const int n_local = e_end - e_begin;
@@ -3458,8 +3459,15 @@ static __global__ void hy41_moe_group_local(
         for (int le = 0; le < n_local; ++le) {
             off[le] = acc;
             e_off[le] = acc;
-            if (cnt[le] > 0) e_active_ids[act++] = le;
-            acc += cnt[le];
+            const int c = cnt[le];
+            if (c > 0) {
+                if (flat_tiles) {
+                    for (int base = 0; base < c; base += 64) e_active_ids[act++] = (base << 16) | le;
+                } else {
+                    e_active_ids[act++] = le;
+                }
+            }
+            acc += c;
         }
         e_off[n_local] = acc;
         *e_num_active = act;
@@ -3474,22 +3482,20 @@ static __global__ void hy41_moe_group_local(
     }
 }
 
-// 64x32 K_tile=64 Bank-Conflict-Free (13.5KB LDS, 4 waves = 64 output rows, 0 idle waves for cnt<=16!)
-// RDNA4 WMMA Grouped-Expert MXFP4 gate_up + clamped SwiGLU -> FP16 h_mid!
-// Grid: (1536/64, n_local), block: 128 threads.
+// 64x64 K_tile=64 Bank-Conflict-Free (18KB LDS) RDNA4 WMMA Grouped-Expert MXFP4 gate_up + clamped SwiGLU -> FP16 h_mid!
+// Flat 64-tok work-tile grid-stride: splits hot experts across CUs, skips empty experts!
+// Grid: (1536/64, 256), block: 128 threads.
 static __global__ void hy41_moe_mxfp4_gate_up_grouped(
     const float *__restrict__ z,
     const int32_t *__restrict__ e_off,
     const int32_t *__restrict__ e_tok,
+    const int32_t *__restrict__ e_work_tiles,
+    const int32_t *__restrict__ e_num_tiles,
     const uint8_t *__restrict__ gu_packed,
     const uint8_t *__restrict__ gu_scale,
     _Float16 *__restrict__ h_mid,
     float swiglu_limit) {
-    const int le = blockIdx.y;
-    const int start = e_off[le], end = e_off[le + 1];
-    const int n_tok = end - start;
-    if (n_tok <= 0) return;
-
+    const int num_tiles = *e_num_tiles;
     const int tid = threadIdx.x;
     const int wave = tid >> 5; // 0..3 -> 64 output rows (16/wave)
     const int lane = tid & 31;
@@ -3498,14 +3504,19 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
     const int bd = blockIdx.x * 64;
 
     __shared__ _Float16 sW[64][72]; // 9 KB (+8 pad -> 0 LDS bank conflicts!)
-    __shared__ _Float16 sZ[64][72]; // 9 KB (total 18 KB -> 2 blocks/CU, 2x fewer weight reads for n_tok=33..64!)
+    __shared__ _Float16 sZ[64][72]; // 9 KB (total 18 KB -> 2 blocks/CU!)
 
     const int w_b = tid & 1;   // 0..1 (2 MXFP4 blocks = 64 K elems)
     const int w_r = tid >> 1;  // 0..63 (1 pass loads all 64 rows!)
     const int z_col = (tid & 7) * 8;
     const int z_r0 = tid >> 3; // 0..15 (1 pass loads 16 rows!)
 
-    for (int base = 0; base < n_tok; base += 64) {
+    for (int ti = blockIdx.y; ti < num_tiles; ti += gridDim.y) {
+        const int packed = e_work_tiles[ti];
+        const int le = packed & 0xFFFF;
+        const int base = packed >> 16;
+        const int start = e_off[le], end = e_off[le + 1];
+        const int n_tok = end - start;
         const int cnt = min(64, n_tok - base);
         const bool has_m1 = cnt > 16, has_m2 = cnt > 32, has_m3 = cnt > 48;
         const int z_passes = (cnt + 15) >> 4;
@@ -3608,21 +3619,20 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
     }
 }
 
-// 64x64 K_tile=64 Bank-Conflict-Free (18KB LDS, 4 waves = 64 output rows) RDNA4 WMMA Grouped-Expert MXFP4 down_proj!
-// Grid: (1536/64, n_local), block: 128 threads.
+// 64x64 K_tile=64 Bank-Conflict-Free (18KB LDS) RDNA4 WMMA Grouped-Expert MXFP4 down_proj!
+// Flat 64-tok work-tile grid-stride: splits hot experts across CUs, skips empty experts!
+// Grid: (1536/64, 256), block: 128 threads.
 static __global__ void hy41_moe_mxfp4_down_grouped(
     const _Float16 *__restrict__ h_mid,
     const float *__restrict__ top_w,
     const int32_t *__restrict__ e_off,
     const int32_t *__restrict__ e_tok,
+    const int32_t *__restrict__ e_work_tiles,
+    const int32_t *__restrict__ e_num_tiles,
     const uint8_t *__restrict__ dn_packed,
     const uint8_t *__restrict__ dn_scale,
     float *__restrict__ slot_out) {
-    const int le = blockIdx.y;
-    const int start = e_off[le], end = e_off[le + 1];
-    const int n_tok = end - start;
-    if (n_tok <= 0) return;
-
+    const int num_tiles = *e_num_tiles;
     const int tid = threadIdx.x;
     const int wave = tid >> 5; // 0..3 -> 64 output rows
     const int lane = tid & 31;
@@ -3638,7 +3648,12 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
     const int h_col = (tid & 7) * 8;
     const int h_r0 = tid >> 3;
 
-    for (int base = 0; base < n_tok; base += 64) {
+    for (int ti = blockIdx.y; ti < num_tiles; ti += gridDim.y) {
+        const int packed = e_work_tiles[ti];
+        const int le = packed & 0xFFFF;
+        const int base = packed >> 16;
+        const int start = e_off[le], end = e_off[le + 1];
+        const int n_tok = end - start;
         const int cnt = min(64, n_tok - base);
         const bool has_m1 = cnt > 16, has_m2 = cnt > 32, has_m3 = cnt > 48;
         const int h_passes = (cnt + 15) >> 4;
@@ -4378,13 +4393,18 @@ static __global__ void hy41_argmax_local(
     float bv = -1e30f;
     int32_t bi = 0;
     for (int i = tid; i < n_local; i += 256) {
-        if (lg[i] > bv) { bv = lg[i]; bi = vocab_offset + i; }
+        const float v = lg[i];
+        const int32_t id = vocab_offset + i;
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
     }
     sv[tid] = bv;
     si[tid] = bi;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s && sv[tid + s] > sv[tid]) { sv[tid] = sv[tid + s]; si[tid] = si[tid + s]; }
+        if (tid < s && (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid]))) {
+            sv[tid] = sv[tid + s];
+            si[tid] = si[tid + s];
+        }
         __syncthreads();
     }
     if (tid == 0) { out_val[row] = sv[0]; out_idx[row] = si[0]; }
