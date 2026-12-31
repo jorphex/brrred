@@ -2470,8 +2470,8 @@ public:
                 auto &r0 = ranks_[0];
                 auto &eg = r0.engram[mod];
                 hip_check(hipSetDevice(0));
-                hip_check(hipMemcpyAsync(r0.eng_raw.data(), h_eng_raw[mod].data(), h_eng_raw[mod].size() * 2, hipMemcpyHostToDevice, r0.stream));
-                hip_check(hipMemcpyAsync(r0.eng_val.data(), h_eng_val[mod].data(), T, hipMemcpyHostToDevice, r0.stream));
+                staged_h2d(r0.eng_raw.data(), h_eng_raw[mod].data(), h_eng_raw[mod].size() * 2, r0.stream);
+                staged_h2d(r0.eng_val.data(), h_eng_val[mod].data(), T, r0.stream);
                 hy41_engram_head_norm<<<dim3(T, 16), 32, 0, r0.stream>>>(r0.eng_raw.data(), eg.ln_w.data(), r0.eng_val.data(), r0.eng_r.data());
                 launch_bf16(r0.stream, r0.eng_r.data(), eg.kv_w.data(), eg.kv_b.data(), r0.eng_kv.data(), T, 5 * kHidden, 1536, false);
                 uint16_t *r0_bv = reinterpret_cast<uint16_t *>(r0.p2p_bcast.data());
@@ -2500,10 +2500,16 @@ public:
                 auto &L = rk.layers[il];
                 const int NH = L.local_NH, QD = NH * 256;
                 hip_check(hipSetDevice(r));
-                hy41_hc_pre_mix<<<dim3(8, T), 256, 0, rk.stream>>>(
-                    rk.x.data(), L.hc_attn_fn.data(), L.hc_attn_sc.data(), L.hc_attn_b.data(),
-                    rk.pre.data(), rk.post.data(), kRmsEps, kHcEps, kHcMag);
-                hy41_hc_pre_apply<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.pre.data(), L.in_ln.data(), rk.cur.data(), kRmsEps);
+                if (T >= 32) {
+                    hy41_hc_pre_fused<<<T, 256, 0, rk.stream>>>(
+                        rk.x.data(), L.hc_attn_fn.data(), L.hc_attn_sc.data(), L.hc_attn_b.data(),
+                        L.in_ln.data(), rk.post.data(), rk.cur.data(), kRmsEps, kHcEps, kHcMag);
+                } else {
+                    hy41_hc_pre_mix<<<dim3(8, T), 256, 0, rk.stream>>>(
+                        rk.x.data(), L.hc_attn_fn.data(), L.hc_attn_sc.data(), L.hc_attn_b.data(),
+                        rk.pre.data(), rk.post.data(), kRmsEps, kHcEps, kHcMag);
+                    hy41_hc_pre_apply<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.pre.data(), L.in_ln.data(), rk.cur.data(), kRmsEps);
+                }
                 launch_mxfp8(rk.stream, rk.cur.data(), L.q_a_w.data(), L.q_a_s.data(), rk.qa.data(), T, 1024, kHidden, false);
                 hy41_rms_norm_bf16<<<T, 256, 0, rk.stream>>>(rk.qa.data(), L.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
                 if (L.attn_bf16) {
@@ -2618,8 +2624,7 @@ public:
                 auto &L = rk.layers[il];
                 hy41_p2p_sum3_q8<<<((n >> 4) + 255) / 256, 256, 0, rk.stream>>>(
                     qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2], rk.sub.data(), n);
-                hy41_rms_norm_bf16<<<T, 256, 0, rk.stream>>>(rk.sub.data(), L.post_proj_ln.data(), rk.sub.data(), kHidden, kRmsEps);
-                hy41_hc_post<<<dim3(T, 12), 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), rk.post.data(), T);
+                hy41_rms_norm_bf16_hc_post<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), L.post_proj_ln.data(), rk.post.data(), kRmsEps);
             });
 
             // MLP
@@ -2628,10 +2633,16 @@ public:
                     auto &rk = ranks_[r];
                     auto &L = rk.layers[0];
                     hip_check(hipSetDevice(r));
-                    hy41_hc_pre_mix<<<dim3(8, T), 256, 0, rk.stream>>>(
-                        rk.x.data(), L.hc_mlp_fn.data(), L.hc_mlp_sc.data(), L.hc_mlp_b.data(),
-                        rk.pre.data(), rk.post.data(), kRmsEps, kHcEps, kHcMag);
-                    hy41_hc_pre_apply<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.pre.data(), L.post_attn_ln.data(), rk.cur.data(), kRmsEps);
+                    if (T >= 32) {
+                        hy41_hc_pre_fused<<<T, 256, 0, rk.stream>>>(
+                            rk.x.data(), L.hc_mlp_fn.data(), L.hc_mlp_sc.data(), L.hc_mlp_b.data(),
+                            L.post_attn_ln.data(), rk.post.data(), rk.cur.data(), kRmsEps, kHcEps, kHcMag);
+                    } else {
+                        hy41_hc_pre_mix<<<dim3(8, T), 256, 0, rk.stream>>>(
+                            rk.x.data(), L.hc_mlp_fn.data(), L.hc_mlp_sc.data(), L.hc_mlp_b.data(),
+                            rk.pre.data(), rk.post.data(), kRmsEps, kHcEps, kHcMag);
+                        hy41_hc_pre_apply<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.pre.data(), L.post_attn_ln.data(), rk.cur.data(), kRmsEps);
+                    }
                     launch_bf16(rk.stream, rk.cur.data(), L.d_gate_w.data(), nullptr, rk.mlp_g.data(), T, 4608, kHidden, false);
                     launch_bf16(rk.stream, rk.cur.data(), L.d_up_w.data(), nullptr, rk.mlp_u.data(), T, 4608, kHidden, false);
                     hy41_swiglu_mul<<<(T * 4608 + 255) / 256, 256, 0, rk.stream>>>(rk.mlp_g.data(), rk.mlp_u.data(), T * 4608);
@@ -2647,14 +2658,21 @@ public:
                     hy41_rms_norm_bf16_hc_post<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), L.post_fc2_ln.data(), rk.post.data(), kRmsEps);
                 });
             } else {
+                const int ev_moe = ar_seq++;
                 for (int r = 0; r < 3; ++r) {
                     auto &rk = ranks_[r];
                     auto &L = rk.layers[il];
                     hip_check(hipSetDevice(r));
-                    hy41_hc_pre_mix<<<dim3(8, T), 256, 0, rk.stream>>>(
-                        rk.x.data(), L.hc_mlp_fn.data(), L.hc_mlp_sc.data(), L.hc_mlp_b.data(),
-                        rk.pre.data(), rk.post.data(), kRmsEps, kHcEps, kHcMag);
-                    hy41_hc_pre_apply<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.pre.data(), L.post_attn_ln.data(), rk.cur.data(), kRmsEps);
+                    if (T >= 32) {
+                        hy41_hc_pre_fused<<<T, 256, 0, rk.stream>>>(
+                            rk.x.data(), L.hc_mlp_fn.data(), L.hc_mlp_sc.data(), L.hc_mlp_b.data(),
+                            L.post_attn_ln.data(), rk.post.data(), rk.cur.data(), kRmsEps, kHcEps, kHcMag);
+                    } else {
+                        hy41_hc_pre_mix<<<dim3(8, T), 256, 0, rk.stream>>>(
+                            rk.x.data(), L.hc_mlp_fn.data(), L.hc_mlp_sc.data(), L.hc_mlp_b.data(),
+                            rk.pre.data(), rk.post.data(), kRmsEps, kHcEps, kHcMag);
+                        hy41_hc_pre_apply<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.pre.data(), L.post_attn_ln.data(), rk.cur.data(), kRmsEps);
+                    }
                     launch_bf16(rk.stream, rk.cur.data(), L.router_w.data(), nullptr, rk.r_logits.data(), T, 512, kHidden, false);
                     hy41_moe_router<<<T, 32, 0, rk.stream>>>(rk.r_logits.data(), L.router_b.data(), rk.top_idx.data(), rk.top_w.data(), kRoutedScale);
                     launch_mxfp8(rk.stream, rk.cur.data(), L.r_down_w.data(), L.r_down_s.data(), rk.z.data(), T, 1536, kHidden, false);
@@ -2670,21 +2688,37 @@ public:
                         L.exp_dn_p.data(), L.exp_dn_s.data(), rk.mlp_g.data());
                     hy41_moe_reduce_slots<<<dim3(1536 / 256, T), 256, 0, rk.stream>>>(
                         rk.mlp_g.data(), rk.top_idx.data(), kExpBegin[r], kExpEnd[r], rk.zout_part.data());
-                    launch_mxfp8(rk.stream, rk.cur.data(), L.sh_gate_w.data(), L.sh_gate_s.data(), rk.mlp_g.data(), T, 1536, kHidden, false);
-                    launch_mxfp8(rk.stream, rk.cur.data(), L.sh_up_w.data(), L.sh_up_s.data(), rk.mlp_u.data(), T, 1536, kHidden, false);
-                    hy41_swiglu_mul<<<(T * 1536 + 255) / 256, 256, 0, rk.stream>>>(rk.mlp_g.data(), rk.mlp_u.data(), T * 1536);
-                    launch_mxfp8(rk.stream, rk.mlp_g.data(), L.sh_down_w.data(), L.sh_down_s.data(), rk.sub.data(), T, kHidden, 1536, false);
+                    // Publish MoE Q8 partials BEFORE local replicated shared expert to hide inter-rank MoE skew!
                     hy41_f32_to_q8<<<(((T * 1536) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
                         rk.zout_part.data(), rk.p2p_q8[1].data(), rk.p2p_sc[1].data(), T * 1536);
+                    hip_check(hipEventRecord(rk.ar_done[ev_moe], rk.stream));
+                    if (T > 16) {
+                        hy41_gemm_mxfp8_wmma_swiglu<<<dim3(1536 / 64, (T + 63) / 64), 128, 0, rk.stream>>>(
+                            rk.cur.data(), L.sh_gate_w.data(), L.sh_gate_s.data(),
+                            L.sh_up_w.data(), L.sh_up_s.data(), rk.mlp_g.data(), T, 1536, kHidden);
+                    } else {
+                        launch_mxfp8(rk.stream, rk.cur.data(), L.sh_gate_w.data(), L.sh_gate_s.data(), rk.mlp_g.data(), T, 1536, kHidden, false);
+                        launch_mxfp8(rk.stream, rk.cur.data(), L.sh_up_w.data(), L.sh_up_s.data(), rk.mlp_u.data(), T, 1536, kHidden, false);
+                        hy41_swiglu_mul<<<(T * 1536 + 255) / 256, 256, 0, rk.stream>>>(rk.mlp_g.data(), rk.mlp_u.data(), T * 1536);
+                    }
+                    launch_mxfp8(rk.stream, rk.mlp_g.data(), L.sh_down_w.data(), L.sh_down_s.data(), rk.sub.data(), T, kHidden, 1536, false);
                 }
-                p2p_sync(1, T * 1536, [&](int r, int /*b*/, int n, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
-                    auto &rk = ranks_[r];
-                    auto &L = rk.layers[il];
-                    hy41_p2p_sum3_q8<<<((n >> 4) + 255) / 256, 256, 0, rk.stream>>>(
-                        qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2], rk.zout_sum.data(), n);
-                    launch_mxfp8(rk.stream, rk.zout_sum.data(), L.r_up_w.data(), L.r_up_s.data(), rk.sub.data(), T, kHidden, 1536, true);
-                    hy41_rms_norm_bf16_hc_post<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), L.combine_ln.data(), rk.post.data(), kRmsEps);
-                });
+                {
+                    const int8_t *qptrs[3] = {ranks_[0].p2p_q8[1].data(), ranks_[1].p2p_q8[1].data(), ranks_[2].p2p_q8[1].data()};
+                    const _Float16 *sptrs[3] = {ranks_[0].p2p_sc[1].data(), ranks_[1].p2p_sc[1].data(), ranks_[2].p2p_sc[1].data()};
+                    const int n = T * 1536;
+                    for (int r = 0; r < 3; ++r) {
+                        auto &rk = ranks_[r];
+                        auto &L = rk.layers[il];
+                        hip_check(hipSetDevice(r));
+                        for (int p = 0; p < 3; ++p)
+                            if (p != r) hip_check(hipStreamWaitEvent(rk.stream, ranks_[p].ar_done[ev_moe], 0));
+                        hy41_p2p_sum3_q8<<<((n >> 4) + 255) / 256, 256, 0, rk.stream>>>(
+                            qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2], rk.zout_sum.data(), n);
+                        launch_mxfp8(rk.stream, rk.zout_sum.data(), L.r_up_w.data(), L.r_up_s.data(), rk.sub.data(), T, kHidden, 1536, true);
+                        hy41_rms_norm_bf16_hc_post<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), L.combine_ln.data(), rk.post.data(), kRmsEps);
+                    }
+                }
             }
         }
 
