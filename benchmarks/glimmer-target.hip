@@ -309,11 +309,11 @@ void run_production(const char *path,const char *draft_path) {
     verify_devices(visibility);
     if(tp2) {
         std::string lora_path;
-        float lora_scale=1.f;
+        std::string lora_scale="1.0";
         if(const char *lp=std::getenv("ENGINE_GLIMMER_LORA"); lp && *lp) {
             lora_path=lp;
             if(const char *ls=std::getenv("ENGINE_GLIMMER_LORA_SCALE"); ls && *ls) {
-                lora_scale=std::stof(ls);
+                lora_scale=ls;
             }
         }
         TpTarget target(path,src,conc,lora_path,lora_scale);

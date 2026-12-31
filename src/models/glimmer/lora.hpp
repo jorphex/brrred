@@ -178,16 +178,19 @@ public:
         data_base_ = (pos + alignment - 1) / alignment * alignment;
     }
 
-    // Load and optionally slice a standard linear (lora_a, lora_b) pair.
-    // GGUF dims: lora_a = [in_full, rank], lora_b = [rank, out_full] -> row-major A[rank, in_full], B[out_full, rank].
-    std::unique_ptr<LoraPair> load_pair(hipStream_t s, const std::string &base,
-                                        int in_full, int out_full,
-                                        int in_off = 0, int in_len = 0,
-                                        int out_off = 0, int out_len = 0) {
+    struct HostPair {
+        int rank = 0;
+        float scale = 1.f;
+        std::vector<float> a;
+        std::vector<float> b;
+    };
+
+    bool load_pair_host(const std::string &base, int in_full, int out_full,
+                        int in_off, int in_len, int out_off, int out_len, HostPair &out) {
         const std::string na = base + ".lora_a";
         const std::string nb = base + ".lora_b";
         const bool has_a = entries_.count(na) > 0, has_b = entries_.count(nb) > 0;
-        if (!has_a && !has_b) return nullptr;
+        if (!has_a && !has_b) return false;
         if (has_a != has_b) throw std::runtime_error("Incomplete Glimmer LoRA pair for " + base);
         if (in_len == 0) in_len = in_full;
         if (out_len == 0) out_len = out_full;
@@ -203,32 +206,43 @@ public:
         if (a_in != in_full || b_out != out_full || b_r != rank || rank < 1 || rank > max_lora_rank)
             throw std::runtime_error("Glimmer LoRA shape mismatch for " + base);
 
-        std::vector<float> sa(size_t(rank) * in_len);
+        out.rank = rank;
+        const float eff_alpha = alpha_ > 0.f ? alpha_ : float(rank);
+        out.scale = (eff_alpha / float(rank)) * user_scale_;
+        out.a.resize(size_t(rank) * in_len);
         for (int r = 0; r < rank; ++r) {
-            std::memcpy(sa.data() + size_t(r) * in_len,
+            std::memcpy(out.a.data() + size_t(r) * in_len,
                         fa.data() + size_t(r) * in_full + in_off,
                         size_t(in_len) * sizeof(float));
         }
-        std::vector<float> sb(size_t(out_len) * rank);
-        std::memcpy(sb.data(), fb.data() + size_t(out_off) * rank, size_t(out_len) * rank * sizeof(float));
-
-        const float eff_alpha = alpha_ > 0.f ? alpha_ : float(rank);
-        const float sc = (eff_alpha / float(rank)) * user_scale_;
-        auto pair = std::make_unique<LoraPair>(in_len, out_len, rank, sc);
-        hip::check(hipMemcpyAsync(pair->a.data(), sa.data(), sa.size() * sizeof(float), hipMemcpyHostToDevice, s));
-        hip::check(hipMemcpyAsync(pair->b.data(), sb.data(), sb.size() * sizeof(float), hipMemcpyHostToDevice, s));
-        hip::check(hipStreamSynchronize(s));
+        out.b.resize(size_t(out_len) * rank);
+        std::memcpy(out.b.data(), fb.data() + size_t(out_off) * rank, size_t(out_len) * rank * sizeof(float));
         matched_.insert(base);
+        return true;
+    }
+
+    // Load and optionally slice a standard linear (lora_a, lora_b) pair.
+    // GGUF dims: lora_a = [in_full, rank], lora_b = [rank, out_full] -> row-major A[rank, in_full], B[out_full, rank].
+    std::unique_ptr<LoraPair> load_pair(hipStream_t s, const std::string &base,
+                                        int in_full, int out_full,
+                                        int in_off = 0, int in_len = 0,
+                                        int out_off = 0, int out_len = 0) {
+        if (in_len == 0) in_len = in_full;
+        if (out_len == 0) out_len = out_full;
+        HostPair hp;
+        if (!load_pair_host(base, in_full, out_full, in_off, in_len, out_off, out_len, hp)) return nullptr;
+        auto pair = std::make_unique<LoraPair>(in_len, out_len, hp.rank, hp.scale);
+        hip::check(hipMemcpyAsync(pair->a.data(), hp.a.data(), hp.a.size() * sizeof(float), hipMemcpyHostToDevice, s));
+        hip::check(hipMemcpyAsync(pair->b.data(), hp.b.data(), hp.b.size() * sizeof(float), hipMemcpyHostToDevice, s));
+        hip::check(hipStreamSynchronize(s));
         return pair;
     }
 
-    // Load embedding LoRA pair (token_embd.weight).
-    // GGUF dims: lora_a = [rank, vocab], lora_b = [rank, hidden] -> row-major A[vocab, rank], B[hidden, rank].
-    std::unique_ptr<LoraPair> load_embed(hipStream_t s, const std::string &base, int vocab_sz, int hidden_sz) {
+    bool load_embed_host(const std::string &base, int vocab_sz, int hidden_sz, HostPair &out) {
         const std::string na = base + ".lora_a";
         const std::string nb = base + ".lora_b";
         const bool has_a = entries_.count(na) > 0, has_b = entries_.count(nb) > 0;
-        if (!has_a && !has_b) return nullptr;
+        if (!has_a && !has_b) return false;
         if (has_a != has_b) throw std::runtime_error("Incomplete Glimmer embed LoRA pair for " + base);
 
         std::vector<float> fa, fb;
@@ -242,13 +256,24 @@ public:
         if (a_vocab != vocab_sz || b_hid != hidden_sz || b_r != rank || rank < 1 || rank > max_lora_rank)
             throw std::runtime_error("Glimmer embed LoRA shape mismatch for " + base);
 
+        out.rank = rank;
         const float eff_alpha = alpha_ > 0.f ? alpha_ : float(rank);
-        const float sc = (eff_alpha / float(rank)) * user_scale_;
-        auto pair = std::make_unique<LoraPair>(vocab_sz, hidden_sz, rank, sc);
-        hip::check(hipMemcpyAsync(pair->a.data(), fa.data(), fa.size() * sizeof(float), hipMemcpyHostToDevice, s));
-        hip::check(hipMemcpyAsync(pair->b.data(), fb.data(), fb.size() * sizeof(float), hipMemcpyHostToDevice, s));
-        hip::check(hipStreamSynchronize(s));
+        out.scale = (eff_alpha / float(rank)) * user_scale_;
+        out.a = std::move(fa);
+        out.b = std::move(fb);
         matched_.insert(base);
+        return true;
+    }
+
+    // Load embedding LoRA pair (token_embd.weight).
+    // GGUF dims: lora_a = [rank, vocab], lora_b = [rank, hidden] -> row-major A[vocab, rank], B[hidden, rank].
+    std::unique_ptr<LoraPair> load_embed(hipStream_t s, const std::string &base, int vocab_sz, int hidden_sz) {
+        HostPair hp;
+        if (!load_embed_host(base, vocab_sz, hidden_sz, hp)) return nullptr;
+        auto pair = std::make_unique<LoraPair>(vocab_sz, hidden_sz, hp.rank, hp.scale);
+        hip::check(hipMemcpyAsync(pair->a.data(), hp.a.data(), hp.a.size() * sizeof(float), hipMemcpyHostToDevice, s));
+        hip::check(hipMemcpyAsync(pair->b.data(), hp.b.data(), hp.b.size() * sizeof(float), hipMemcpyHostToDevice, s));
+        hip::check(hipStreamSynchronize(s));
         return pair;
     }
 
@@ -262,6 +287,136 @@ public:
                     throw std::runtime_error("Unsupported Glimmer LoRA target tensor: " + base);
             }
         }
+    }
+};
+
+// Multi-LoRA stack: loads comma-separated GGUF LoRAs and rank-concatenates overlapping targets
+// into a single LoraPair (zero extra kernel launches or graph changes).
+class LoraStack {
+    std::vector<std::unique_ptr<LoraAdapter>> adapters_;
+
+    static std::vector<std::string> split_csv(const std::string &s) {
+        std::vector<std::string> out;
+        size_t i = 0;
+        while (i <= s.size()) {
+            size_t j = s.find(',', i);
+            if (j == std::string::npos) j = s.size();
+            std::string tok = s.substr(i, j - i);
+            while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
+            while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+            if (!tok.empty()) out.push_back(std::move(tok));
+            if (j == s.size()) break;
+            i = j + 1;
+        }
+        return out;
+    }
+
+public:
+    LoraStack(const std::string &paths_csv, const std::string &scales_csv = "1.0") {
+        const auto paths = split_csv(paths_csv);
+        const auto scale_strs = split_csv(scales_csv);
+        if (paths.empty()) return;
+        std::vector<float> scales(paths.size(), 1.f);
+        if (scale_strs.size() == 1) {
+            const float sc = std::stof(scale_strs[0]);
+            for (float &v : scales) v = sc;
+        } else if (scale_strs.size() == paths.size()) {
+            for (size_t i = 0; i < paths.size(); ++i) scales[i] = std::stof(scale_strs[i]);
+        } else if (!scale_strs.empty()) {
+            throw std::runtime_error("Glimmer --lora-scale count must be 1 or match --lora count");
+        }
+        for (size_t i = 0; i < paths.size(); ++i) {
+            adapters_.push_back(std::make_unique<LoraAdapter>(paths[i], scales[i]));
+        }
+    }
+
+    std::unique_ptr<LoraPair> load_pair(hipStream_t s, const std::string &base,
+                                        int in_full, int out_full,
+                                        int in_off = 0, int in_len = 0,
+                                        int out_off = 0, int out_len = 0) {
+        if (in_len == 0) in_len = in_full;
+        if (out_len == 0) out_len = out_full;
+        std::vector<LoraAdapter::HostPair> parts;
+        int r_tot = 0;
+        for (auto &ad : adapters_) {
+            LoraAdapter::HostPair hp;
+            if (ad->load_pair_host(base, in_full, out_full, in_off, in_len, out_off, out_len, hp)) {
+                r_tot += hp.rank;
+                parts.push_back(std::move(hp));
+            }
+        }
+        if (parts.empty()) return nullptr;
+        if (r_tot > max_lora_rank)
+            throw std::runtime_error("Combined Glimmer LoRA rank exceeds max_lora_rank for " + base);
+        if (parts.size() == 1) {
+            auto &hp = parts[0];
+            auto pair = std::make_unique<LoraPair>(in_len, out_len, hp.rank, hp.scale);
+            hip::check(hipMemcpyAsync(pair->a.data(), hp.a.data(), hp.a.size() * sizeof(float), hipMemcpyHostToDevice, s));
+            hip::check(hipMemcpyAsync(pair->b.data(), hp.b.data(), hp.b.size() * sizeof(float), hipMemcpyHostToDevice, s));
+            hip::check(hipStreamSynchronize(s));
+            return pair;
+        }
+        // Concatenate A[r_tot, in_len] vertically and sc_i * B_i[out_len, r_i] horizontally (scale=1.0).
+        std::vector<float> ca(size_t(r_tot) * in_len);
+        std::vector<float> cb(size_t(out_len) * r_tot);
+        int r_off = 0;
+        for (const auto &hp : parts) {
+            std::memcpy(ca.data() + size_t(r_off) * in_len, hp.a.data(), hp.a.size() * sizeof(float));
+            for (int o = 0; o < out_len; ++o) {
+                for (int r = 0; r < hp.rank; ++r) {
+                    cb[size_t(o) * r_tot + r_off + r] = hp.scale * hp.b[size_t(o) * hp.rank + r];
+                }
+            }
+            r_off += hp.rank;
+        }
+        auto pair = std::make_unique<LoraPair>(in_len, out_len, r_tot, 1.f);
+        hip::check(hipMemcpyAsync(pair->a.data(), ca.data(), ca.size() * sizeof(float), hipMemcpyHostToDevice, s));
+        hip::check(hipMemcpyAsync(pair->b.data(), cb.data(), cb.size() * sizeof(float), hipMemcpyHostToDevice, s));
+        hip::check(hipStreamSynchronize(s));
+        return pair;
+    }
+
+    std::unique_ptr<LoraPair> load_embed(hipStream_t s, const std::string &base, int vocab_sz, int hidden_sz) {
+        std::vector<LoraAdapter::HostPair> parts;
+        int r_tot = 0;
+        for (auto &ad : adapters_) {
+            LoraAdapter::HostPair hp;
+            if (ad->load_embed_host(base, vocab_sz, hidden_sz, hp)) {
+                r_tot += hp.rank;
+                parts.push_back(std::move(hp));
+            }
+        }
+        if (parts.empty()) return nullptr;
+        if (r_tot > max_lora_rank)
+            throw std::runtime_error("Combined Glimmer embed LoRA rank exceeds max_lora_rank for " + base);
+        if (parts.size() == 1) {
+            auto &hp = parts[0];
+            auto pair = std::make_unique<LoraPair>(vocab_sz, hidden_sz, hp.rank, hp.scale);
+            hip::check(hipMemcpyAsync(pair->a.data(), hp.a.data(), hp.a.size() * sizeof(float), hipMemcpyHostToDevice, s));
+            hip::check(hipMemcpyAsync(pair->b.data(), hp.b.data(), hp.b.size() * sizeof(float), hipMemcpyHostToDevice, s));
+            hip::check(hipStreamSynchronize(s));
+            return pair;
+        }
+        std::vector<float> ca(size_t(vocab_sz) * r_tot);
+        std::vector<float> cb(size_t(hidden_sz) * r_tot);
+        int r_off = 0;
+        for (const auto &hp : parts) {
+            for (int v = 0; v < vocab_sz; ++v)
+                std::memcpy(&ca[size_t(v) * r_tot + r_off], &hp.a[size_t(v) * hp.rank], size_t(hp.rank) * sizeof(float));
+            for (int h = 0; h < hidden_sz; ++h)
+                for (int r = 0; r < hp.rank; ++r)
+                    cb[size_t(h) * r_tot + r_off + r] = hp.scale * hp.b[size_t(h) * hp.rank + r];
+            r_off += hp.rank;
+        }
+        auto pair = std::make_unique<LoraPair>(vocab_sz, hidden_sz, r_tot, 1.f);
+        hip::check(hipMemcpyAsync(pair->a.data(), ca.data(), ca.size() * sizeof(float), hipMemcpyHostToDevice, s));
+        hip::check(hipMemcpyAsync(pair->b.data(), cb.data(), cb.size() * sizeof(float), hipMemcpyHostToDevice, s));
+        hip::check(hipStreamSynchronize(s));
+        return pair;
+    }
+
+    void verify_all_matched() const {
+        for (const auto &ad : adapters_) ad->verify_all_matched();
     }
 };
 

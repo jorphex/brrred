@@ -1775,7 +1775,7 @@ public:
     // Draft-compatible Device on rank 0 (minimal KV, shares rank 0 taps and full output matrix).
     // Instead of a separate Device, TpDraft talks directly to TpTarget!
     TpTarget(const char *path, Source &src, int n_slots = 1,
-             const std::string &lora_path = "", float lora_scale = 1.f) : num_slots(n_slots) {
+             const std::string &lora_path = "", const std::string &lora_scale = "1.0") : num_slots(n_slots) {
         require(n_slots >= 1 && n_slots <= 4, "Glimmer TP slot count");
         int can01 = 0, can10 = 0;
         check(hipDeviceCanAccessPeer(&can01, 0, 1));
@@ -1880,7 +1880,7 @@ public:
                 r[k]->output_shard = up.upload_rows(mm.at<Q4>(out_off), hidden, r[k]->v_off, r[k]->v_cnt);
                 up.finish();
                 if (!lora_path.empty()) {
-                    LoraAdapter lora(lora_path, lora_scale);
+                    LoraStack lora(lora_path, lora_scale);
                     auto s = r[k]->stream.get();
                     r[k]->lora_emb = lora.load_embed(s, "token_embd.weight", vocab, hidden);
                     for (int i = 0; i < 52; ++i) {
