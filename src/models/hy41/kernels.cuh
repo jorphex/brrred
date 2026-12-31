@@ -1078,14 +1078,15 @@ static __global__ void hy41_gemv_mxfp8(
     const uint8_t *__restrict__ W,
     const uint8_t *__restrict__ S,
     float *__restrict__ Y,
-    int N, int K, bool add_out) {
+    int N, int K, bool add_out, int K_stride = 0) {
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
     if (n >= N) return;
     const int nblk = K >> 5;
-    const uint4 *w16 = reinterpret_cast<const uint4 *>(W + size_t(n) * K);
-    const uint8_t *sr = S + size_t(n) * nblk;
+    const int ks = K_stride ? K_stride : K;
+    const uint4 *w16 = reinterpret_cast<const uint4 *>(W + size_t(n) * ks);
+    const uint8_t *sr = S + size_t(n) * (ks >> 5);
     const float4 *x4 = reinterpret_cast<const float4 *>(X);
     float acc = 0.0f;
     for (int b = lane; b < nblk; b += 32) {
@@ -1118,15 +1119,16 @@ static __global__ void hy41_gemv_mxfp8_m(
     const uint8_t *__restrict__ W,
     const uint8_t *__restrict__ S,
     float *__restrict__ Y,
-    int N, int K, bool add_out) {
+    int N, int K, bool add_out, int K_stride = 0) {
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
     if (n >= N) return;
     const int nblk = K >> 5;
     const int k4 = K >> 2;
-    const uint4 *w16 = reinterpret_cast<const uint4 *>(W + size_t(n) * K);
-    const uint8_t *sr = S + size_t(n) * nblk;
+    const int ks = K_stride ? K_stride : K;
+    const uint4 *w16 = reinterpret_cast<const uint4 *>(W + size_t(n) * ks);
+    const uint8_t *sr = S + size_t(n) * (ks >> 5);
     const float4 *x4 = reinterpret_cast<const float4 *>(X);
     float acc[M];
 #pragma unroll
@@ -3864,22 +3866,6 @@ static __global__ void hy41_f32_to_q8(
     if (lane == 0) dst_sc[blk] = _Float16(sc);
 }
 
-static __global__ void hy41_pack2_q8(
-    const float *__restrict__ s0, int n0,
-    const float *__restrict__ s1, int n1,
-    int8_t *__restrict__ dst_q, _Float16 *__restrict__ dst_sc) {
-    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    const int b0 = n0 >> 5, b1 = n1 >> 5;
-    if (blk >= b0 + b1) return;
-    const float v = (blk < b0) ? s0[size_t(blk) * 32 + lane] : s1[size_t(blk - b0) * 32 + lane];
-    float am = fabsf(v);
-    for (int off = 16; off; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
-    const float sc = am > 0.0f ? (am / 127.0f) : 1.0f;
-    dst_q[size_t(blk) * 32 + lane] = static_cast<int8_t>(__float2int_rn(v / sc));
-    if (lane == 0) dst_sc[blk] = _Float16(sc);
-}
-
 static __global__ void hy41_p2p_sum3_q8(
     const int8_t *__restrict__ qa, const _Float16 *__restrict__ sa,
     const int8_t *__restrict__ qb, const _Float16 *__restrict__ sb,
@@ -3915,44 +3901,6 @@ static __global__ void hy41_p2p_sum3_q8(
         };
     }
     __builtin_memcpy(dst + size_t(i) * 16, out, 64);
-}
-
-static __global__ void hy41_p2p_sum3_unpack2_q8(
-    const int8_t *__restrict__ qa, const _Float16 *__restrict__ sa,
-    const int8_t *__restrict__ qb, const _Float16 *__restrict__ sb,
-    const int8_t *__restrict__ qc, const _Float16 *__restrict__ sc,
-    float *__restrict__ d0, int n0,
-    float *__restrict__ d1, int n1) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    const int lane = threadIdx.x & 31;
-    const int i0 = n0 >> 4, i1 = n1 >> 4;
-    const int blk0 = (i - lane) >> 1;
-    const int sb_idx = blk0 + lane;
-    const bool s_ok = (lane < 16) && (sb_idx < ((n0 + n1) >> 5));
-    const float la = s_ok ? float(sa[sb_idx]) : 0.0f;
-    const float lb = s_ok ? float(sb[sb_idx]) : 0.0f;
-    const float lc = s_ok ? float(sc[sb_idx]) : 0.0f;
-    const float fa = __shfl(la, lane >> 1, 32);
-    const float fb = __shfl(lb, lane >> 1, 32);
-    const float fc = __shfl(lc, lane >> 1, 32);
-    if (i >= i0 + i1) return;
-    int8_t a[16], b[16], c[16];
-    __builtin_memcpy(a, qa + size_t(i) * 16, 16);
-    __builtin_memcpy(b, qb + size_t(i) * 16, 16);
-    __builtin_memcpy(c, qc + size_t(i) * 16, 16);
-    float4 out[4];
-#pragma unroll
-    for (int g = 0; g < 4; ++g) {
-        const int k = g * 4;
-        out[g] = {
-            a[k + 0] * fa + b[k + 0] * fb + c[k + 0] * fc,
-            a[k + 1] * fa + b[k + 1] * fb + c[k + 1] * fc,
-            a[k + 2] * fa + b[k + 2] * fb + c[k + 2] * fc,
-            a[k + 3] * fa + b[k + 3] * fb + c[k + 3] * fc,
-        };
-    }
-    if (i < i0) __builtin_memcpy(d0 + size_t(i) * 16, out, 64);
-    else __builtin_memcpy(d1 + size_t(i - i0) * 16, out, 64);
 }
 
 // Generic MXFP4 GEMV (M=1) for DFly 2.1 logit_correction.{gate,up,down,out}_proj!

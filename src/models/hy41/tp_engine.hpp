@@ -273,7 +273,7 @@ public:
         DevBuf<uint8_t> r_down_w, r_down_s, r_up_w, r_up_s;
         DevBuf<float> router_b;
         DevBuf<uint8_t> exp_gu_p, exp_gu_s, exp_dn_p, exp_dn_s;
-        DevBuf<uint16_t> sh_gate_w, sh_up_w, sh_down_w;
+        DevBuf<uint8_t> sh_gate_w, sh_gate_s, sh_up_w, sh_up_s, sh_down_w, sh_down_s;
     };
 
     struct Rank {
@@ -336,7 +336,7 @@ public:
         DevBuf<int32_t> d_pos3; // [3 * kMaxTile] 3D M-RoPE positions for vision prefill
         DevBuf<uint32_t> d_bar_base;
         DevBuf<float> x, cur, pre, post, qa, qr, q, kva, attn_gate, o_part, sub;
-        DevBuf<float> sh_part;
+        DevBuf<float> sh_part; // [kDflyBlock, kHidden] decode/verify sharded shared-expert partial (96 KB)
         DevBuf<float> r_logits, top_w, z, h_mid_dec, zout_part, zout_sum;
         DevBuf<uint8_t> scratch_pool; // 92 MiB aliased arena for disjoint Attention/MLP prefill buffers
         DevView<float> q_abs, lat_out, attn_out, mlp_g, mlp_u;
@@ -902,23 +902,23 @@ public:
     }
 
     static void launch_mxfp8(hipStream_t st, const float *X, const uint8_t *W, const uint8_t *S,
-                             float *Y, int M, int N, int K, bool add_out) {
+                             float *Y, int M, int N, int K, bool add_out, int K_stride = 0) {
         if (M == 1) {
-            hy41_gemv_mxfp8<<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
+            hy41_gemv_mxfp8<<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
         } else if (M == 2) {
-            hy41_gemv_mxfp8_m<2><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
+            hy41_gemv_mxfp8_m<2><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
         } else if (M == 3) {
-            hy41_gemv_mxfp8_m<3><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
+            hy41_gemv_mxfp8_m<3><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
         } else if (M == 4) {
-            hy41_gemv_mxfp8_m<4><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
+            hy41_gemv_mxfp8_m<4><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
         } else if (M == 5) {
-            hy41_gemv_mxfp8_m<5><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
+            hy41_gemv_mxfp8_m<5><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
         } else if (M == 6) {
-            hy41_gemv_mxfp8_m<6><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
+            hy41_gemv_mxfp8_m<6><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
         } else if (M == 7) {
-            hy41_gemv_mxfp8_m<7><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
+            hy41_gemv_mxfp8_m<7><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
         } else if (M == 8) {
-            hy41_gemv_mxfp8_m<8><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out);
+            hy41_gemv_mxfp8_m<8><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
         } else if (M <= 16) {
             hy41_gemm_mxfp8_wmma_m16<<<(N + 63) / 64, 128, 0, st>>>(X, W, S, Y, M, N, K, add_out);
         } else {
@@ -1106,8 +1106,16 @@ public:
                     hy41_moe_reduce_slots<<<dim3(1536 / 256, T), 256, 0, st>>>(
                         rk.mlp_g.data(), rk.top_idx.data(), kExpBegin[r], kExpEnd[r], rk.zout_part.data());
                 }
-                launch_bf16_swiglu(st, rk.cur.data(), L.sh_gate_w.data(), L.sh_up_w.data(), rk.mlp_g.data(), T, 512, kHidden);
-                launch_bf16(st, rk.mlp_g.data(), L.sh_down_w.data(), nullptr, rk.sh_part.data(), T, kHidden, 512, false);
+                // Decode/verify: shard replicated MXFP8 shared expert (512/rank -> 4.64 MB vs 9 MB BF16, 2x less HBM!)
+                const size_t sh_w_off = size_t(r) * 512ULL * kHidden;
+                const size_t sh_s_off = size_t(r) * 512ULL * (kHidden / 32);
+                launch_mxfp8_swiglu(st, rk.cur.data(),
+                                    L.sh_gate_w.data() + sh_w_off, L.sh_gate_s.data() + sh_s_off,
+                                    L.sh_up_w.data() + sh_w_off,   L.sh_up_s.data() + sh_s_off,
+                                    rk.mlp_g.data(), T, 512, kHidden);
+                launch_mxfp8(st, rk.mlp_g.data(),
+                             L.sh_down_w.data() + size_t(r) * 512, L.sh_down_s.data() + size_t(r) * 16,
+                             rk.sh_part.data(), T, kHidden, 512, false, 1536);
 
                 hy41_pack2_f16<<<(((T * 4608) >> 3) + 255) / 256, 256, 0, st>>>(
                     rk.zout_part.data(), T * 1536, rk.sh_part.data(), T * kHidden, rk.p2p_buf[1].data());
@@ -2490,20 +2498,18 @@ public:
                         L.exp_dn_p.data(), L.exp_dn_s.data(), rk.mlp_g.data());
                     hy41_moe_reduce_slots<<<dim3(1536 / 256, T), 256, 0, rk.stream>>>(
                         rk.mlp_g.data(), rk.top_idx.data(), kExpBegin[r], kExpEnd[r], rk.zout_part.data());
-                    launch_bf16(rk.stream, rk.cur.data(), L.sh_gate_w.data(), nullptr, rk.mlp_g.data(), T, 512, kHidden, false);
-                    launch_bf16(rk.stream, rk.cur.data(), L.sh_up_w.data(), nullptr, rk.mlp_u.data(), T, 512, kHidden, false);
-                    hy41_swiglu_mul<<<(T * 512 + 255) / 256, 256, 0, rk.stream>>>(rk.mlp_g.data(), rk.mlp_u.data(), T * 512);
-                    launch_bf16(rk.stream, rk.mlp_g.data(), L.sh_down_w.data(), nullptr, rk.sh_part.data(), T, kHidden, 512, false);
-                    hy41_pack2_q8<<<(((T * 4608) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
-                        rk.zout_part.data(), T * 1536, rk.sh_part.data(), T * kHidden,
-                        rk.p2p_q8[1].data(), rk.p2p_sc[1].data());
+                    launch_mxfp8(rk.stream, rk.cur.data(), L.sh_gate_w.data(), L.sh_gate_s.data(), rk.mlp_g.data(), T, 1536, kHidden, false);
+                    launch_mxfp8(rk.stream, rk.cur.data(), L.sh_up_w.data(), L.sh_up_s.data(), rk.mlp_u.data(), T, 1536, kHidden, false);
+                    hy41_swiglu_mul<<<(T * 1536 + 255) / 256, 256, 0, rk.stream>>>(rk.mlp_g.data(), rk.mlp_u.data(), T * 1536);
+                    launch_mxfp8(rk.stream, rk.mlp_g.data(), L.sh_down_w.data(), L.sh_down_s.data(), rk.sub.data(), T, kHidden, 1536, false);
+                    hy41_f32_to_q8<<<(((T * 1536) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
+                        rk.zout_part.data(), rk.p2p_q8[1].data(), rk.p2p_sc[1].data(), T * 1536);
                 }
-                p2p_sync(1, T * 4608, [&](int r, int /*b*/, int n, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
+                p2p_sync(1, T * 1536, [&](int r, int /*b*/, int n, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
                     auto &rk = ranks_[r];
                     auto &L = rk.layers[il];
-                    hy41_p2p_sum3_unpack2_q8<<<((n >> 4) + 255) / 256, 256, 0, rk.stream>>>(
-                        qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2],
-                        rk.zout_sum.data(), T * 1536, rk.sub.data(), T * kHidden);
+                    hy41_p2p_sum3_q8<<<((n >> 4) + 255) / 256, 256, 0, rk.stream>>>(
+                        qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2], rk.zout_sum.data(), n);
                     launch_mxfp8(rk.stream, rk.zout_sum.data(), L.r_up_w.data(), L.r_up_s.data(), rk.sub.data(), T, kHidden, 1536, true);
                     hy41_rms_norm_bf16_hc_post<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), L.combine_ln.data(), rk.post.data(), kRmsEps);
                 });
@@ -2787,13 +2793,9 @@ private:
                 up.upload_slice(sf, p + "mlp.experts.down_proj.weight_packed",    eb * 1536ULL * 768, en * 1536ULL * 768, L.exp_dn_p.data());
                 up.upload_slice(sf, p + "mlp.experts.down_proj.weight_scale",     eb * 1536ULL * 48,  en * 1536ULL * 48,  L.exp_dn_s.data());
 
-                const size_t sb = size_t(r) * 512;
-                L.sh_gate_w = rk.arena.alloc<uint16_t>(512ULL * kHidden);
-                L.sh_up_w   = rk.arena.alloc<uint16_t>(512ULL * kHidden);
-                L.sh_down_w = rk.arena.alloc<uint16_t>(size_t(kHidden) * 512);
-                up.upload_slice(sf, p + "mlp.shared_experts.gate_proj.weight", sb * kHidden * 2, 512ULL * kHidden * 2, L.sh_gate_w.data());
-                up.upload_slice(sf, p + "mlp.shared_experts.up_proj.weight",   sb * kHidden * 2, 512ULL * kHidden * 2, L.sh_up_w.data());
-                up.upload_col_slice(sf, p + "mlp.shared_experts.down_proj.weight", kHidden, 1536, sb, 512, 2, L.sh_down_w.data());
+                alloc_mxfp8(p + "mlp.shared_experts.gate_proj.weight", 1536, kHidden, 0, L.sh_gate_w, L.sh_gate_s);
+                alloc_mxfp8(p + "mlp.shared_experts.up_proj.weight",   1536, kHidden, 0, L.sh_up_w,   L.sh_up_s);
+                alloc_mxfp8(p + "mlp.shared_experts.down_proj.weight", kHidden, 1536, 0, L.sh_down_w, L.sh_down_s);
             }
         }
 
@@ -2808,7 +2810,7 @@ private:
         rk.pre        = rk.arena.alloc<float>(size_t(kMaxTile) * 4);
         rk.post       = rk.arena.alloc<float>(size_t(kMaxTile) * 4);
         rk.sub        = rk.arena.alloc<float>(size_t(kMaxTile) * kHidden);
-        rk.sh_part    = rk.arena.alloc<float>(size_t(kMaxTile) * kHidden);
+        rk.sh_part    = rk.arena.alloc<float>(size_t(kDflyBlock) * kHidden);
         rk.r_logits   = rk.arena.alloc<float>(size_t(kMaxTile) * 512);
         rk.top_idx       = rk.arena.alloc<int32_t>(size_t(kMaxTile) * 16);
         rk.e_off         = rk.arena.alloc<int32_t>(180);
@@ -2876,8 +2878,8 @@ private:
         rk.p2p_buf[1]    = rk.arena.alloc<_Float16>(size_t(kDflyBlock) * 4608);
         rk.p2p_q8[0]     = rk.arena.alloc<int8_t>(size_t(kMaxTile) * kHidden);
         rk.p2p_sc[0]     = rk.arena.alloc<_Float16>(size_t(kMaxTile) * (kHidden / 32));
-        rk.p2p_q8[1]       = rk.arena.alloc<int8_t>(size_t(kMaxTile) * 4608);
-        rk.p2p_sc[1]       = rk.arena.alloc<_Float16>(size_t(kMaxTile) * (4608 / 32));
+        rk.p2p_q8[1]       = rk.arena.alloc<int8_t>(size_t(kMaxTile) * kHidden);
+        rk.p2p_sc[1]       = rk.arena.alloc<_Float16>(size_t(kMaxTile) * (kHidden / 32));
         rk.p2p_bcast       = rk.arena.alloc<uint8_t>(size_t(kMaxTile) * (kHidden * sizeof(uint16_t) + 4 * sizeof(float)));
         if (r == 0) {
             rk.eng_raw = rk.arena.alloc<uint16_t>(size_t(std::max(4 * kDflyBlock, kMaxTile)) * 16 * 96);
