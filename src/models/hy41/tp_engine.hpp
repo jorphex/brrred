@@ -1794,7 +1794,7 @@ public:
         hip_check(hipSetDevice(0));
         hip_check(hipMemcpyAsync(io->chain, ranks_[0].dfly_chain.data(), size_t(K_draft + 1) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
         hip_check(hipMemcpyAsync(io->conf, ranks_[0].dfly_conf.data(), size_t(K_draft) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
-        hip_check(hipStreamSynchronize(ranks_[0].stream));
+        hip_check(hipStreamSynchronize(ranks_[0].stream), "dfly_sync");
         draft_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
 
         // Confidence-gated dynamic K_use in [1, K_draft] -> verify T = K_use + 1 tokens!
@@ -1841,7 +1841,7 @@ public:
         if (sampling_.is_greedy_nopenalty()) {
             hip_check(hipSetDevice(0));
             hip_check(hipMemcpyAsync(io->ver_best, ranks_[0].ver_best_id.data(), size_t(B_ver) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
-            hip_check(hipStreamSynchronize(ranks_[0].stream));
+            hip_check(hipStreamSynchronize(ranks_[0].stream), "verify_sync");
             verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             while (n_acc < K_use && io->ver_best[n_acc] == io->chain[n_acc + 1]) {
                 out_tokens.push_back(io->chain[n_acc + 1]);
@@ -1925,12 +1925,14 @@ public:
             const int ck_p = (pos_ / kSwaCkptStep) * kSwaCkptStep;
             if (ck_p - kSwaWindow >= swa_valid_from_) capture_swa_checkpoint(ck_p);
         }
+        const bool copy_tg = ((a + n_acc) >= 2048);
         for (int r = 0; r < 3; ++r) {
+            if (!copy_tg && r != 0) continue;
             hip_check(hipSetDevice(r));
             hy41_spec_commit_state<<<(r == 0 ? kDflyLayers + 1 : kDflyLayers), 256, 0, ranks_[r].stream>>>(
                 ranks_[r].cur.data(), ranks_[r].h_prev.data(),
                 ranks_[r].dfly_top_g_ver.data(), ranks_[r].dfly_top_g.data(),
-                n_acc, kDflyLayers, kDflyBlock, r == 0);
+                n_acc, kDflyLayers, kDflyBlock, r == 0, copy_tg);
         }
 
         ++spec_steps_;
@@ -1994,11 +1996,13 @@ public:
                     hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data(),
                                              kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
                 }
-                for (int d = 0; d < kDflyLayers; ++d) {
-                    hip_check(hipMemcpyAsync(
-                        ranks_[r].dfly_top_g.data() + size_t(d) * 511,
-                        ranks_[r].dfly_top_g_ver.data() + size_t(d) * kDflyBlock * 511,
-                        511 * 4, hipMemcpyDeviceToDevice, ranks_[r].stream));
+                if (pos0 >= 2048) {
+                    for (int d = 0; d < kDflyLayers; ++d) {
+                        hip_check(hipMemcpyAsync(
+                            ranks_[r].dfly_top_g.data() + size_t(d) * 511,
+                            ranks_[r].dfly_top_g_ver.data() + size_t(d) * kDflyBlock * 511,
+                            511 * 4, hipMemcpyDeviceToDevice, ranks_[r].stream));
+                    }
                 }
             }
         }
@@ -2561,19 +2565,9 @@ public:
             best_id = sample_row(h_logits_.host());
         }
         if (has_dfly_) {
-            for (int r = 0; r < 3; ++r) {
-                hip_check(hipSetDevice(r));
-                if (r == 0) {
-                    hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data(),
-                                             kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
-                }
-                for (int d = 0; d < kDflyLayers; ++d) {
-                    hip_check(hipMemcpyAsync(
-                        ranks_[r].dfly_top_g.data() + size_t(d) * 511,
-                        ranks_[r].dfly_top_g_ver.data() + size_t(d) * kDflyBlock * 511,
-                        511 * 4, hipMemcpyDeviceToDevice, ranks_[r].stream));
-                }
-            }
+            hip_check(hipSetDevice(0));
+            hip_check(hipMemcpyAsync(ranks_[0].h_prev.data(), ranks_[0].cur.data(),
+                                     kHidden * sizeof(float), hipMemcpyDeviceToDevice, ranks_[0].stream));
         }
         return best_id;
     }

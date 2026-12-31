@@ -338,6 +338,7 @@ int main(int argc, char **argv) try {
                         std::fprintf(stderr, "hy41 prefill error (req %lld): %s\n", (long long)qr.id, e.what());
                         std::printf("ERR %lld %s\n", (long long)qr.id, e.what());
                         std::fflush(stdout);
+                        if (std::strstr(e.what(), "illegal memory access") || std::strstr(e.what(), "launch failure")) std::_Exit(1);
                         continue;
                     }
                     const double pp_s = std::chrono::duration<double>(Clock::now() - t_pp0).count();
@@ -425,6 +426,7 @@ int main(int argc, char **argv) try {
                     std::fprintf(stderr, "hy41 decode error (req %lld): %s\n", (long long)slot.id, e.what());
                     std::printf("ERR %lld %s\n", (long long)slot.id, e.what());
                     std::fflush(stdout);
+                    if (std::strstr(e.what(), "illegal memory access") || std::strstr(e.what(), "launch failure")) std::_Exit(1);
                     if (resident_id == slot.id) resident_id = -1;
                     active.erase(active.begin() + ptrdiff_t(rr_idx));
                     continue;

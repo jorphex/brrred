@@ -435,10 +435,10 @@ static __global__ void hy41_p2p_sum3_f16_add_inplace(
 static __global__ void hy41_spec_commit_state(
     const float *__restrict__ cur, float *__restrict__ h_prev,
     const int32_t *__restrict__ dfly_top_g_ver, int32_t *__restrict__ dfly_top_g,
-    int n_acc, int dfly_layers, int dfly_block, bool copy_h) {
+    int n_acc, int dfly_layers, int dfly_block, bool copy_h, bool copy_tg) {
     const int tid = threadIdx.x;
     const int b = blockIdx.x;
-    if (b < dfly_layers) {
+    if (copy_tg && b < dfly_layers) {
         const int32_t *src = dfly_top_g_ver + (size_t(b) * dfly_block + size_t(n_acc)) * 511;
         int32_t *dst = dfly_top_g + size_t(b) * 511;
         for (int i = tid; i < 511; i += 256) dst[i] = src[i];
