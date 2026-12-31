@@ -232,53 +232,120 @@ static __global__ void vit_gemm_bf16_wmma(
     }
 }
 
-// Bidirectional FlashAttention for ViT: Q, K, V [N, 16, 72] BF16 -> Out [N, 16, 72] BF16
-// Grid: (N, 16), Block: 32 (1 wave per (q_row, head), 72 dims = 3 elements/lane for lanes 0..23).
-// Fast, zero register pressure, exact online softmax in F32.
-static __global__ void vit_flash_attn_bf16(
+// Bidirectional BF16 WMMA FlashAttention for ViT: Q, K, V [N, 16, 72] BF16 -> Out [N, 16, 72] BF16
+// Grid: (ceil(N/64), 16), Block: 128 (4 waves x 16 queries = 64 queries/block, D=72 padded to 80).
+// Q and O stay in wave registers; sK[16][80] + sVt[80][24] = 6.4 KB LDS -> max CU occupancy.
+static __global__ void vit_flash_attn_bf16_wmma(
     const uint16_t *__restrict__ Q, // [N, 1152] BF16
     const uint16_t *__restrict__ K, // [N, 1152] BF16
     const uint16_t *__restrict__ V, // [N, 1152] BF16
     uint16_t *__restrict__ O,       // [N, 1152] BF16
     int N) {
-    const int qi = blockIdx.x;
-    const int h  = blockIdx.y; // 0..15
-    const int lane = threadIdx.x; // 0..31
-    const int d0 = lane;
-    const int d1 = lane + 32;
-    const int d2 = lane + 64;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;  // 0..3
+    const int lane = tid & 31;
+    const int r = lane & 15;
+    const int half = (lane >> 4) * 8;
+    const int h = blockIdx.y;   // 0..15
+    const int qi = blockIdx.x * 64 + wave * 16 + r;
     const float scale = 0.11785113019775793f; // 1 / sqrt(72)
 
-    const uint16_t *qp = Q + size_t(qi) * 1152 + h * 72;
-    const float q0 = bf16_to_f32(qp[d0]) * scale;
-    const float q1 = bf16_to_f32(qp[d1]) * scale;
-    const float q2 = (d2 < 72) ? bf16_to_f32(qp[d2]) * scale : 0.0f;
+    __shared__ uint16_t sK[16][80];  // 2.56 KB
+    __shared__ uint16_t sVt[80][24]; // 3.84 KB (+8 pad, bank-free)
 
+    Bf16_8 q_reg[5] = {};
+    if (qi < N) {
+        const uint16_t *qp = Q + size_t(qi) * 1152 + h * 72;
+        #pragma unroll
+        for (int c = 0; c < 5; ++c) {
+            const int col = c * 16 + half;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                q_reg[c][j] = (col + j < 72) ? static_cast<short>(qp[col + j]) : short(0);
+        }
+    }
+
+    Float8 o_reg[5] = {};
     float m_max = -1e30f;
     float l_sum = 0.0f;
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
 
-    for (int ki = 0; ki < N; ++ki) {
-        const uint16_t *kp = K + size_t(ki) * 1152 + h * 72;
-        const uint16_t *vp = V + size_t(ki) * 1152 + h * 72;
-        float dot = q0 * bf16_to_f32(kp[d0]) + q1 * bf16_to_f32(kp[d1]);
-        if (d2 < 72) dot += q2 * bf16_to_f32(kp[d2]);
-        for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
+    const int k_row = tid >> 3; // 0..15
+    const int k_t = tid & 7;    // 0..7
+    for (int k0 = 0; k0 < N; k0 += 16) {
+        const int ki = k0 + k_row;
+        const bool k_ok = ki < N;
+        const uint16_t *kp = k_ok ? (K + size_t(ki) * 1152 + h * 72) : nullptr;
+        const uint16_t *vp = k_ok ? (V + size_t(ki) * 1152 + h * 72) : nullptr;
+        #pragma unroll
+        for (int step = 0; step < 10; ++step) {
+            const int col = step * 8 + k_t; // 0..79
+            const bool c_ok = k_ok && (col < 72);
+            sK[k_row][col] = c_ok ? kp[col] : 0;
+            sVt[col][k_row] = c_ok ? vp[col] : 0;
+        }
+        __syncthreads();
 
-        const float nm = fmaxf(m_max, dot);
+        Float8 s_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int c = 0; c < 5; ++c) {
+            Bf16_8 kb;
+            const uint16_t *pk = &sK[r][c * 16 + half];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) kb[j] = static_cast<short>(pk[j]);
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(kb, q_reg[c], s_acc);
+        }
+
+        const int k_cnt = min(16, N - k0);
+        float tmax = -1e30f;
+        float sc[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sc[j] = (half + j < k_cnt) ? (s_acc[j] * scale) : -1e30f;
+            tmax = fmaxf(tmax, sc[j]);
+        }
+        tmax = fmaxf(tmax, __shfl_xor(tmax, 16, 32));
+        const float nm = fmaxf(m_max, tmax);
         const float alpha = __expf(m_max - nm);
-        const float w = __expf(dot - nm);
-        l_sum = l_sum * alpha + w;
-        a0 = a0 * alpha + w * bf16_to_f32(vp[d0]);
-        a1 = a1 * alpha + w * bf16_to_f32(vp[d1]);
-        if (d2 < 72) a2 = a2 * alpha + w * bf16_to_f32(vp[d2]);
+        l_sum *= alpha;
         m_max = nm;
+        #pragma unroll
+        for (int c = 0; c < 5; ++c)
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) o_reg[c][j] *= alpha;
+
+        Bf16_8 p_reg;
+        float psum = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float w = (half + j < k_cnt) ? __expf(sc[j] - nm) : 0.0f;
+            psum += w;
+            p_reg[j] = static_cast<short>(f32_to_bf16(w));
+        }
+        l_sum += psum + __shfl_xor(psum, 16, 32);
+
+        #pragma unroll
+        for (int c = 0; c < 5; ++c) {
+            Bf16_8 vb;
+            const uint16_t *pv = &sVt[c * 16 + r][half];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) vb[j] = static_cast<short>(pv[j]);
+            o_reg[c] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb, p_reg, o_reg[c]);
+        }
+        __syncthreads();
     }
-    const float inv = 1.0f / l_sum;
-    uint16_t *op = O + size_t(qi) * 1152 + h * 72;
-    op[d0] = f32_to_bf16(a0 * inv);
-    op[d1] = f32_to_bf16(a1 * inv);
-    if (d2 < 72) op[d2] = f32_to_bf16(a2 * inv);
+
+    if (qi < N) {
+        const float inv = 1.0f / l_sum;
+        uint16_t *op = O + size_t(qi) * 1152 + h * 72;
+        #pragma unroll
+        for (int c = 0; c < 5; ++c) {
+            const int col = c * 16 + half;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (col + j < 72) op[col + j] = f32_to_bf16(o_reg[c][j] * inv);
+            }
+        }
+    }
 }
 
 // RMSNorm (eps=1e-5) on x [gh*gw, 1152] F32 + 2x2 channel-first spatial merge into [gh/2 * gw/2, 4608] BF16.
@@ -327,6 +394,11 @@ public:
     static constexpr float kEps = 1e-5f;
 
     explicit Hy41VisionEncoder(const std::string &model_dir) : model_dir_(model_dir) {}
+    ~Hy41VisionEncoder() {
+        if (pinned_slab_) (void)hipHostFree(pinned_slab_);
+    }
+    Hy41VisionEncoder(const Hy41VisionEncoder &) = delete;
+    Hy41VisionEncoder &operator=(const Hy41VisionEncoder &) = delete;
 
     bool available() const {
         if (checked_) return has_vit_;
@@ -358,8 +430,8 @@ public:
             DevBuf<uint16_t> d_b1(0, 4608);
             DevBuf<uint16_t> d_b2(0, kDim);
 
-            auto up = [&](void *dst, const std::vector<uint16_t> &src) {
-                hip_check(hipMemcpyAsync(dst, src.data(), src.size() * 2, hipMemcpyHostToDevice, st));
+            auto up = [&](void *dst, HostSpan src) {
+                hip_check(hipMemcpyAsync(dst, src.ptr, src.count * 2, hipMemcpyHostToDevice, st));
             };
             auto gemm_epi = [&](int epi, const uint16_t *A, const uint16_t *W, const uint16_t *bias,
                                 float *yf, uint16_t *yb, int m, int n, int k) {
@@ -407,7 +479,7 @@ public:
                     up(d_w_sq.data(), L.v_w); up(d_b2.data(), L.v_b);
                     gemm_epi(3, d_h.data(), d_w_sq.data(), d_b2.data(), nullptr, d_v.data(), N, kDim, kDim);
 
-                    vit_flash_attn_bf16<<<dim3(N, 16), 32, 0, st>>>(d_q.data(), d_k.data(), d_v.data(), d_o.data(), N);
+                    vit_flash_attn_bf16_wmma<<<dim3((N + 63) / 64, 16), 128, 0, st>>>(d_q.data(), d_k.data(), d_v.data(), d_o.data(), N);
 
                     up(d_w_sq.data(), L.o_w); up(d_b2.data(), L.o_b);
                     gemm_epi(1, d_o.data(), d_w_sq.data(), d_b2.data(), d_x.data(), nullptr, N, kDim, kDim);
@@ -462,27 +534,47 @@ public:
     }
 
 private:
+    struct HostSpan {
+        const uint16_t *ptr = nullptr;
+        size_t count = 0;
+    };
     struct HostLayer {
-        std::vector<uint16_t> ln1_w, ln1_b, ln2_w, ln2_b;
-        std::vector<uint16_t> q_w, q_b, k_w, k_b, v_w, v_b, o_w, o_b;
-        std::vector<uint16_t> fc1_w, fc1_b, fc2_w, fc2_b;
+        HostSpan ln1_w, ln1_b, ln2_w, ln2_b;
+        HostSpan q_w, q_b, k_w, k_b, v_w, v_b, o_w, o_b;
+        HostSpan fc1_w, fc1_b, fc2_w, fc2_b;
     };
 
     void ensure_loaded() {
         if (loaded_) return;
         SafetensorsModel sf(model_dir_);
         detail::require(sf.has("vit.embeddings.patch_embedding.weight"), "HY4.1 checkpoint has no ViT weights");
-        auto load_bf16 = [&](const std::string &name, size_t n) {
-            std::vector<uint16_t> v(n);
-            sf.read_all(name, v.data(), n * 2);
-            return v;
+        const size_t per_layer = size_t(8) * kDim + size_t(4) * kDim * kDim
+                               + size_t(2) * kFFN * kDim + size_t(kFFN) + kDim;
+        const size_t total_elems = size_t(kDim) * 768 + kDim + size_t(16384) * kDim
+                                 + size_t(kLayers) * per_layer
+                                 + kDim + size_t(4608) * 4608 + 4608 + size_t(kOutDim) * 4608 + kOutDim;
+        if (!pinned_slab_) {
+            hip_check(hipHostMalloc(reinterpret_cast<void **>(&pinned_slab_), total_elems * sizeof(uint16_t)));
+        }
+        size_t cursor = 0;
+        auto load_bf16 = [&](const std::string &name, size_t n) -> HostSpan {
+            detail::require(cursor + n <= total_elems, "ViT pinned slab overflow");
+            uint16_t *dst = pinned_slab_ + cursor;
+            cursor += n;
+            sf.read_all(name, dst, n * 2);
+            return HostSpan{dst, n};
         };
         patch_w_ = load_bf16("vit.embeddings.patch_embedding.weight", size_t(kDim) * 768);
         patch_b_ = load_bf16("vit.embeddings.patch_embedding.bias", kDim);
         // Skip row 0 (CLS slot), keep 128*128 rows
         {
-            std::vector<uint16_t> full = load_bf16("vit.embeddings.position_embedding.weight", size_t(16385) * kDim);
-            pos_w_.assign(full.begin() + kDim, full.end());
+            std::vector<uint16_t> full(size_t(16385) * kDim);
+            sf.read_all("vit.embeddings.position_embedding.weight", full.data(), full.size() * 2);
+            const size_t n = size_t(16384) * kDim;
+            detail::require(cursor + n <= total_elems, "ViT pinned slab overflow");
+            std::memcpy(pinned_slab_ + cursor, full.data() + kDim, n * 2);
+            pos_w_ = HostSpan{pinned_slab_ + cursor, n};
+            cursor += n;
         }
         layers_.resize(kLayers);
         for (int il = 0; il < kLayers; ++il) {
@@ -510,7 +602,8 @@ private:
         perc_p0_b_   = load_bf16("vit.perceive.proj.0.bias", 4608);
         perc_p2_w_   = load_bf16("vit.perceive.proj.2.weight", size_t(kOutDim) * 4608);
         perc_p2_b_   = load_bf16("vit.perceive.proj.2.bias", kOutDim);
-        std::vector<uint16_t> nl_bf16 = load_bf16("vit.perceive.image_newline", kOutDim);
+        std::vector<uint16_t> nl_bf16(kOutDim);
+        sf.read_all("vit.perceive.image_newline", nl_bf16.data(), size_t(kOutDim) * 2);
         image_newline_.resize(kOutDim);
         for (int i = 0; i < kOutDim; ++i) {
             uint32_t u = uint32_t(nl_bf16[i]) << 16;
@@ -528,9 +621,10 @@ private:
     mutable bool has_vit_ = false;
     bool loaded_ = false;
 
-    std::vector<uint16_t> patch_w_, patch_b_, pos_w_;
+    uint16_t *pinned_slab_ = nullptr;
+    HostSpan patch_w_, patch_b_, pos_w_;
     std::vector<HostLayer> layers_;
-    std::vector<uint16_t> perc_norm_w_, perc_p0_w_, perc_p0_b_, perc_p2_w_, perc_p2_b_;
+    HostSpan perc_norm_w_, perc_p0_w_, perc_p0_b_, perc_p2_w_, perc_p2_b_;
     std::vector<float> image_newline_;
 };
 
