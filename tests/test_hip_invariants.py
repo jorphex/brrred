@@ -154,6 +154,45 @@ class HipDeterminismInvariantsTest(unittest.TestCase):
         hy_kernels = (ROOT / "src/models/hy41/kernels.cuh").read_text(encoding="utf-8")
         self.assertIn("if (e < 113) e = 113;", hy_kernels)
 
+    def test_hy41_dfly_top_g_and_thread_safety_invariants(self) -> None:
+        tp = (ROOT / "src/models/hy41/tp_engine.hpp").read_text(encoding="utf-8")
+        target = (ROOT / "benchmarks/hy41-target.hip").read_text(encoding="utf-8")
+
+        # 1. Prefill must never overwrite valid dfly_top_g with stale dfly_top_g_ver.
+        fwd_body = _extract_function_body(tp, "int32_t forward_tile_with_engram")
+        self.assertNotIn(
+            "dfly_top_g_ver",
+            fwd_body,
+            "forward_tile_with_engram must not read dfly_top_g_ver (overwrites prefill dfly_top_g)",
+        )
+
+        # 2. Decode & speculative commit must gate dfly_top_g_ver -> dfly_top_g on >= 2048
+        #    (below 2048, idx_top_g is unwritten and aliases mlp_g FP32 scratch).
+        dec_body = _extract_function_body(tp, "int32_t decode_step")
+        self.assertIn("pos0 >= 2048", dec_body, "decode_step must gate dfly_top_g copy on pos0 >= 2048")
+        spec_body = _extract_function_body(tp, "int32_t speculative_step")
+        self.assertIn("(a + n_acc) >= 2048", spec_body, "speculative_step must gate dfly_top_g copy on >= 2048")
+
+        # 3. Background std::threads must have RAII join/detach guards so exceptions
+        #    cannot trigger std::terminate() and swallow e.what().
+        for fn in ("int32_t prefill", "int32_t prefill_with_images"):
+            with self.subTest(fn=fn):
+                body = _extract_function_body(tp, fn)
+                self.assertIn("std::thread producer", body)
+                self.assertIn("JoinGuard", body, f"{fn} must guard std::thread producer with JoinGuard")
+        self.assertIn("ReaderGuard", target, "hy41-target.hip must guard std::thread reader with ReaderGuard")
+
+        # 4. Sticky HIP errors must exit non-zero so serve.py auto-respawns a clean worker.
+        self.assertIn('"illegal memory access"', target)
+        self.assertIn("std::_Exit(1)", target)
+
+        # 5. hy41_logits_top_chunks must barrier after reading si[0] before next-iter smem writes.
+        hy_kernels = (ROOT / "src/models/hy41/kernels.cuh").read_text(encoding="utf-8")
+        topk_body = _extract_function_body(hy_kernels, "hy41_logits_top_chunks")
+        win_idx = topk_body.find("si[0]")
+        self.assertNotEqual(win_idx, -1)
+        self.assertIn("__syncthreads();", topk_body[win_idx:])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ def main():
             subprocess.run(args, cwd=root, env=env, check=True)
 
         run("ruff", "check", "--no-cache", ".")
+        run(sys.executable, "-B", "-m", "unittest", "tests/test_hip_invariants.py")
         run("cmake", "-S", ".", "-B", build, "-G", "Ninja", "-DENGINE_BUILD_HIP=OFF",
             "-DBUILD_TESTING=ON", f"-DPython3_EXECUTABLE={sys.executable}")
         run("cmake", "--build", build, "--parallel", "2")
