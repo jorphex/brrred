@@ -286,7 +286,7 @@ public:
         hipGraphExec_t decode_exec = nullptr;
         hipGraphExec_t verify_exec[kDflyBlock + 1] = {}; // indexed by T_ver = 2..8
         hipGraphExec_t batch_exec[kDflyBlock + 1] = {};  // batched multi-slot verify, T_tot = 2..8
-        hipGraphExec_t dfly_exec = nullptr;
+        hipGraphExec_t dfly_exec[kDflyK + 1] = {};
 
         PinnedBuf<uint16_t> embed_w;
         DevBuf<float> hc_head_fn, hc_head_sc, hc_head_b;
@@ -539,7 +539,7 @@ public:
 
     bool has_dfly_ = false;
     uint32_t verify_bar_steps_[kDflyBlock + 1] = {};
-    uint32_t dfly_bar_steps_ = 0;
+    uint32_t dfly_bar_steps_[kDflyK + 1] = {};
     int64_t spec_steps_ = 0;
     int64_t spec_accepted_ = 0;
     int64_t spec_emitted_ = 0;
@@ -592,6 +592,15 @@ public:
         int32_t ver_pos;
         uint32_t ver_bar_base;
         int32_t ver_tok_ids[kDflyBlock];
+        uint32_t bt_bar_base;
+        int32_t bt_tok_ids[kDflyBlock];
+        int32_t bt_pos[kDflyBlock];
+        int32_t bt_mla_base[kDflyBlock];
+        int32_t bt_swa_base[kDflyBlock];
+        int32_t bt_slot_idx[kDflyBlock];
+        int32_t bt_rope_delta[kDflyBlock];
+        int32_t bt_slot_off[4];
+        int32_t bt_slot_cnt[4];
         uint16_t raw[4 * kDflyBlock * 16 * 96];
         uint8_t val[4 * kDflyBlock];
     };
@@ -706,7 +715,8 @@ public:
         std::sort(cands.begin(), cands.end(), [](const auto &a, const auto &b) {
             return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
         });
-        if (int(cands.size()) > K) cands.resize(size_t(K));
+        const int keep_k = (sampling_.top_k > 0 && sampling_.top_k < K) ? sampling_.top_k : K;
+        if (int(cands.size()) > keep_k) cands.resize(size_t(keep_k));
         const float inv_t = 1.0f / sampling_.temperature;
         float sum_p = 0.0f;
         for (auto &c : cands) {
@@ -1096,13 +1106,13 @@ public:
         auto st = rk.stream;
         uint32_t k = 0;
         const bool use_coherent_ver = (!batched && T >= 2);
-        const int32_t *pos_p    = batched ? rk.d_bt_pos.data()        : (use_coherent_ver ? &h_ver_eng_.data()->ver_pos : rk.d_pos.data());
-        const uint32_t *bar_p   = use_coherent_ver ? &h_ver_eng_.data()->ver_bar_base : rk.d_bar_base.data();
-        const int32_t *tok_p    = use_coherent_ver ? h_ver_eng_.data()->ver_tok_ids   : rk.d_tok_ids.data();
-        const int32_t *rdelta_p = batched ? rk.d_bt_rope_delta.data() : rk.d_rope_delta.data();
-        const int32_t *mla_p    = batched ? rk.d_bt_mla_base.data()   : rk.d_mla_base.data();
-        const int32_t *swa_p    = batched ? rk.d_bt_swa_base.data()   : rk.d_swa_base.data();
-        const int32_t *slot_p   = batched ? rk.d_bt_slot_idx.data()   : rk.d_slot_idx.data();
+        const int32_t *pos_p    = batched ? h_ver_eng_.data()->bt_pos        : (use_coherent_ver ? &h_ver_eng_.data()->ver_pos : rk.d_pos.data());
+        const uint32_t *bar_p   = batched ? &h_ver_eng_.data()->bt_bar_base  : (use_coherent_ver ? &h_ver_eng_.data()->ver_bar_base : rk.d_bar_base.data());
+        const int32_t *tok_p    = batched ? h_ver_eng_.data()->bt_tok_ids    : (use_coherent_ver ? h_ver_eng_.data()->ver_tok_ids   : rk.d_tok_ids.data());
+        const int32_t *rdelta_p = batched ? h_ver_eng_.data()->bt_rope_delta : rk.d_rope_delta.data();
+        const int32_t *mla_p    = batched ? h_ver_eng_.data()->bt_mla_base   : rk.d_mla_base.data();
+        const int32_t *swa_p    = batched ? h_ver_eng_.data()->bt_swa_base   : rk.d_swa_base.data();
+        const int32_t *slot_p   = batched ? h_ver_eng_.data()->bt_slot_idx   : rk.d_slot_idx.data();
 
         // 1. Direct portable pinned embed_w lookup on all 3 GPUs (eliminates 1 P2P barrier + 768 KB peer copy!)
         hy41_embed_init<<<dim3(T, 12), 256, 0, st>>>(ranks_[0].embed_w.data(), tok_p, rk.x.data(), T);
@@ -1183,7 +1193,7 @@ public:
                 } else if (batched) {
                     hy41_idx_score_pools_wmma<<<dim3(256, 1, 4), 64, 0, st>>>(
                         rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(),
-                        T, 0, max_pools, pos_p, mla_p, rk.d_bt_slot_off.data(), rk.d_bt_slot_cnt.data(), 0, rk.d_blk_tbl.data());
+                        T, 0, max_pools, pos_p, mla_p, h_ver_eng_.data()->bt_slot_off, h_ver_eng_.data()->bt_slot_cnt, 0, rk.d_blk_tbl.data());
                 } else {
                     hy41_idx_score_pools_wmma<<<dim3(256, 1), 64, 0, st>>>(
                         rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), T, 0, max_pools, pos_p, mla_p, nullptr, nullptr, 0, rk.d_blk_tbl.data());
@@ -1477,8 +1487,6 @@ public:
         }
     }
 
-    int spec_k_ = 0;
-
     void ensure_verify_graph(int T_ver) {
         if (ranks_[0].verify_exec[T_ver]) return;
         ensure_ver_eng_io();
@@ -1513,22 +1521,25 @@ public:
         }
     }
 
-    void ensure_spec_graphs(int K_draft) {
-        ensure_verify_graph(K_draft + 1);
-        if (ranks_[0].dfly_exec && spec_k_ == K_draft) return;
+    void ensure_dfly_graph(int K_draft) {
+        if (ranks_[0].dfly_exec[K_draft]) return;
+        ensure_ver_eng_io();
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
             hip_check(hipStreamSynchronize(ranks_[r].stream));
-            if (ranks_[r].dfly_exec) { hip_check(hipGraphExecDestroy(ranks_[r].dfly_exec)); ranks_[r].dfly_exec = nullptr; }
             hipGraph_t rd = nullptr;
             hip_check(hipStreamBeginCapture(ranks_[r].stream, hipStreamCaptureModeThreadLocal), "BeginCaptureDfly");
             uint32_t kd = emit_dfly_graph_rank(r, K_draft);
             hip_check(hipStreamEndCapture(ranks_[r].stream, &rd), "EndCaptureDfly");
-            hip_check(hipGraphInstantiate(&ranks_[r].dfly_exec, rd, nullptr, nullptr, 0), "GraphInstantiateDfly");
+            hip_check(hipGraphInstantiate(&ranks_[r].dfly_exec[K_draft], rd, nullptr, nullptr, 0), "GraphInstantiateDfly");
             hip_check(hipGraphDestroy(rd), "GraphDestroyDfly");
-            if (r == 0) dfly_bar_steps_ = kd;
+            if (r == 0) dfly_bar_steps_[K_draft] = kd;
         }
-        spec_k_ = K_draft;
+    }
+
+    void ensure_spec_graphs(int K_draft) {
+        ensure_verify_graph(K_draft + 1);
+        ensure_dfly_graph(K_draft);
     }
 
 public:
@@ -1593,7 +1604,9 @@ public:
                 if (ranks_[r].verify_exec[t]) (void)hipGraphExecDestroy(ranks_[r].verify_exec[t]);
                 if (ranks_[r].batch_exec[t]) (void)hipGraphExecDestroy(ranks_[r].batch_exec[t]);
             }
-            if (ranks_[r].dfly_exec) (void)hipGraphExecDestroy(ranks_[r].dfly_exec);
+            for (int k = 0; k <= kDflyK; ++k) {
+                if (ranks_[r].dfly_exec[k]) (void)hipGraphExecDestroy(ranks_[r].dfly_exec[k]);
+            }
             for (int e = 0; e < Rank::kArEvents; ++e)
                 if (ranks_[r].ar_done[e]) (void)hipEventDestroy(ranks_[r].ar_done[e]);
             if (ranks_[r].stream) (void)hipStreamDestroy(ranks_[r].stream);
@@ -2423,11 +2436,11 @@ public:
         for (int i = 1; i < K_draft; ++i) ve->dfly_bids[i] = kDflyMaskId;
         ve->dfly_pos = a;
         ve->dfly_bar_base = bar_seq_;
-        bar_seq_ += dfly_bar_steps_;
+        bar_seq_ += dfly_bar_steps_[K_draft];
         __atomic_thread_fence(__ATOMIC_RELEASE);
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
-            hip_check(hipGraphLaunch(ranks_[r].dfly_exec, ranks_[r].stream));
+            hip_check(hipGraphLaunch(ranks_[r].dfly_exec[K_draft], ranks_[r].stream));
         }
         // Overlap anchor (t=0) Engram NVMe fetch on CPU while GPUs execute DFly 2.1!
         history_.push_back(anchor_tok);
@@ -2612,6 +2625,15 @@ public:
         int rdelta[4] = {};
         bool slot_greedy[4] = {};
         bool all_greedy = true;
+        bool all_can_topk = true;
+        int max_top_k = 0;
+
+        // Cap per-slot K_draft to its share of the kDflyBlock - S verify budget (S=2->3, S=3->2, S=4->1)!
+        int n_spec = 0;
+        for (int si = 0; si < S; ++si) {
+            if (reqs[si].eff_k > 0 && has_dfly_) ++n_spec;
+        }
+        const int k_budget = (n_spec > 0) ? std::max(1, (kDflyBlock - S + n_spec - 1) / n_spec) : 0;
 
         // Phase A: DFly draft (for speculative slots) + anchor Engram fetch per slot
         for (int si = 0; si < S; ++si) {
@@ -2622,25 +2644,29 @@ public:
             pos_a[si] = pos_;
             rdelta[si] = rope_delta_;
             slot_greedy[si] = sampling_.is_greedy_nopenalty();
-            if (!slot_greedy[si]) all_greedy = false;
+            if (!slot_greedy[si]) {
+                all_greedy = false;
+                if (can_use_gpu_topk()) max_top_k = std::max(max_top_k, sampling_.top_k);
+                else all_can_topk = false;
+            }
             chains[si][0] = req.anchor_tok;
 
-            const int K_draft = std::max(4, std::min(kDflyK, req.eff_k));
+            const int K_draft = std::max(1, std::min({kDflyK, req.eff_k, k_budget}));
             if (req.eff_k > 0 && has_dfly_ && pos_ + K_draft + 1 <= max_ctx_) {
                 detail::require(ensure_slot_blocks(req.vram_slot, pos_ + K_draft + 1, 0x0Fu),
                                 "paged KV OOM in batched_step dfly");
-                ensure_spec_graphs(K_draft);
+                ensure_dfly_graph(K_draft);
                 const auto td0 = std::chrono::steady_clock::now();
                 auto *ve_b = h_ver_eng_.host();
                 ve_b->dfly_bids[0] = req.anchor_tok;
                 for (int i = 1; i < K_draft; ++i) ve_b->dfly_bids[i] = kDflyMaskId;
                 ve_b->dfly_pos = pos_a[si];
                 ve_b->dfly_bar_base = bar_seq_;
-                bar_seq_ += dfly_bar_steps_;
+                bar_seq_ += dfly_bar_steps_[K_draft];
                 __atomic_thread_fence(__ATOMIC_RELEASE);
                 for (int r = 0; r < 3; ++r) {
                     hip_check(hipSetDevice(r));
-                    hip_check(hipGraphLaunch(ranks_[r].dfly_exec, ranks_[r].stream));
+                    hip_check(hipGraphLaunch(ranks_[r].dfly_exec[K_draft], ranks_[r].stream));
                 }
                 history_.push_back(req.anchor_tok);
                 engram_host_.fetch_all4_decode(history_.data(), pos_a[si], io->h_eng_anchor_s[si], io->h_eng_anchor_val_s[si]);
@@ -2702,6 +2728,11 @@ public:
         // Phase B: Single 42-layer batched target pass across all T_tot tokens with overlapped tail Engram!
         ensure_batch_graph(T_tot);
         const auto tv0 = std::chrono::steady_clock::now();
+        auto *ve = h_ver_eng_.host();
+        for (int si = 0; si < 4; ++si) {
+            ve->bt_slot_off[si] = io->bt_slot_off[si];
+            ve->bt_slot_cnt[si] = io->bt_slot_cnt[si];
+        }
         const int32_t *hist_ptr[4] = {};
         for (int si = 0; si < S; ++si) {
             const int vs = reqs[si].vram_slot;
@@ -2712,16 +2743,15 @@ public:
             const int sb = vs * kSwaCacheCap;
             for (int j = 0; j < B_ver[si]; ++j) {
                 const int t = slot_off[si] + j;
-                io->bt_tok_ids[t] = chains[si][j];
-                io->bt_pos[t] = pos_a[si] + j;
-                io->bt_mla_base[t] = mb;
-                io->bt_swa_base[t] = sb;
-                io->bt_slot_idx[t] = vs;
-                io->bt_rope_delta[t] = rdelta[si];
+                ve->bt_tok_ids[t] = chains[si][j];
+                ve->bt_pos[t] = pos_a[si] + j;
+                ve->bt_mla_base[t] = mb;
+                ve->bt_swa_base[t] = sb;
+                ve->bt_slot_idx[t] = vs;
+                ve->bt_rope_delta[t] = rdelta[si];
             }
         }
 
-        auto *ve = h_ver_eng_.host();
         for (int mod = 0; mod < 4; ++mod) {
             for (int si = 0; si < S; ++si) {
                 std::memcpy(ve->raw + (size_t(mod) * T_tot + slot_off[si]) * 16 * 96,
@@ -2737,21 +2767,9 @@ public:
             }
         } eng_guard{ve->ready};
 
-        io->v_base = bar_seq_;
+        ve->bt_bar_base = bar_seq_;
         bar_seq_ += batch_bar_steps_[T_tot];
-        for (int r = 0; r < 3; ++r) {
-            auto &rk = ranks_[r];
-            hip_check(hipSetDevice(r));
-            hip_check(hipMemcpyAsync(rk.d_tok_ids.data(), io->bt_tok_ids, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bt_pos.data(), io->bt_pos, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bt_mla_base.data(), io->bt_mla_base, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bt_swa_base.data(), io->bt_swa_base, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bt_slot_idx.data(), io->bt_slot_idx, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bt_rope_delta.data(), io->bt_rope_delta, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bt_slot_off.data(), io->bt_slot_off, 4 * 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bt_slot_cnt.data(), io->bt_slot_cnt, 4 * 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &io->v_base, 4, hipMemcpyHostToDevice, rk.stream));
-        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
             hip_check(hipGraphLaunch(ranks_[r].batch_exec[T_tot], ranks_[r].stream));
@@ -2770,10 +2788,13 @@ public:
         engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
 
         // Phase C: Readback, verify/sample, and commit each slot's KV/SWA/DFly state
+        const bool use_gpu_topk = (!all_greedy && all_can_topk && max_top_k > 0);
         hip_check(hipSetDevice(0));
         hip_check(hipMemcpyAsync(io->ver_best, ranks_[0].ver_best_id.data(), size_t(T_tot) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
         if (all_greedy) {
             hip_check(hipStreamSynchronize(ranks_[0].stream), "batch_verify_sync");
+        } else if (use_gpu_topk) {
+            extract_gpu_topk_to_host(T_tot, max_top_k);
         } else {
             copy_logits_to_host(T_tot);
         }
@@ -2795,7 +2816,14 @@ public:
                 req.out_tokens.push_back(req.next_tok);
                 n_acc[si] = na;
             } else if (k_use[si] == 0) {
-                req.next_tok = sample_row(h_logits_.host() + size_t(toff) * kVocab);
+                if (use_gpu_topk) {
+                    std::vector<std::pair<int32_t, float>> cands;
+                    build_dist_from_topk(toff, max_top_k, cands);
+                    req.next_tok = sample_from_dist(cands);
+                    ++gen_counts_[req.next_tok];
+                } else {
+                    req.next_tok = sample_row(h_logits_.host() + size_t(toff) * kVocab);
+                }
                 req.out_tokens.push_back(req.next_tok);
                 if (sampling_.n_logprobs > 0) req.logprobs = last_logprobs_;
                 n_acc[si] = 0;
@@ -2805,8 +2833,8 @@ public:
                 int na = 0;
                 bool rejected = false;
                 for (int j = 0; j < k_use[si]; ++j) {
-                    float *row = h_logits_.host() + size_t(toff + j) * kVocab;
-                    build_dist(row, cands);
+                    if (use_gpu_topk) build_dist_from_topk(toff + j, max_top_k, cands);
+                    else build_dist(h_logits_.host() + size_t(toff + j) * kVocab, cands);
                     const int32_t draft_tok = chains[si][j + 1];
                     float p_draft = 0.0f;
                     for (const auto &c : cands) { if (c.first == draft_tok) { p_draft = c.second; break; } }
@@ -2824,7 +2852,13 @@ public:
                     }
                 }
                 if (!rejected) {
-                    req.next_tok = sample_row(h_logits_.host() + size_t(toff + k_use[si]) * kVocab);
+                    if (use_gpu_topk) {
+                        build_dist_from_topk(toff + k_use[si], max_top_k, cands);
+                        req.next_tok = sample_from_dist(cands);
+                        ++gen_counts_[req.next_tok];
+                    } else {
+                        req.next_tok = sample_row(h_logits_.host() + size_t(toff + k_use[si]) * kVocab);
+                    }
                     req.out_tokens.push_back(req.next_tok);
                 }
                 n_acc[si] = na;
