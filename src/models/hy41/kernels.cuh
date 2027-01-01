@@ -1229,11 +1229,11 @@ static __global__ void hy41_gemm_bf16_wmma(
 // ---------------------------------------------------------------------------
 // Fast MXFP8 GEMV (M=1, constant-cache LUT) + RDNA4 WMMA MXFP8 Prefill GEMM
 // ---------------------------------------------------------------------------
-static __device__ __forceinline__ float dot_fp8_u32_f4(uint32_t w, float4 x) {
-    float s = kFp8Lut[w & 0xFFu] * x.x;
-    s = fmaf(kFp8Lut[(w >> 8) & 0xFFu], x.y, s);
-    s = fmaf(kFp8Lut[(w >> 16) & 0xFFu], x.z, s);
-    s = fmaf(kFp8Lut[(w >> 24) & 0xFFu], x.w, s);
+static __device__ __forceinline__ float dot_fp8_u32_f4(uint32_t w, float4 x, const float *__restrict__ lut) {
+    float s = lut[w & 0xFFu] * x.x;
+    s = fmaf(lut[(w >> 8) & 0xFFu], x.y, s);
+    s = fmaf(lut[(w >> 16) & 0xFFu], x.z, s);
+    s = fmaf(lut[(w >> 24) & 0xFFu], x.w, s);
     return s;
 }
 
@@ -1243,6 +1243,10 @@ static __global__ void hy41_gemv_mxfp8(
     const uint8_t *__restrict__ S,
     float *__restrict__ Y,
     int N, int K, bool add_out, int K_stride = 0) {
+    __shared__ float s_fp8[256];
+    s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
+    s_fp8[threadIdx.x + 128] = kFp8Lut[threadIdx.x + 128];
+    __syncthreads();
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
@@ -1258,14 +1262,14 @@ static __global__ void hy41_gemv_mxfp8(
         const uint4 wa = w16[2 * b];
         const uint4 wb = w16[2 * b + 1];
         const int xb = b << 3;
-        float s = dot_fp8_u32_f4(wa.x, x4[xb + 0])
-                + dot_fp8_u32_f4(wa.y, x4[xb + 1])
-                + dot_fp8_u32_f4(wa.z, x4[xb + 2])
-                + dot_fp8_u32_f4(wa.w, x4[xb + 3])
-                + dot_fp8_u32_f4(wb.x, x4[xb + 4])
-                + dot_fp8_u32_f4(wb.y, x4[xb + 5])
-                + dot_fp8_u32_f4(wb.z, x4[xb + 6])
-                + dot_fp8_u32_f4(wb.w, x4[xb + 7]);
+        float s = dot_fp8_u32_f4(wa.x, x4[xb + 0], s_fp8)
+                + dot_fp8_u32_f4(wa.y, x4[xb + 1], s_fp8)
+                + dot_fp8_u32_f4(wa.z, x4[xb + 2], s_fp8)
+                + dot_fp8_u32_f4(wa.w, x4[xb + 3], s_fp8)
+                + dot_fp8_u32_f4(wb.x, x4[xb + 4], s_fp8)
+                + dot_fp8_u32_f4(wb.y, x4[xb + 5], s_fp8)
+                + dot_fp8_u32_f4(wb.z, x4[xb + 6], s_fp8)
+                + dot_fp8_u32_f4(wb.w, x4[xb + 7], s_fp8);
         acc = fmaf(sc, s, acc);
     }
     for (int off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
@@ -1276,7 +1280,7 @@ static __global__ void hy41_gemv_mxfp8(
 }
 
 // High-occupancy batched MXFP8 GEMV for small M (DFly B=7 & Verify T=8):
-// 4 rows/block, zero LDS, zero syncthreads, 1x W + FP8 LUT dequant for all M tokens!
+// 4 rows/block, 1 KB LDS FP8 LUT (ds_load_b32, zero VMEM LUT traffic), 1x W for all M tokens!
 template <int M>
 static __global__ void hy41_gemv_mxfp8_m(
     const float *__restrict__ X,
@@ -1284,6 +1288,10 @@ static __global__ void hy41_gemv_mxfp8_m(
     const uint8_t *__restrict__ S,
     float *__restrict__ Y,
     int N, int K, bool add_out, int K_stride = 0) {
+    __shared__ float s_fp8[256];
+    s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
+    s_fp8[threadIdx.x + 128] = kFp8Lut[threadIdx.x + 128];
+    __syncthreads();
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
@@ -1309,8 +1317,8 @@ static __global__ void hy41_gemv_mxfp8_m(
 #pragma unroll
         for (int g = 0; g < 8; ++g) {
             const uint32_t w = words[g];
-            const float f0 = kFp8Lut[w & 0xFFu], f1 = kFp8Lut[(w >> 8) & 0xFFu],
-                        f2 = kFp8Lut[(w >> 16) & 0xFFu], f3 = kFp8Lut[(w >> 24) & 0xFFu];
+            const float f0 = s_fp8[w & 0xFFu], f1 = s_fp8[(w >> 8) & 0xFFu],
+                        f2 = s_fp8[(w >> 16) & 0xFFu], f3 = s_fp8[(w >> 24) & 0xFFu];
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const float4 xv = x4[size_t(m) * k4 + xb + g];
@@ -1338,6 +1346,10 @@ static __global__ void hy41_gemv_mxfp8_k512(
     const uint8_t *__restrict__ S,
     float *__restrict__ Y,
     int N, bool add_out, int K_stride = 0) {
+    __shared__ float s_fp8[256];
+    s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
+    s_fp8[threadIdx.x + 128] = kFp8Lut[threadIdx.x + 128];
+    __syncthreads();
     const int hw = threadIdx.x >> 4;
     const int hl = threadIdx.x & 15;
     const int n = blockIdx.x * 8 + hw;
@@ -1349,14 +1361,14 @@ static __global__ void hy41_gemv_mxfp8_k512(
     const int xb = hl << 3;
     const uint4 wa = w16[2 * hl];
     const uint4 wb = w16[2 * hl + 1];
-    float s = dot_fp8_u32_f4(wa.x, x4[xb + 0])
-            + dot_fp8_u32_f4(wa.y, x4[xb + 1])
-            + dot_fp8_u32_f4(wa.z, x4[xb + 2])
-            + dot_fp8_u32_f4(wa.w, x4[xb + 3])
-            + dot_fp8_u32_f4(wb.x, x4[xb + 4])
-            + dot_fp8_u32_f4(wb.y, x4[xb + 5])
-            + dot_fp8_u32_f4(wb.z, x4[xb + 6])
-            + dot_fp8_u32_f4(wb.w, x4[xb + 7]);
+    float s = dot_fp8_u32_f4(wa.x, x4[xb + 0], s_fp8)
+            + dot_fp8_u32_f4(wa.y, x4[xb + 1], s_fp8)
+            + dot_fp8_u32_f4(wa.z, x4[xb + 2], s_fp8)
+            + dot_fp8_u32_f4(wa.w, x4[xb + 3], s_fp8)
+            + dot_fp8_u32_f4(wb.x, x4[xb + 4], s_fp8)
+            + dot_fp8_u32_f4(wb.y, x4[xb + 5], s_fp8)
+            + dot_fp8_u32_f4(wb.z, x4[xb + 6], s_fp8)
+            + dot_fp8_u32_f4(wb.w, x4[xb + 7], s_fp8);
     float acc = e8m0_to_f32(sr[hl]) * s;
     for (int off = 8; off; off >>= 1) acc += __shfl_xor(acc, off, 16);
     if (hl == 0) {
@@ -1372,6 +1384,10 @@ static __global__ void hy41_gemv_mxfp8_m_k512(
     const uint8_t *__restrict__ S,
     float *__restrict__ Y,
     int N, bool add_out, int K_stride = 0) {
+    __shared__ float s_fp8[256];
+    s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
+    s_fp8[threadIdx.x + 128] = kFp8Lut[threadIdx.x + 128];
+    __syncthreads();
     const int hw = threadIdx.x >> 4;
     const int hl = threadIdx.x & 15;
     const int n = blockIdx.x * 8 + hw;
@@ -1388,11 +1404,11 @@ static __global__ void hy41_gemv_mxfp8_m_k512(
     float s[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) s[m] = 0.0f;
-#pragma unroll
+#pragma nounroll
     for (int g = 0; g < 8; ++g) {
         const uint32_t w = words[g];
-        const float f0 = kFp8Lut[w & 0xFFu], f1 = kFp8Lut[(w >> 8) & 0xFFu],
-                    f2 = kFp8Lut[(w >> 16) & 0xFFu], f3 = kFp8Lut[(w >> 24) & 0xFFu];
+        const float f0 = s_fp8[w & 0xFFu], f1 = s_fp8[(w >> 8) & 0xFFu],
+                    f2 = s_fp8[(w >> 16) & 0xFFu], f3 = s_fp8[(w >> 24) & 0xFFu];
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const float4 xv = x4[size_t(m) * 128 + xb + g];
@@ -1410,7 +1426,7 @@ static __global__ void hy41_gemv_mxfp8_m_k512(
     }
 }
 
-// Fused MXFP8 gate + up + SwiGLU GEMV for DFly MLP (M=1..8): 1x X read, -2 launches/layer!
+// Fused MXFP8 gate + up + SwiGLU GEMV for DFly MLP (M=1..8): 1x X read, 1 KB LDS LUT, -2 launches/layer!
 template <int M>
 static __global__ void hy41_gemv_mxfp8_swiglu_m(
     const float *__restrict__ X,
@@ -1418,6 +1434,10 @@ static __global__ void hy41_gemv_mxfp8_swiglu_m(
     const uint8_t *__restrict__ Wu, const uint8_t *__restrict__ Su,
     float *__restrict__ Y,
     int N, int K) {
+    __shared__ float s_fp8[256];
+    s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
+    s_fp8[threadIdx.x + 128] = kFp8Lut[threadIdx.x + 128];
+    __syncthreads();
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
@@ -1445,10 +1465,10 @@ static __global__ void hy41_gemv_mxfp8_swiglu_m(
 #pragma unroll
         for (int g = 0; g < 8; ++g) {
             const uint32_t w1 = gw[g], w2 = uw[g];
-            const float g0 = kFp8Lut[w1 & 0xFFu], g1 = kFp8Lut[(w1 >> 8) & 0xFFu],
-                        g2 = kFp8Lut[(w1 >> 16) & 0xFFu], g3 = kFp8Lut[(w1 >> 24) & 0xFFu];
-            const float u0 = kFp8Lut[w2 & 0xFFu], u1 = kFp8Lut[(w2 >> 8) & 0xFFu],
-                        u2 = kFp8Lut[(w2 >> 16) & 0xFFu], u3 = kFp8Lut[(w2 >> 24) & 0xFFu];
+            const float g0 = s_fp8[w1 & 0xFFu], g1 = s_fp8[(w1 >> 8) & 0xFFu],
+                        g2 = s_fp8[(w1 >> 16) & 0xFFu], g3 = s_fp8[(w1 >> 24) & 0xFFu];
+            const float u0 = s_fp8[w2 & 0xFFu], u1 = s_fp8[(w2 >> 8) & 0xFFu],
+                        u2 = s_fp8[(w2 >> 16) & 0xFFu], u3 = s_fp8[(w2 >> 24) & 0xFFu];
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const float4 xv = x4[size_t(m) * k4 + xb + g];
@@ -3597,13 +3617,13 @@ static __global__ void hy41_moe_router(
 }
 
 // ---------------------------------------------------------------------------
-// Fast Constant-Cache Pair-LUT MXFP4 MoE Kernels (kFp4Pair[256]!)
+// Fast LDS Pair-LUT MXFP4 MoE Kernels (2 KB __shared__ s_fp4[256] -> ds_load_b64!)
 // ---------------------------------------------------------------------------
-static __device__ __forceinline__ float dot_fp4_u32_f8(uint32_t w, float4 xa, float4 xb) {
-    float2 p0 = kFp4Pair[w & 0xFFu];
-    float2 p1 = kFp4Pair[(w >> 8) & 0xFFu];
-    float2 p2 = kFp4Pair[(w >> 16) & 0xFFu];
-    float2 p3 = kFp4Pair[(w >> 24) & 0xFFu];
+static __device__ __forceinline__ float dot_fp4_u32_f8(uint32_t w, float4 xa, float4 xb, const float2 *__restrict__ lut) {
+    float2 p0 = lut[w & 0xFFu];
+    float2 p1 = lut[(w >> 8) & 0xFFu];
+    float2 p2 = lut[(w >> 16) & 0xFFu];
+    float2 p3 = lut[(w >> 24) & 0xFFu];
     float s = p0.x * xa.x;
     s = fmaf(p0.y, xa.y, s);
     s = fmaf(p1.x, xa.z, s);
@@ -3615,26 +3635,26 @@ static __device__ __forceinline__ float dot_fp4_u32_f8(uint32_t w, float4 xa, fl
     return s;
 }
 
-static __device__ __forceinline__ float dot_fp4_blk32(uint4 wb, const float4 *x4) {
-    return dot_fp4_u32_f8(wb.x, x4[0], x4[1])
-         + dot_fp4_u32_f8(wb.y, x4[2], x4[3])
-         + dot_fp4_u32_f8(wb.z, x4[4], x4[5])
-         + dot_fp4_u32_f8(wb.w, x4[6], x4[7]);
+static __device__ __forceinline__ float dot_fp4_blk32(uint4 wb, const float4 *x4, const float2 *__restrict__ lut) {
+    return dot_fp4_u32_f8(wb.x, x4[0], x4[1], lut)
+         + dot_fp4_u32_f8(wb.y, x4[2], x4[3], lut)
+         + dot_fp4_u32_f8(wb.z, x4[4], x4[5], lut)
+         + dot_fp4_u32_f8(wb.w, x4[6], x4[7], lut);
 }
 
 struct Fp4Dequant32 {
     float2 p[16];
 };
 
-static __device__ __forceinline__ Fp4Dequant32 dequant_fp4_blk32(uint4 wb) {
+static __device__ __forceinline__ Fp4Dequant32 dequant_fp4_blk32(uint4 wb, const float2 *__restrict__ lut) {
     Fp4Dequant32 q;
     const uint32_t u[4] = {wb.x, wb.y, wb.z, wb.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        q.p[i * 4 + 0] = kFp4Pair[u[i] & 0xFFu];
-        q.p[i * 4 + 1] = kFp4Pair[(u[i] >> 8) & 0xFFu];
-        q.p[i * 4 + 2] = kFp4Pair[(u[i] >> 16) & 0xFFu];
-        q.p[i * 4 + 3] = kFp4Pair[(u[i] >> 24) & 0xFFu];
+        q.p[i * 4 + 0] = lut[u[i] & 0xFFu];
+        q.p[i * 4 + 1] = lut[(u[i] >> 8) & 0xFFu];
+        q.p[i * 4 + 2] = lut[(u[i] >> 16) & 0xFFu];
+        q.p[i * 4 + 3] = lut[(u[i] >> 24) & 0xFFu];
     }
     return q;
 }
@@ -3978,6 +3998,10 @@ static __global__ void hy41_moe_mxfp4_gate_up_ver(
     float *__restrict__ h_mid,
     float swiglu_limit) {
     const int num_act = *e_num_active;
+    __shared__ float2 s_fp4[256];
+    s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
+    s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
+    __syncthreads();
     const int half_wave = threadIdx.x >> 4; // 0..7
     const int hl = threadIdx.x & 15;        // 0..15 (3 blocks each -> 48 exact!)
     const int d = blockIdx.x * 8 + half_wave;
@@ -4002,8 +4026,8 @@ static __global__ void hy41_moe_mxfp4_gate_up_ver(
 #pragma unroll
             for (int b = hl; b < 48; b += 16) {
                 const float4 *zb = z0 + (b << 3);
-                ag0 = fmaf(e8m0_to_f32(gs[b]), dot_fp4_blk32(gp[b], zb), ag0);
-                au0 = fmaf(e8m0_to_f32(us[b]), dot_fp4_blk32(up[b], zb), au0);
+                ag0 = fmaf(e8m0_to_f32(gs[b]), dot_fp4_blk32(gp[b], zb, s_fp4), ag0);
+                au0 = fmaf(e8m0_to_f32(us[b]), dot_fp4_blk32(up[b], zb, s_fp4), au0);
             }
             for (int off = 8; off; off >>= 1) {
                 ag0 += __shfl_xor(ag0, off, 16);
@@ -4025,13 +4049,13 @@ static __global__ void hy41_moe_mxfp4_gate_up_ver(
             for (int b = hl; b < 48; b += 16) {
                 // Keep only ONE Fp4Dequant32 (32 VGPRs) live at a time for higher CU occupancy!
                 {
-                    const Fp4Dequant32 gq = dequant_fp4_blk32(gp[b]);
+                    const Fp4Dequant32 gq = dequant_fp4_blk32(gp[b], s_fp4);
                     const float gsc = e8m0_to_f32(gs[b]);
                     ag0 = fmaf(gsc, dot_dequant_fp4_blk32(gq, z0 + (b << 3)), ag0);
                     ag1 = fmaf(gsc, dot_dequant_fp4_blk32(gq, z1 + (b << 3)), ag1);
                 }
                 {
-                    const Fp4Dequant32 uq = dequant_fp4_blk32(up[b]);
+                    const Fp4Dequant32 uq = dequant_fp4_blk32(up[b], s_fp4);
                     const float usc = e8m0_to_f32(us[b]);
                     au0 = fmaf(usc, dot_dequant_fp4_blk32(uq, z0 + (b << 3)), au0);
                     au1 = fmaf(usc, dot_dequant_fp4_blk32(uq, z1 + (b << 3)), au1);
@@ -4060,7 +4084,7 @@ static __global__ void hy41_moe_mxfp4_gate_up_ver(
 #pragma unroll
         for (int b = hl; b < 48; b += 16) {
             {
-                const Fp4Dequant32 gq = dequant_fp4_blk32(gp[b]);
+                const Fp4Dequant32 gq = dequant_fp4_blk32(gp[b], s_fp4);
                 const float gsc = e8m0_to_f32(gs[b]);
                 for (int c = 0; c < cnt; ++c) {
                     const float4 *zb = reinterpret_cast<const float4 *>(z + size_t(tok[c]) * 1536) + (b << 3);
@@ -4068,7 +4092,7 @@ static __global__ void hy41_moe_mxfp4_gate_up_ver(
                 }
             }
             {
-                const Fp4Dequant32 uq = dequant_fp4_blk32(up[b]);
+                const Fp4Dequant32 uq = dequant_fp4_blk32(up[b], s_fp4);
                 const float usc = e8m0_to_f32(us[b]);
                 for (int c = 0; c < cnt; ++c) {
                     const float4 *zb = reinterpret_cast<const float4 *>(z + size_t(tok[c]) * 1536) + (b << 3);
@@ -4104,6 +4128,10 @@ static __global__ void hy41_moe_mxfp4_down_ver(
     const uint8_t *__restrict__ dn_scale,
     float *__restrict__ slot_out) {
     const int num_act = *e_num_active;
+    __shared__ float2 s_fp4[256];
+    s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
+    s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
+    __syncthreads();
     const int half_wave = threadIdx.x >> 4; // 0..7
     const int hl = threadIdx.x & 15;        // 0..15
     const int d = blockIdx.x * 8 + half_wave;
@@ -4124,7 +4152,7 @@ static __global__ void hy41_moe_mxfp4_down_ver(
             float a0 = 0.0f;
 #pragma unroll
             for (int b = hl; b < 48; b += 16)
-                a0 = fmaf(e8m0_to_f32(ds[b]), dot_fp4_blk32(dp[b], h0 + (b << 3)), a0);
+                a0 = fmaf(e8m0_to_f32(ds[b]), dot_fp4_blk32(dp[b], h0 + (b << 3), s_fp4), a0);
             for (int off = 8; off; off >>= 1) a0 += __shfl_xor(a0, off, 16);
             if (hl == 0) slot_out[size_t(ts0) * 1536 + d] = a0 * top_w[ts0];
             continue;
@@ -4136,7 +4164,7 @@ static __global__ void hy41_moe_mxfp4_down_ver(
             float a0 = 0.0f, a1 = 0.0f;
 #pragma unroll
             for (int b = hl; b < 48; b += 16) {
-                const Fp4Dequant32 dq = dequant_fp4_blk32(dp[b]);
+                const Fp4Dequant32 dq = dequant_fp4_blk32(dp[b], s_fp4);
                 const float dsc = e8m0_to_f32(ds[b]);
                 a0 = fmaf(dsc, dot_dequant_fp4_blk32(dq, h0 + (b << 3)), a0);
                 a1 = fmaf(dsc, dot_dequant_fp4_blk32(dq, h1 + (b << 3)), a1);
@@ -4161,7 +4189,7 @@ static __global__ void hy41_moe_mxfp4_down_ver(
 
 #pragma unroll
         for (int b = hl; b < 48; b += 16) {
-            const Fp4Dequant32 dq = dequant_fp4_blk32(dp[b]);
+            const Fp4Dequant32 dq = dequant_fp4_blk32(dp[b], s_fp4);
             const float dsc = e8m0_to_f32(ds[b]);
             for (int c = 0; c < cnt; ++c) {
                 const float4 *hb = reinterpret_cast<const float4 *>(h_mid + size_t(ts[c]) * 1536) + (b << 3);
@@ -4187,6 +4215,10 @@ static __global__ void hy41_moe_mxfp4_gate_up_v4(
     const int t = blockIdx.z;
     const int e = top_idx[size_t(t) * 16 + slot];
     if (e < e_begin || e >= e_end) return;
+    __shared__ float2 s_fp4[256];
+    s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
+    s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
+    __syncthreads();
     const int le = e - e_begin;
     const int half_wave = threadIdx.x >> 4; // 0..7 -> 8 rows/block
     const int hl = threadIdx.x & 15;        // 0..15 -> 3x16=48 exact, 0 idle lanes!
@@ -4204,8 +4236,8 @@ static __global__ void hy41_moe_mxfp4_gate_up_v4(
 #pragma unroll
     for (int b = hl; b < 48; b += 16) {
         const float4 *zb = z4 + (b << 3);
-        ag = fmaf(e8m0_to_f32(gs[b]), dot_fp4_blk32(gp[b], zb), ag);
-        au = fmaf(e8m0_to_f32(us[b]), dot_fp4_blk32(up[b], zb), au);
+        ag = fmaf(e8m0_to_f32(gs[b]), dot_fp4_blk32(gp[b], zb, s_fp4), ag);
+        au = fmaf(e8m0_to_f32(us[b]), dot_fp4_blk32(up[b], zb, s_fp4), au);
     }
     for (int off = 8; off; off >>= 1) {
         ag += __shfl_xor(ag, off, 16);
@@ -4226,6 +4258,10 @@ static __global__ void hy41_moe_mxfp4_down_accum_v4(
     const uint8_t *__restrict__ dn_scale,
     float *__restrict__ zout,
     int e_begin, int e_end) {
+    __shared__ float2 s_fp4[256];
+    s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
+    s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
+    __syncthreads();
     const int half_wave = threadIdx.x >> 4;
     const int hl = threadIdx.x & 15;
     const int d = blockIdx.x * 8 + half_wave;
@@ -4243,7 +4279,7 @@ static __global__ void hy41_moe_mxfp4_down_accum_v4(
         float acc = 0.0f;
 #pragma unroll
         for (int b = hl; b < 48; b += 16) {
-            acc = fmaf(e8m0_to_f32(ds[b]), dot_fp4_blk32(dp[b], h4 + (b << 3)), acc);
+            acc = fmaf(e8m0_to_f32(ds[b]), dot_fp4_blk32(dp[b], h4 + (b << 3), s_fp4), acc);
         }
         total = fmaf(w, acc, total);
     }
@@ -4417,6 +4453,10 @@ static __global__ void hy41_gemv_mxfp4(
     const uint8_t *__restrict__ W_scale,
     float *__restrict__ Y,
     int N, int K, bool add_out) {
+    __shared__ float2 s_fp4[256];
+    s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
+    s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
+    __syncthreads();
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
@@ -4427,7 +4467,7 @@ static __global__ void hy41_gemv_mxfp4(
     const uint8_t *ws = W_scale + size_t(n) * nblk;
     float acc = 0.0f;
     for (int b = lane; b < nblk; b += 32) {
-        acc = fmaf(e8m0_to_f32(ws[b]), dot_fp4_blk32(wp[b], x4 + (b << 3)), acc);
+        acc = fmaf(e8m0_to_f32(ws[b]), dot_fp4_blk32(wp[b], x4 + (b << 3), s_fp4), acc);
     }
     for (int off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
     if (lane == 0) {
@@ -4436,12 +4476,16 @@ static __global__ void hy41_gemv_mxfp4(
     }
 }
 
-// Fused MXFP4 gate + up + SwiGLU GEMV for DFly LC (M=1): 1x X read, -2 launches/slot!
+// Fused MXFP4 gate + up + SwiGLU GEMV for DFly LC (M=1): 1x X read, 2 KB LDS LUT, -2 launches/slot!
 static __global__ void hy41_gemv_mxfp4_swiglu(
     const float *__restrict__ X,
     const uint8_t *__restrict__ Wg_p, const uint8_t *__restrict__ Wg_s,
     const uint8_t *__restrict__ Wu_p, const uint8_t *__restrict__ Wu_s,
     float *__restrict__ Y, int N, int K) {
+    __shared__ float2 s_fp4[256];
+    s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
+    s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
+    __syncthreads();
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
@@ -4455,8 +4499,8 @@ static __global__ void hy41_gemv_mxfp4_swiglu(
     float ag = 0.0f, au = 0.0f;
     for (int b = lane; b < nblk; b += 32) {
         const float4 *xb = x4 + (b << 3);
-        ag = fmaf(e8m0_to_f32(gs[b]), dot_fp4_blk32(gp[b], xb), ag);
-        au = fmaf(e8m0_to_f32(us[b]), dot_fp4_blk32(up[b], xb), au);
+        ag = fmaf(e8m0_to_f32(gs[b]), dot_fp4_blk32(gp[b], xb, s_fp4), ag);
+        au = fmaf(e8m0_to_f32(us[b]), dot_fp4_blk32(up[b], xb, s_fp4), au);
     }
     for (int off = 16; off; off >>= 1) {
         ag += __shfl_xor(ag, off, 32);
@@ -4475,6 +4519,10 @@ static __global__ void hy41_gemv_mxfp4_k128_add_argmax(
     int N, int vbeg,
     float *__restrict__ blk_val,
     int32_t *__restrict__ blk_idx) {
+    __shared__ float2 s_fp4[256];
+    s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
+    s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
+    __syncthreads();
     const int row_in_blk = threadIdx.x >> 2; // 0..31
     const int b = threadIdx.x & 3;           // 0..3 (K=128 = 4 blocks!)
     const int n = blockIdx.x * 32 + row_in_blk;
@@ -4483,7 +4531,7 @@ static __global__ void hy41_gemv_mxfp4_k128_add_argmax(
         const float4 *x4 = reinterpret_cast<const float4 *>(X);
         const uint4 wb = reinterpret_cast<const uint4 *>(W_packed + size_t(n) * 64)[b];
         const float sc = e8m0_to_f32(W_scale[size_t(n) * 4 + b]);
-        float acc = sc * dot_fp4_blk32(wb, x4 + (b << 3));
+        float acc = sc * dot_fp4_blk32(wb, x4 + (b << 3), s_fp4);
         acc += __shfl_xor(acc, 2, 32);
         acc += __shfl_xor(acc, 1, 32);
         if (b == 0) val = base_logits[n] + acc;
