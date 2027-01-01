@@ -83,7 +83,7 @@ int main(int argc, char **argv) try {
     }
 
     const auto t_load0 = Clock::now();
-    engine::hy41::Hy41Engine eng(model_dir, max_ctx);
+    engine::hy41::Hy41Engine eng(model_dir, max_ctx, max_concurrent);
     eng.set_kv_pool_limit_gb(cache_ram_gb);
     const double load_s = std::chrono::duration<double>(Clock::now() - t_load0).count();
     std::fprintf(serve_mode ? stderr : stdout, "loaded in %.2f s (max_ctx=%d)\n", load_s, max_ctx);
@@ -173,6 +173,7 @@ int main(int argc, char **argv) try {
                 double pp_tps = 0.0;
                 Clock::time_point t_tg0;
                 bool cancelled = false;
+                int vram_slot = -1; // >=0: resident in VRAM slice (0 ms swap); -1: host-spilled (long_mode)
                 engine::hy41::Hy41Engine::SlotKvState kv;
             };
 
@@ -257,16 +258,60 @@ int main(int argc, char **argv) try {
             std::vector<ActiveSlot> active;
             int64_t resident_id = -1;
             size_t rr_idx = 0;
+            bool long_mode = false;
+
+            auto pick_free_vram_slot = [&]() -> int {
+                for (int vs = 0; vs < eng.vram_slots(); ++vs) {
+                    bool used = false;
+                    for (const auto &s : active) if (s.vram_slot == vs) { used = true; break; }
+                    if (!used) return vs;
+                }
+                return -1;
+            };
 
             auto save_resident_if_any = [&]() {
                 if (resident_id < 0) return;
                 for (auto &s : active) {
                     if (s.id == resident_id) {
+                        if (s.vram_slot >= 0) eng.select_vram_slot(s.vram_slot);
                         eng.save_slot_state(s.kv);
                         break;
                     }
                 }
                 resident_id = -1;
+            };
+
+            auto enter_long_mode = [&](int64_t keep_id) {
+                if (long_mode) return;
+                for (auto &s : active) {
+                    if (s.vram_slot >= 0) {
+                        if (s.id != keep_id || s.vram_slot != 0) {
+                            eng.select_vram_slot(s.vram_slot);
+                            eng.save_slot_state(s.kv);
+                            s.vram_slot = -1;
+                            if (resident_id == s.id && s.id != keep_id) resident_id = -1;
+                        }
+                    }
+                }
+                for (int vs = 1; vs < eng.vram_slots(); ++vs) eng.invalidate_vram_slot(vs);
+                eng.select_vram_slot(0);
+                if (keep_id >= 0) {
+                    for (auto &s : active) {
+                        if (s.id == keep_id) {
+                            if (s.vram_slot != 0) eng.restore_slot_state(s.kv);
+                            s.vram_slot = -1;
+                            resident_id = s.id;
+                            break;
+                        }
+                    }
+                }
+                long_mode = true;
+            };
+
+            auto maybe_exit_long_mode = [&]() {
+                if (!long_mode || !active.empty()) return;
+                long_mode = false;
+                for (int vs = 1; vs < eng.vram_slots(); ++vs) eng.invalidate_vram_slot(vs);
             };
 
             while (true) {
@@ -310,8 +355,21 @@ int main(int argc, char **argv) try {
                     int cached = 0;
                     int32_t first_tok = -1;
                     uint64_t sig = 0;
+                    int assigned_vs = -1;
                     try {
-                        save_resident_if_any();
+                        if (n_p + 1 > eng.slice_cap() && !long_mode) enter_long_mode(-1);
+                        if (!long_mode) {
+                            assigned_vs = pick_free_vram_slot();
+                            if (assigned_vs >= 0) {
+                                eng.select_vram_slot(assigned_vs);
+                            } else {
+                                save_resident_if_any();
+                                eng.select_vram_slot(0);
+                            }
+                        } else {
+                            save_resident_if_any();
+                            eng.select_vram_slot(0);
+                        }
                         eng.set_sampling(qr.sp);
                         if (qr.imgs.empty()) {
                             cached = eng.reuse_prefix(qr.ids.data(), n_p);
@@ -339,6 +397,8 @@ int main(int argc, char **argv) try {
                         std::printf("ERR %lld %s\n", (long long)qr.id, e.what());
                         std::fflush(stdout);
                         if (std::strstr(e.what(), "illegal memory access") || std::strstr(e.what(), "launch failure")) std::_Exit(1);
+                        if (assigned_vs >= 0) eng.invalidate_vram_slot(assigned_vs);
+                        resident_id = -1;
                         continue;
                     }
                     const double pp_s = std::chrono::duration<double>(Clock::now() - t_pp0).count();
@@ -367,11 +427,12 @@ int main(int argc, char **argv) try {
                         slot.img_sig = sig;
                         slot.pp_tps = pp_tps;
                         slot.t_tg0 = Clock::now();
+                        slot.vram_slot = assigned_vs;
                         active.push_back(std::move(slot));
                         resident_id = qr.id;
                     }
                 }
-                if (active.empty()) continue;
+                if (active.empty()) { maybe_exit_long_mode(); continue; }
 
                 // Keep running the just-admitted resident slot first instead of immediately swapping it out!
                 if (!incoming.empty() && resident_id >= 0) {
@@ -389,19 +450,28 @@ int main(int argc, char **argv) try {
                     std::fflush(stdout);
                     if (resident_id == slot.id) resident_id = -1;
                     active.erase(active.begin() + ptrdiff_t(rr_idx));
+                    maybe_exit_long_mode();
                     continue;
                 }
                 bool hit_stop = false;
                 try {
-                    if (resident_id != slot.id) {
+                    if (slot.vram_slot >= 0) {
+                        eng.select_vram_slot(slot.vram_slot);
+                        resident_id = slot.id;
+                        if (!long_mode && eng.pos() + std::max(1, slot.eff_k + 1) > eng.slice_cap()) {
+                            enter_long_mode(slot.id);
+                        }
+                    } else if (resident_id != slot.id) {
                         save_resident_if_any();
+                        eng.select_vram_slot(0);
                         eng.restore_slot_state(slot.kv);
                         resident_id = slot.id;
                     }
 
-                    // Single active slot: 1 step/iter (zero swap!). Multi-slot: adaptive quantum (8/12/16) vs ctx len.
+                    // Resident VRAM slice or single slot: quantum=1 (0.01 ms swap, zero jitter!).
+                    // Host-spilled long_mode fallback: adaptive quantum (8/12/16) vs ctx len.
                     const int pos_cur = eng.pos();
-                    const int quantum = (active.size() == 1) ? 1
+                    const int quantum = (active.size() == 1 || slot.vram_slot >= 0) ? 1
                         : (slot.eff_k > 0 ? (pos_cur >= 24576 ? 16 : (pos_cur >= 8192 ? 12 : 8)) : 24);
                     for (int q = 0; q < quantum && !hit_stop && !slot.cancelled && slot.emitted < slot.limit; ++q) {
                         if (slot.eff_k > 0 && eng.has_dfly() && eng.pos() + slot.eff_k + 1 <= max_ctx) {
@@ -436,7 +506,9 @@ int main(int argc, char **argv) try {
                     std::fflush(stdout);
                     if (std::strstr(e.what(), "illegal memory access") || std::strstr(e.what(), "launch failure")) std::_Exit(1);
                     if (resident_id == slot.id) resident_id = -1;
+                    if (slot.vram_slot >= 0) eng.invalidate_vram_slot(slot.vram_slot);
                     active.erase(active.begin() + ptrdiff_t(rr_idx));
+                    maybe_exit_long_mode();
                     continue;
                 }
 
@@ -454,6 +526,7 @@ int main(int argc, char **argv) try {
                     std::fflush(stdout);
                     resident_id = -1;
                     active.erase(active.begin() + ptrdiff_t(rr_idx));
+                    maybe_exit_long_mode();
                 } else {
                     if (active.size() > 1) {
                         rr_idx = (rr_idx + 1) % active.size();

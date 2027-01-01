@@ -1678,7 +1678,13 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
     int cache_cap, bool is_swa, float rms_eps,
     const int32_t *__restrict__ d_rope_delta = nullptr,
     const int32_t *__restrict__ d_pos3 = nullptr,
-    int T_pos3 = 0) {
+    int T_pos3 = 0,
+    const int32_t *__restrict__ d_kv_base = nullptr) {
+    if (d_kv_base) {
+        const size_t kb = size_t(*d_kv_base);
+        kv_cache += kb * 576;
+        kv_scales += kb * 2;
+    }
     const int t = blockIdx.x, tid = threadIdx.x;
     const float *src = kva + size_t(t) * 576;
     const int pos = (*d_pos) + t;
@@ -2188,7 +2194,15 @@ static __global__ void hy41_idx_update_pools(
     float *__restrict__ ig_ring,         // [16, 128] F32
     _Float16 *__restrict__ pool_k,       // [max_ctx/4, 128] FP16
     const int32_t *__restrict__ d_pos,
-    int T, float rms_eps) {
+    int T, float rms_eps,
+    const int32_t *__restrict__ d_mla_base = nullptr,
+    const int32_t *__restrict__ d_slot_idx = nullptr) {
+    if (d_mla_base) pool_k += size_t((*d_mla_base) >> 2) * 128;
+    if (d_slot_idx) {
+        const size_t roff = size_t(*d_slot_idx) * 16 * 128;
+        iv_ring += roff;
+        ig_ring += roff;
+    }
     const int d = threadIdx.x; // 0..127
     __shared__ float s_ik[128];
     __shared__ float s_pool[128];
@@ -2267,7 +2281,9 @@ static __global__ void hy41_idx_score_pools(
     const float *__restrict__ hw,      // [T, 16]
     const _Float16 *__restrict__ pk,   // [max_ctx/4, 128]
     float *__restrict__ scores,        // [T, max_pools]
-    int max_pools, const int32_t *__restrict__ d_pos, int T) {
+    int max_pools, const int32_t *__restrict__ d_pos, int T,
+    const int32_t *__restrict__ d_mla_base = nullptr) {
+    if (d_mla_base) pk += size_t((*d_mla_base) >> 2) * 128;
     const int pos0 = *d_pos;
     const int max_grp = (pos0 + T - 1) >> 2;
     if (max_grp <= 511) return; // dense exact below 2048!
@@ -2303,7 +2319,9 @@ static __global__ void hy41_idx_score_pools_wmma(
     const float *__restrict__ hw,      // [cc, 16]
     const _Float16 *__restrict__ pk,   // [max_ctx/4, 128]
     float *__restrict__ scores,        // [cc, max_pools]
-    int cc, int active_pools, int max_pools, const int32_t *__restrict__ d_pos) {
+    int cc, int active_pools, int max_pools, const int32_t *__restrict__ d_pos,
+    const int32_t *__restrict__ d_mla_base = nullptr) {
+    if (d_mla_base) pk += size_t((*d_mla_base) >> 2) * 128;
     const int t0 = blockIdx.y * 16;
     if (t0 >= cc) return;
     const int pos0 = *d_pos;
@@ -2701,7 +2719,13 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
     float *__restrict__ part_l,
     int local_NH, const int32_t *__restrict__ d_pos, int cache_cap, bool is_swa, int window,
     const int32_t *__restrict__ top_g = nullptr,
-    bool shared_top_g = false) {
+    bool shared_top_g = false,
+    const int32_t *__restrict__ d_kv_base = nullptr) {
+    if (d_kv_base) {
+        const size_t kb = size_t(*d_kv_base);
+        kv += kb * 576;
+        kv_scales += kb * 2;
+    }
     const int sp = blockIdx.x;
     const int h_base = blockIdx.y * 16;
     const int t = blockIdx.z;
@@ -2917,7 +2941,13 @@ static __global__ void hy41_mla_attn_fp8_split(
     float *__restrict__ part_l,
     int local_NH, const int32_t *__restrict__ d_pos, int cache_cap, bool is_swa, int window,
     const int32_t *__restrict__ top_g = nullptr,
-    bool shared_top_g = false) {
+    bool shared_top_g = false,
+    const int32_t *__restrict__ d_kv_base = nullptr) {
+    if (d_kv_base) {
+        const size_t kb = size_t(*d_kv_base);
+        kv += kb * 576;
+        kv_scales += kb * 2;
+    }
     const int sp = blockIdx.x, h = blockIdx.y, t = blockIdx.z, lane = threadIdx.x;
     if (h >= local_NH) return;
     const int pos = (*d_pos) + t;
