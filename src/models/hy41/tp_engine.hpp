@@ -198,7 +198,7 @@ public:
     static constexpr int kMaxTile = 1024;
     static constexpr int kSwaWindow = 512;
     static constexpr int kSwaCacheCap = kSwaWindow + kMaxTile; // 1536: disjoint slots for full window + full prefill tile!
-    static constexpr int kSwaCkptStep = 4096;                  // periodic 8.5 MiB SWA checkpoints for cross-chat >4K reuse
+    static constexpr int kSwaCkptStep = 2048;                  // periodic 8.5 MiB SWA checkpoints for cross-chat >=2K reuse
     static constexpr float kRmsEps = 1e-5f;
     static constexpr float kHcEps = 1e-6f;
     static constexpr float kHcMag = 2.0f;
