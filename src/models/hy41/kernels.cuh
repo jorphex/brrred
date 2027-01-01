@@ -915,11 +915,12 @@ static __global__ void hy41_engram_apply_remote_f32(
 // ---------------------------------------------------------------------------
 // Fast BF16 GEMV (M=1) + RDNA4 WMMA BF16 Prefill GEMM (M>=16)
 // ---------------------------------------------------------------------------
+template <typename OutT = float>
 static __global__ void hy41_gemv_bf16(
     const float *__restrict__ X,
     const uint16_t *__restrict__ W,
     const uint16_t *__restrict__ bias,
-    float *__restrict__ Y,
+    OutT *__restrict__ Y,
     int N, int K, bool add_out,
     const int32_t *__restrict__ d_pos_gate = nullptr,
     int min_pos = 0) {
@@ -949,19 +950,19 @@ static __global__ void hy41_gemv_bf16(
     for (int off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
     if (lane == 0) {
         if (bias) acc += bf16_to_f32(bias[n]);
-        if (add_out) Y[n] += acc;
-        else Y[n] = acc;
+        if (add_out) Y[n] = OutT(float(Y[n]) + acc);
+        else Y[n] = OutT(acc);
     }
 }
 
 // High-occupancy batched BF16 GEMV for small M (T=2..8):
 // 4 rows/block (full 64-CU saturation even at N=512!), zero LDS, zero syncthreads, 1x W read for all M tokens!
-template <int M>
+template <int M, typename OutT = float>
 static __global__ void hy41_gemv_bf16_m(
     const float *__restrict__ X,
     const uint16_t *__restrict__ W,
     const uint16_t *__restrict__ bias,
-    float *__restrict__ Y,
+    OutT *__restrict__ Y,
     int N, int K, bool add_out,
     const int32_t *__restrict__ d_pos_gate = nullptr,
     int min_pos = 0) {
@@ -1001,8 +1002,8 @@ static __global__ void hy41_gemv_bf16_m(
         for (int off = 16; off; off >>= 1) a += __shfl_xor(a, off, 32);
         if (lane == 0) {
             if (bias) a += bf16_to_f32(bias[n]);
-            if (add_out) Y[size_t(m) * N + n] += a;
-            else Y[size_t(m) * N + n] = a;
+            if (add_out) Y[size_t(m) * N + n] = OutT(float(Y[size_t(m) * N + n]) + a);
+            else Y[size_t(m) * N + n] = OutT(a);
         }
     }
 }
@@ -1237,11 +1238,12 @@ static __device__ __forceinline__ float dot_fp8_u32_f4(uint32_t w, float4 x, con
     return s;
 }
 
+template <typename OutT = float>
 static __global__ void hy41_gemv_mxfp8(
     const float *__restrict__ X,
     const uint8_t *__restrict__ W,
     const uint8_t *__restrict__ S,
-    float *__restrict__ Y,
+    OutT *__restrict__ Y,
     int N, int K, bool add_out, int K_stride = 0) {
     __shared__ float s_fp8[256];
     s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
@@ -1274,19 +1276,19 @@ static __global__ void hy41_gemv_mxfp8(
     }
     for (int off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
     if (lane == 0) {
-        if (add_out) Y[n] += acc;
-        else Y[n] = acc;
+        if (add_out) Y[n] = OutT(float(Y[n]) + acc);
+        else Y[n] = OutT(acc);
     }
 }
 
 // High-occupancy batched MXFP8 GEMV for small M (DFly B=7 & Verify T=8):
 // 4 rows/block, 1 KB LDS FP8 LUT (ds_load_b32, zero VMEM LUT traffic), 1x W for all M tokens!
-template <int M>
+template <int M, typename OutT = float>
 static __global__ void hy41_gemv_mxfp8_m(
     const float *__restrict__ X,
     const uint8_t *__restrict__ W,
     const uint8_t *__restrict__ S,
-    float *__restrict__ Y,
+    OutT *__restrict__ Y,
     int N, int K, bool add_out, int K_stride = 0) {
     __shared__ float s_fp8[256];
     s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
@@ -1333,8 +1335,8 @@ static __global__ void hy41_gemv_mxfp8_m(
         float a = acc[m];
         for (int off = 16; off; off >>= 1) a += __shfl_xor(a, off, 32);
         if (lane == 0) {
-            if (add_out) Y[size_t(m) * N + n] += a;
-            else Y[size_t(m) * N + n] = a;
+            if (add_out) Y[size_t(m) * N + n] = OutT(float(Y[size_t(m) * N + n]) + a);
+            else Y[size_t(m) * N + n] = OutT(a);
         }
     }
 }
@@ -4290,17 +4292,6 @@ static __global__ void hy41_moe_mxfp4_down_accum_v4(
 // ---------------------------------------------------------------------------
 // Vectorized Half8 (16-byte!) Direct P2P BAR All-Reduce (6x faster over PCIe!)
 // ---------------------------------------------------------------------------
-static __global__ void hy41_f32_to_f16(const float *__restrict__ src, _Float16 *__restrict__ dst, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    const int n8 = n >> 3;
-    if (i < n8) {
-        Float8 v;
-        __builtin_memcpy(&v, src + i * 8, sizeof(Float8));
-        Half8 h = __builtin_convertvector(v, Half8);
-        __builtin_memcpy(dst + i * 8, &h, sizeof(Half8));
-    }
-}
-
 static __global__ void hy41_pack2_f16(
     const float *__restrict__ s0, int n0,
     const float *__restrict__ s1, int n1,

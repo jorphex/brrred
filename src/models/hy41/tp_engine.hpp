@@ -579,6 +579,12 @@ public:
     };
     struct VerifyEngramIO {
         uint32_t ready[4];
+        int32_t dfly_pos;
+        uint32_t dfly_bar_base;
+        int32_t dfly_bids[kDflyBlock];
+        int32_t ver_pos;
+        uint32_t ver_bar_base;
+        int32_t ver_tok_ids[kDflyBlock];
         uint16_t raw[4 * kDflyBlock * 16 * 96];
         uint8_t val[4 * kDflyBlock];
     };
@@ -628,7 +634,7 @@ public:
     bool can_use_gpu_topk() const {
         return sampling_.temperature > 0.0f && sampling_.top_k > 0 && sampling_.top_k <= kTopMaxK &&
                sampling_.presence_penalty == 0.0f && sampling_.frequency_penalty == 0.0f &&
-               sampling_.repetition_penalty == 1.0f;
+               sampling_.repetition_penalty == 1.0f && sampling_.n_logprobs == 0;
     }
 
     void copy_logits_to_host(int rows) {
@@ -997,6 +1003,30 @@ public:
         }
     }
 
+    static void launch_bf16_f16(hipStream_t st, const float *X, const uint16_t *W, const uint16_t *bias,
+                                _Float16 *Y, int M, int N, int K) {
+        if (M == 1)      hy41_gemv_bf16<_Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, false);
+        else if (M == 2) hy41_gemv_bf16_m<2, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, false);
+        else if (M == 3) hy41_gemv_bf16_m<3, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, false);
+        else if (M == 4) hy41_gemv_bf16_m<4, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, false);
+        else if (M == 5) hy41_gemv_bf16_m<5, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, false);
+        else if (M == 6) hy41_gemv_bf16_m<6, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, false);
+        else if (M == 7) hy41_gemv_bf16_m<7, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, false);
+        else             hy41_gemv_bf16_m<8, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, false);
+    }
+
+    static void launch_mxfp8_f16(hipStream_t st, const float *X, const uint8_t *W, const uint8_t *S,
+                                 _Float16 *Y, int M, int N, int K, int K_stride = 0) {
+        if (M == 1)      hy41_gemv_mxfp8<_Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+        else if (M == 2) hy41_gemv_mxfp8_m<2, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+        else if (M == 3) hy41_gemv_mxfp8_m<3, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+        else if (M == 4) hy41_gemv_mxfp8_m<4, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+        else if (M == 5) hy41_gemv_mxfp8_m<5, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+        else if (M == 6) hy41_gemv_mxfp8_m<6, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+        else if (M == 7) hy41_gemv_mxfp8_m<7, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+        else             hy41_gemv_mxfp8_m<8, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+    }
+
     static void launch_mxfp8(hipStream_t st, const float *X, const uint8_t *W, const uint8_t *S,
                              float *Y, int M, int N, int K, bool add_out, int K_stride = 0) {
         if (K == 512 && M <= 8) {
@@ -1046,14 +1076,17 @@ public:
         auto &rk = ranks_[r];
         auto st = rk.stream;
         uint32_t k = 0;
-        const int32_t *pos_p    = batched ? rk.d_bt_pos.data()        : rk.d_pos.data();
+        const bool use_coherent_ver = (!batched && T >= 2);
+        const int32_t *pos_p    = batched ? rk.d_bt_pos.data()        : (use_coherent_ver ? &h_ver_eng_.data()->ver_pos : rk.d_pos.data());
+        const uint32_t *bar_p   = use_coherent_ver ? &h_ver_eng_.data()->ver_bar_base : rk.d_bar_base.data();
+        const int32_t *tok_p    = use_coherent_ver ? h_ver_eng_.data()->ver_tok_ids   : rk.d_tok_ids.data();
         const int32_t *rdelta_p = batched ? rk.d_bt_rope_delta.data() : rk.d_rope_delta.data();
         const int32_t *mla_p    = batched ? rk.d_bt_mla_base.data()   : rk.d_mla_base.data();
         const int32_t *swa_p    = batched ? rk.d_bt_swa_base.data()   : rk.d_swa_base.data();
         const int32_t *slot_p   = batched ? rk.d_bt_slot_idx.data()   : rk.d_slot_idx.data();
 
         // 1. Direct portable pinned embed_w lookup on all 3 GPUs (eliminates 1 P2P barrier + 768 KB peer copy!)
-        hy41_embed_init<<<dim3(T, 12), 256, 0, st>>>(ranks_[0].embed_w.data(), rk.d_tok_ids.data(), rk.x.data(), T);
+        hy41_embed_init<<<dim3(T, 12), 256, 0, st>>>(ranks_[0].embed_w.data(), tok_p, rk.x.data(), T);
 
         // 2. 42 Layers
         for (int il = 0; il < kLayers; ++il) {
@@ -1074,7 +1107,7 @@ public:
                         rk.x.data(), rk.eng_kv.data(), eg.norm_k.data(), eg.norm_q.data(),
                         eg.hc_scales.data(), eg.pre_gamma.data(), val, nullptr, r0_g, r0_bv);
                 }
-                hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
+                hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, bar_p, ++k);
                 if (r != 0) {
                     // Bit-exact FP32 base_v + gates read over BAR (4x less P2P traffic than 12288-float x!).
                     hy41_engram_apply_remote_f32<<<dim3(T, 12), 256, 0, st>>>(
@@ -1113,9 +1146,9 @@ public:
                     rk.idx_ikp.data(), L.idx_tkn_w.data(), L.idx_kv_w.data(), L.idx_kg_w.data(),
                     L.idx_ape.data(), L.idx_kn_w.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
                     L.idx_pool_k.data(), pos_p, T, kRmsEps, mla_p, slot_p, batched);
-                launch_bf16(st, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false, batched ? nullptr : rk.d_pos.data(), 2048);
+                launch_bf16(st, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false, batched ? nullptr : pos_p, 2048);
                 hy41_idx_q_rope<<<dim3(T, 16), 32, 0, st>>>(rk.idx_iq.data(), pos_p, rdelta_p, nullptr, 0, batched);
-                launch_bf16(st, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false, batched ? nullptr : rk.d_pos.data(), 2048);
+                launch_bf16(st, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false, batched ? nullptr : pos_p, 2048);
                 if (T == 1) {
                     hy41_idx_score_pools<<<std::min((max_pools + 3) / 4, 256), 128, 0, st>>>(
                         rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, pos_p, T, mla_p);
@@ -1171,15 +1204,15 @@ public:
                 hy41_mla_v_gate_wmma<<<dim3(256 / 64, (T + 15) / 16, NH), 128, 0, st>>>(
                     rk.lat_out.data(), L.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), T, NH);
             }
+            // Direct _Float16 output into p2p_buf[0] (eliminates 42 f32_to_f16 launches + FP32 o_part round-trips!)
             if (L.attn_bf16) {
-                launch_bf16(st, rk.attn_out.data(), L.o_bf16.data(), nullptr, rk.o_part.data(), T, kHidden, QD, false);
+                launch_bf16_f16(st, rk.attn_out.data(), L.o_bf16.data(), nullptr, rk.p2p_buf[0].data(), T, kHidden, QD);
             } else {
-                launch_mxfp8(st, rk.attn_out.data(), L.o_w.data(), L.o_s.data(), rk.o_part.data(), T, kHidden, QD, false);
+                launch_mxfp8_f16(st, rk.attn_out.data(), L.o_w.data(), L.o_s.data(), rk.p2p_buf[0].data(), T, kHidden, QD);
             }
 
-            // Attention P2P All-Reduce via p2p_buf[0] (fused sum3 + rms_norm + hc_post!)
-            hy41_f32_to_f16<<<(((T * kHidden) >> 3) + 255) / 256, 256, 0, st>>>(rk.o_part.data(), rk.p2p_buf[0].data(), T * kHidden);
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
+            // Attention P2P All-Reduce via p2p_buf[0] (fused sum3 + bit-exact 256-thread rms_norm + hc_post!)
+            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, bar_p, ++k);
             hy41_p2p_sum3_f16_rms_hc_post<<<T, 256, 0, st>>>(
                 ranks_[0].p2p_buf[0].data(), ranks_[1].p2p_buf[0].data(), ranks_[2].p2p_buf[0].data(),
                 L.post_proj_ln.data(), rk.post.data(), rk.x.data(), kRmsEps);
@@ -1191,9 +1224,8 @@ public:
             hy41_hc_pre_apply<<<T, 256, 0, st>>>(rk.x.data(), rk.pre.data(), L.post_attn_ln.data(), rk.cur.data(), kRmsEps);
             if (il == 0) {
                 launch_bf16_swiglu(st, rk.cur.data(), L.d_gate_w.data(), L.d_up_w.data(), rk.mlp_g.data(), T, 4608, kHidden);
-                launch_bf16(st, rk.mlp_g.data(), L.d_down_w.data(), nullptr, rk.o_part.data(), T, kHidden, 4608, false);
-                hy41_f32_to_f16<<<(((T * kHidden) >> 3) + 255) / 256, 256, 0, st>>>(rk.o_part.data(), rk.p2p_buf[1].data(), T * kHidden);
-                hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
+                launch_bf16_f16(st, rk.mlp_g.data(), L.d_down_w.data(), nullptr, rk.p2p_buf[1].data(), T, kHidden, 4608);
+                hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, bar_p, ++k);
                 hy41_p2p_sum3_f16_rms_hc_post<<<T, 256, 0, st>>>(
                     ranks_[0].p2p_buf[1].data(), ranks_[1].p2p_buf[1].data(), ranks_[2].p2p_buf[1].data(),
                     L.post_fc2_ln.data(), rk.post.data(), rk.x.data(), kRmsEps);
@@ -1237,7 +1269,7 @@ public:
 
                 hy41_pack2_f16<<<(((T * 4608) >> 3) + 255) / 256, 256, 0, st>>>(
                     rk.zout_part.data(), T * 1536, rk.sh_part.data(), T * kHidden, rk.p2p_buf[1].data());
-                hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
+                hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, bar_p, ++k);
                 hy41_p2p_sum3_unpack2_f16<<<(((T * 4608) >> 3) + 255) / 256, 256, 0, st>>>(
                     ranks_[0].p2p_buf[1].data(), ranks_[1].p2p_buf[1].data(), ranks_[2].p2p_buf[1].data(),
                     rk.zout_sum.data(), T * 1536, rk.sub.data(), T * kHidden);
@@ -1252,7 +1284,7 @@ public:
             rk.final_norm.data(), rk.cur.data(), kRmsEps, kHcEps);
         launch_mxfp8(st, rk.cur.data(), rk.lm_head.data(), rk.lm_head_s.data(), rk.logits.data(), T, kVocabCount[r], kHidden, false);
         hy41_argmax_local<<<T, 256, 0, st>>>(rk.logits.data(), kVocabCount[r], kVocabBegin[r], rk.arg_val.data(), rk.arg_idx.data());
-        hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
+        hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, bar_p, ++k);
         if (r == 0) {
             hy41_verify_argmax3<<<1, 32, 0, st>>>(
                 ranks_[0].arg_val.data(), ranks_[0].arg_idx.data(),
@@ -1269,16 +1301,19 @@ public:
         auto st = rk.stream;
         uint32_t k = 0;
         const int B = K_draft; // sample_from_anchor = true!
+        const int32_t *d_pos = &h_ver_eng_.data()->dfly_pos;
+        const uint32_t *d_bar = &h_ver_eng_.data()->dfly_bar_base;
+        const int32_t *d_bids = h_ver_eng_.data()->dfly_bids;
 
         // 1. Embed [x_a, MASK x 6] + MTP Fuse012 on GPU 0 -> broadcast dfly_H[7, 3072]
         if (r == 0) {
-            hy41_dfly_embed_rows<<<dim3(B, 12), 256, 0, st>>>(rk.embed_w.data(), rk.dfly_bids.data(), rk.dfly_H.data(), B);
+            hy41_dfly_embed_rows<<<dim3(B, 12), 256, 0, st>>>(rk.embed_w.data(), d_bids, rk.dfly_H.data(), B);
             hy41_dfly_cat2_norm<<<1, 256, 0, st>>>(
                 rk.dfly_H.data(), rk.dfly_enorm.data(), rk.h_prev.data(), rk.dfly_hnorm.data(), rk.dfly_hcin.data(), kRmsEps);
             launch_bf16(st, rk.dfly_hcin.data(), rk.dfly_eh_w.data(), nullptr, rk.dfly_g.data(), 1, kHidden, 2 * kHidden, false);
             hy41_dfly_fuse012<<<12, 256, 0, st>>>(rk.dfly_H.data(), rk.dfly_g0.data(), rk.dfly_g1.data(), rk.dfly_g2.data(), rk.dfly_g.data(), B);
         }
-        hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
+        hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
         if (r != 0) {
             hy41_copy_f32_peer<<<((B * kHidden) / 4 + 255) / 256, 256, 0, st>>>(ranks_[0].dfly_H.data(), rk.dfly_H.data(), B * kHidden);
         }
@@ -1295,36 +1330,34 @@ public:
             hy41_rms_norm_bf16<<<B, 256, 0, st>>>(rk.qa.data(), DL.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
             launch_mxfp8(st, rk.qr.data(), DL.q_b_w.data(), DL.q_b_s.data(), rk.q.data(), B, QD, 1024, false);
             launch_mxfp8(st, rk.cur.data(), DL.gate_w.data(), DL.gate_s.data(), rk.attn_gate.data(), B, QD, kHidden, false);
-            hy41_q_rope_dpos<<<dim3(B, NH), 32, 0, st>>>(rk.q.data(), NH, rk.d_pos.data(), false, rk.d_rope_delta.data());
+            hy41_q_rope_dpos<<<dim3(B, NH), 32, 0, st>>>(rk.q.data(), NH, d_pos, false, rk.d_rope_delta.data());
             launch_bf16(st, rk.cur.data(), DL.kv_a_w.data(), nullptr, rk.kva.data(), B, 576, kHidden, false);
             hy41_kv_split_norm_rope_fp8<<<B, 256, 0, st>>>(
                 rk.kva.data(), DL.kv_a_ln.data(), TL.kv_cache.data(), TL.kv_scales.data(),
-                rk.d_pos.data(), TL.cache_cap, false, kRmsEps, rk.d_rope_delta.data(), nullptr, 0, rk.d_mla_base.data());
+                d_pos, TL.cache_cap, false, kRmsEps, rk.d_rope_delta.data(), nullptr, 0, rk.d_mla_base.data());
             hy41_mla_absorb_q_wmma<<<dim3(512 / 64, 1, NH), 128, 0, st>>>(rk.q.data(), DL.w_ukT.data(), rk.q_abs.data(), B, NH);
             hy41_mla_attn_fp8_split_wmma<<<dim3(16, (NH + 15) / 16, B), 128, 0, st>>>(
                 rk.q_abs.data(), rk.q.data(), TL.kv_cache.data(), TL.kv_scales.data(),
                 rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
-                NH, rk.d_pos.data(), TL.cache_cap, false, kSwaWindow,
+                NH, d_pos, TL.cache_cap, false, kSwaWindow,
                 rk.dfly_top_g.data() + size_t(d) * 511, true, rk.d_mla_base.data());
             hy41_mla_attn_combine<<<dim3(NH, B), 256, 0, st>>>(
                 rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
                 DL.sinks.data(), rk.lat_out.data(), NH, 16);
             hy41_mla_v_gate_wmma<<<dim3(256 / 64, 1, NH), 128, 0, st>>>(
                 rk.lat_out.data(), DL.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), B, NH);
-            launch_mxfp8(st, rk.attn_out.data(), DL.o_w.data(), DL.o_s.data(), rk.o_part.data(), B, kHidden, QD, false);
+            launch_mxfp8_f16(st, rk.attn_out.data(), DL.o_w.data(), DL.o_s.data(), rk.p2p_buf[0].data(), B, kHidden, QD);
 
-            hy41_f32_to_f16<<<(((B * kHidden) >> 3) + 255) / 256, 256, 0, st>>>(rk.o_part.data(), rk.p2p_buf[0].data(), B * kHidden);
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
+            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             hy41_p2p_sum3_f16_dfly_rms_resid_norm<<<B, 256, 0, st>>>(
                 ranks_[0].p2p_buf[0].data(), ranks_[1].p2p_buf[0].data(), ranks_[2].p2p_buf[0].data(),
                 DL.post_proj_ln.data(), DL.post_attn_ln.data(), rk.dfly_H.data(), rk.cur.data(), kRmsEps);
 
             // Dense SwiGLU MLP (3072 intermediate/GPU = 9216/3)
             launch_mxfp8_swiglu(st, rk.cur.data(), DL.mlp_g_w.data(), DL.mlp_g_s.data(), DL.mlp_u_w.data(), DL.mlp_u_s.data(), rk.mlp_g.data(), B, 3072, kHidden);
-            launch_mxfp8(st, rk.mlp_g.data(), DL.mlp_d_w.data(), DL.mlp_d_s.data(), rk.o_part.data(), B, kHidden, 3072, false);
+            launch_mxfp8_f16(st, rk.mlp_g.data(), DL.mlp_d_w.data(), DL.mlp_d_s.data(), rk.p2p_buf[1].data(), B, kHidden, 3072);
 
-            hy41_f32_to_f16<<<(((B * kHidden) >> 3) + 255) / 256, 256, 0, st>>>(rk.o_part.data(), rk.p2p_buf[1].data(), B * kHidden);
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
+            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             const uint16_t *next_ln = (d + 1 < kDflyLayers) ? rk.dfly_layers[d + 1].in_ln.data() : rk.dfly_final_norm.data();
             float *norm_dst = (d + 1 < kDflyLayers) ? rk.cur.data() : rk.dfly_Hf.data();
             hy41_p2p_sum3_f16_add_rms_norm<<<B, 256, 0, st>>>(
@@ -1338,15 +1371,16 @@ public:
         // 4. K_draft-slot Autoregressive Logit Correction Chain (TP=3 sharded across all 3 GPUs, fused embed+cat2_norm + SwiGLU + block-argmax!)
         const int lc_blks = (kVocabCount[r] + 31) / 32;
         for (int j = 0; j < K_draft; ++j) {
+            const int32_t *tok_in = (j == 0) ? d_bids : (rk.dfly_chain.data() + j);
             hy41_dfly_cat2_norm_embed<<<1, 256, 0, st>>>(
                 rk.dfly_Hf.data() + size_t(j) * kHidden, rk.dfly_lc_hnorm.data(),
-                ranks_[0].embed_w.data(), rk.dfly_chain.data() + j,
+                ranks_[0].embed_w.data(), tok_in,
                 rk.dfly_lc_enorm.data(), rk.dfly_hcin.data(), kRmsEps);
             hy41_gemv_mxfp4_swiglu<<<(kHidden / 3) / 4, 128, 0, st>>>(
                 rk.dfly_hcin.data(), rk.dfly_lc_g_p.data(), rk.dfly_lc_g_s.data(),
                 rk.dfly_lc_u_p.data(), rk.dfly_lc_u_s.data(), rk.dfly_g.data(), kHidden / 3, 2 * kHidden);
             hy41_gemv_mxfp4<<<128 / 4, 128, 0, st>>>(rk.dfly_g.data(), rk.dfly_lc_d_p.data(), rk.dfly_lc_d_s.data(), rk.dfly_lc_part.data(), 128, kHidden / 3, false);
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
+            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             hy41_dfly_sum3_scale_lc_conf<<<1, 256, 0, st>>>(
                 ranks_[0].dfly_lc_part.data(), ranks_[1].dfly_lc_part.data(), ranks_[2].dfly_lc_part.data(),
                 rk.dfly_lc.data(), rk.dfly_lc_slot_sc.data(),
@@ -1360,7 +1394,7 @@ public:
                 rk.dfly_lc.data(), rk.dfly_lc_o_p.data(), rk.dfly_lc_o_s.data(),
                 rk.dfly_base_logits.data() + size_t(j) * kVocabCount[r], kVocabCount[r], kVocabBegin[r], blk_v, blk_i);
             hy41_argmax_pairs<<<1, 256, 0, st>>>(blk_v, blk_i, lc_blks, rk.dfly_arg_val.data(), rk.dfly_arg_idx.data());
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
+            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             hy41_dfly_argmax3_write<<<1, 1, 0, st>>>(
                 ranks_[0].dfly_arg_val.data(), ranks_[0].dfly_arg_idx.data(),
                 ranks_[1].dfly_arg_val.data(), ranks_[1].dfly_arg_idx.data(),
@@ -1374,7 +1408,7 @@ public:
 
     void ensure_ver_eng_io() {
         if (!h_ver_eng_.host()) {
-            h_ver_eng_ = PinnedBuf<VerifyEngramIO>(0, 1, hipHostMallocMapped | hipHostMallocCoherent);
+            h_ver_eng_ = PinnedBuf<VerifyEngramIO>(0, 1, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocCoherent);
             for (int m = 0; m < 4; ++m) h_ver_eng_.host()->ready[m] = 1u;
         }
     }
@@ -2194,25 +2228,16 @@ public:
         ensure_spec_graphs(K_draft);
         const int a = pos_;
 
-        // Phase A: 1-shot HIP-graphed DFly 2.1 draft (B=K_draft + K_draft logit-correction + confidence slots)
+        // Phase A: 1-shot HIP-graphed DFly 2.1 draft (0 H2D hipMemcpyAsync via coherent mapped VerifyEngramIO!)
         const auto td0 = std::chrono::steady_clock::now();
         auto *io = ensure_step_io();
-        io->h_bids[0] = anchor_tok;
-        for (int i = 1; i < K_draft; ++i) io->h_bids[i] = kDflyMaskId;
-        io->anchor_tok = anchor_tok;
-        io->pos_a = a;
-        io->d_base = bar_seq_;
+        auto *ve = h_ver_eng_.host();
+        ve->dfly_bids[0] = anchor_tok;
+        for (int i = 1; i < K_draft; ++i) ve->dfly_bids[i] = kDflyMaskId;
+        ve->dfly_pos = a;
+        ve->dfly_bar_base = bar_seq_;
         bar_seq_ += dfly_bar_steps_;
-        for (int r = 0; r < 3; ++r) {
-            auto &rk = ranks_[r];
-            hip_check(hipSetDevice(r));
-            if (r == 0) {
-                hip_check(hipMemcpyAsync(rk.dfly_bids.data(), io->h_bids, size_t(K_draft) * 4, hipMemcpyHostToDevice, rk.stream));
-            }
-            hip_check(hipMemcpyAsync(rk.dfly_chain.data(), &io->anchor_tok, 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_pos.data(), &io->pos_a, 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &io->d_base, 4, hipMemcpyHostToDevice, rk.stream));
-        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
             hip_check(hipGraphLaunch(ranks_[r].dfly_exec, ranks_[r].stream));
@@ -2221,8 +2246,9 @@ public:
         history_.push_back(anchor_tok);
         engram_host_.fetch_all4_decode(history_.data(), a, io->h_eng_anchor, io->h_eng_anchor_val);
 
+        io->chain[0] = anchor_tok;
         hip_check(hipSetDevice(0));
-        hip_check(hipMemcpyAsync(io->chain, ranks_[0].dfly_chain.data(), size_t(K_draft + 1) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
+        hip_check(hipMemcpyAsync(io->chain + 1, ranks_[0].dfly_chain.data() + 1, size_t(K_draft) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
         hip_check(hipMemcpyAsync(io->conf, ranks_[0].dfly_conf.data(), size_t(K_draft) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
         hip_check(hipStreamSynchronize(ranks_[0].stream), "dfly_sync");
         draft_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
@@ -2237,10 +2263,9 @@ public:
         const int B_ver = K_use + 1;
         ensure_verify_graph(B_ver);
 
-        // Phase B: Overlapped 1-shot HIP-graphed T=B_ver Target Verify + per-module tail Engram NVMe fetch!
+        // Phase B: Overlapped 1-shot HIP-graphed T=B_ver Target Verify (0 H2D hipMemcpyAsync!) + per-module tail Engram NVMe fetch!
         const auto tv0 = std::chrono::steady_clock::now();
         for (int i = 1; i < B_ver; ++i) history_.push_back(io->chain[i]);
-        auto *ve = h_ver_eng_.host();
         for (int mod = 0; mod < 4; ++mod) {
             std::memcpy(ve->raw + size_t(mod) * B_ver * 16 * 96, io->h_eng_anchor + size_t(mod) * 16 * 96, 16 * 96 * 2);
             ve->val[mod * B_ver] = io->h_eng_anchor_val[mod];
@@ -2255,15 +2280,11 @@ public:
             }
         } eng_guard{ve->ready};
 
-        io->v_base = bar_seq_;
+        for (int i = 0; i < B_ver; ++i) ve->ver_tok_ids[i] = io->chain[i];
+        ve->ver_pos = a;
+        ve->ver_bar_base = bar_seq_;
         bar_seq_ += verify_bar_steps_[B_ver];
-        for (int r = 0; r < 3; ++r) {
-            auto &rk = ranks_[r];
-            hip_check(hipSetDevice(r));
-            hip_check(hipMemcpyAsync(rk.d_tok_ids.data(), io->chain, size_t(B_ver) * 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_pos.data(), &io->pos_a, 4, hipMemcpyHostToDevice, rk.stream));
-            hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &io->v_base, 4, hipMemcpyHostToDevice, rk.stream));
-        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
             hip_check(hipGraphLaunch(ranks_[r].verify_exec[B_ver], ranks_[r].stream));
@@ -2421,28 +2442,22 @@ public:
                 const int K_draft = std::max(4, std::min(kDflyK, req.eff_k));
                 ensure_spec_graphs(K_draft);
                 const auto td0 = std::chrono::steady_clock::now();
-                io->h_bids[0] = req.anchor_tok;
-                for (int i = 1; i < K_draft; ++i) io->h_bids[i] = kDflyMaskId;
-                io->anchor_tok = req.anchor_tok;
-                io->pos_a = pos_a[si];
-                io->d_base = bar_seq_;
+                auto *ve_b = h_ver_eng_.host();
+                ve_b->dfly_bids[0] = req.anchor_tok;
+                for (int i = 1; i < K_draft; ++i) ve_b->dfly_bids[i] = kDflyMaskId;
+                ve_b->dfly_pos = pos_a[si];
+                ve_b->dfly_bar_base = bar_seq_;
                 bar_seq_ += dfly_bar_steps_;
-                for (int r = 0; r < 3; ++r) {
-                    auto &rk = ranks_[r];
-                    hip_check(hipSetDevice(r));
-                    if (r == 0) hip_check(hipMemcpyAsync(rk.dfly_bids.data(), io->h_bids, size_t(K_draft) * 4, hipMemcpyHostToDevice, rk.stream));
-                    hip_check(hipMemcpyAsync(rk.dfly_chain.data(), &io->anchor_tok, 4, hipMemcpyHostToDevice, rk.stream));
-                    hip_check(hipMemcpyAsync(rk.d_pos.data(), &io->pos_a, 4, hipMemcpyHostToDevice, rk.stream));
-                    hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &io->d_base, 4, hipMemcpyHostToDevice, rk.stream));
-                }
+                __atomic_thread_fence(__ATOMIC_RELEASE);
                 for (int r = 0; r < 3; ++r) {
                     hip_check(hipSetDevice(r));
                     hip_check(hipGraphLaunch(ranks_[r].dfly_exec, ranks_[r].stream));
                 }
                 history_.push_back(req.anchor_tok);
                 engram_host_.fetch_all4_decode(history_.data(), pos_a[si], io->h_eng_anchor_s[si], io->h_eng_anchor_val_s[si]);
+                io->chain[0] = req.anchor_tok;
                 hip_check(hipSetDevice(0));
-                hip_check(hipMemcpyAsync(io->chain, ranks_[0].dfly_chain.data(), size_t(K_draft + 1) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
+                hip_check(hipMemcpyAsync(io->chain + 1, ranks_[0].dfly_chain.data() + 1, size_t(K_draft) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
                 hip_check(hipMemcpyAsync(io->conf, ranks_[0].dfly_conf.data(), size_t(K_draft) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
                 hip_check(hipStreamSynchronize(ranks_[0].stream), "dfly_batch_sync");
                 draft_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
