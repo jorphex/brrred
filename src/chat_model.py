@@ -164,7 +164,7 @@ def _nemo_tools(messages, tools):
 
 
 _NEMO_EFFORT = {
-    "none": "low", "off": "low", "minimal": "low", "low": "low",
+    "none": "low", "off": "low", "no_think": "low", "minimal": "low", "low": "low",
     "medium": "high", "high": "high",
     "xhigh": "max", "max": "max",
 }
@@ -297,7 +297,7 @@ class ChatModel:
         else:
             check(limit <= maximum, f"output limit must be 1 to {maximum}")
         swift = self.family == "swift"
-        sampling = _nemo_sampling(body) if lenient else _sampling(body, swift, extended=self.production)
+        sampling = None if hy41 else (_nemo_sampling(body) if lenient else _sampling(body, swift, extended=self.production))
         raw_images = [] if (self.family == "glimmer" and self.has_vision) else None
         vision_spans = ()
         if hy41:
@@ -323,13 +323,19 @@ class ChatModel:
         if lenient:
             effort = _NEMO_EFFORT.get(str(effort).lower(), "high")
         if hy41:
+            import math as _math
             hy41_ctx = self.hy41_context
-            continue_final = bool(body.get("continue_final_message", False))
+            continue_final = body.get("continue_final_message", False)
+            check(isinstance(continue_final, bool), "continue_final_message must be a boolean")
             json_schema = _response_schema(body) if self.production else None
             if json_schema is not None:
                 import json as _json
                 note = "Return only valid JSON matching this JSON Schema:\n" + _json.dumps(json_schema, separators=(",", ":"))
-                messages = [{"role": "system", "content": note}, *messages]
+                # Append to the last user message when possible to preserve leading system KV prefix reuse.
+                if messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), str):
+                    messages = [*messages[:-1], {**messages[-1], "content": messages[-1]["content"] + "\n\n" + note}]
+                else:
+                    messages = [{"role": "system", "content": note}, *messages]
             want_lp = body.get("logprobs", False) if self.production else False
             check(isinstance(want_lp, bool), "logprobs must be a boolean")
             top_lp = body.get("top_logprobs") if self.production else None
@@ -338,7 +344,7 @@ class ChatModel:
                 check(type(top_lp) is int and 0 <= top_lp <= 20, "top_logprobs must be 0 to 20")
             n_lp = (1 + (top_lp or 0)) if want_lp else 0
             tools = body.get("tools") if (use_tools and body.get("tool_choice") != "none") else None
-            no_think = effort in ("off", "low")
+            no_think = effort in ("off", "low", "no_think")
             ids = self.tokenizer.encode_chat(
                 messages, tools=tools,
                 reasoning_effort="no_think" if no_think else "high",
@@ -349,31 +355,64 @@ class ChatModel:
             if len(ids) < hy41_ctx and len(ids) + limit > hy41_ctx:
                 limit = hy41_ctx - len(ids)
             check(len(ids) + limit <= hy41_ctx, f"HY4.1 prompt plus output limit exceeds {hy41_ctx} tokens")
+
+            def _hy_float(key, default):
+                val = body.get(key)
+                if val is None:
+                    return default
+                check(type(val) in (int, float), f"{key} must be a number")
+                fval = float(val)
+                check(_math.isfinite(fval), f"{key} must be finite")
+                return fval
+
             # Forward full sampling + penalty params for HY4.1 (generation_config defaults: temp=0.9, top_p=1.0)
-            hy_temp = body.get("temperature")
-            hy_temp = 0.9 if hy_temp is None else float(hy_temp)
-            hy_top_p = body.get("top_p")
-            hy_top_p = 1.0 if hy_top_p is None else float(hy_top_p)
-            hy_top_k = body.get("top_k")
-            hy_top_k = 0 if (hy_top_k is None or int(hy_top_k) <= 0) else int(hy_top_k)
-            hy_min_p = float(body.get("min_p") or 0.0)
-            hy_pres = float(body.get("presence_penalty") or 0.0)
-            hy_freq = float(body.get("frequency_penalty") or 0.0)
-            hy_rep = body.get("repetition_penalty", body.get("repeat_penalty"))
-            hy_rep = 1.0 if hy_rep is None else float(hy_rep)
-            hy_seed = body.get("seed")
-            hy_seed = 0 if hy_seed is None else (int(hy_seed) & 0xFFFFFFFF)
+            hy_temp = _hy_float("temperature", 0.9)
+            check(hy_temp >= 0.0, "temperature must be >= 0")
+            hy_top_p = _hy_float("top_p", 1.0)
+            check(0.0 < hy_top_p <= 1.0, "top_p must be in (0, 1]")
+            raw_top_k = body.get("top_k")
+            if raw_top_k is None:
+                hy_top_k = 0
+            else:
+                check(type(raw_top_k) is int, "top_k must be an integer")
+                hy_top_k = 0 if raw_top_k <= 0 else raw_top_k
+            hy_min_p = _hy_float("min_p", 0.0)
+            check(0.0 <= hy_min_p <= 1.0, "min_p must be in [0, 1]")
+            hy_pres = _hy_float("presence_penalty", 0.0)
+            hy_freq = _hy_float("frequency_penalty", 0.0)
+            raw_rep = body.get("repetition_penalty")
+            if raw_rep is None:
+                raw_rep = body.get("repeat_penalty")
+            if raw_rep is None:
+                hy_rep = 1.0
+            else:
+                check(type(raw_rep) in (int, float), "repetition_penalty must be a number")
+                hy_rep = float(raw_rep)
+                check(_math.isfinite(hy_rep) and hy_rep > 0.0, "repetition_penalty must be finite and > 0")
+            raw_seed = body.get("seed")
+            has_seed = raw_seed is not None
+            if has_seed:
+                check(type(raw_seed) is int, "seed must be an integer")
+                hy_seed = int(raw_seed) & 0xFFFFFFFF
+            else:
+                hy_seed = 0
             row = {
                 "ids": ids, "limit": limit, "depth": 0 if n_lp else self.depth,
                 "temperature": hy_temp, "top_p": hy_top_p, "top_k": hy_top_k, "min_p": hy_min_p,
                 "presence_penalty": hy_pres, "frequency_penalty": hy_freq,
-                "repetition_penalty": hy_rep, "seed": hy_seed,
+                "repetition_penalty": hy_rep, "seed": hy_seed, "has_seed": has_seed,
             }
             if n_lp:
                 row["n_logprobs"] = n_lp
             if continue_final:
                 row["continue_final"] = True
-            return ChatRequest(ids, limit, row, not no_think, None,
+            last_is_asst = bool(messages) and messages[-1].get("role") == "assistant"
+            if continue_final:
+                last_c = messages[-1].get("content", "") if last_is_asst else ""
+                start_think = isinstance(last_c, str) and last_c.rfind("<think:opensource>") > last_c.rfind("</think:opensource>")
+            else:
+                start_think = (not no_think) and (not last_is_asst)
+            return ChatRequest(ids, limit, row, start_think, None,
                                stops, body.get("parallel_tool_calls", True), vision_spans)
         if swift:
             json_schema = _response_schema(body) if self.production else None

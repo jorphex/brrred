@@ -98,18 +98,28 @@ class _Hy41Resident:
     """Resident 3-GPU native HY4.1 Flash MXFP4 + DFly 2.1 subprocess (single-slot or multi-slot)."""
 
     def __init__(self, binary: Path, model_dir: Path, *, max_ctx: int = 262144, spec_k: int = 5,
-                 cache_ram_gb: int = 4, max_concurrent: int = 1):
+                 cache_ram_gb: int = 4, max_concurrent: int = 1, gpus: str | None = None):
         self.binary = binary
         self.model_dir = model_dir
         self.max_ctx = max_ctx
         self.spec_k = spec_k
         self.cache_ram_gb = cache_ram_gb or 4
         self.max_concurrent = max_concurrent
+        self.gpus = gpus
         self.lock = threading.Lock()
         self.stdin_lock = threading.Lock()
+        self._q_lock = threading.Lock()
         self.proc = None
         self.ready = False
         self.closed = False
+        self._monitor = None
+        self._gpu_env: dict[str, str] | None = None
+        if gpus:
+            from src.supervisor import ThermalMonitor, resolve_gpus, rocm_env
+            bdfs, visible, cards = resolve_gpus(gpus, 3)
+            self._gpu_env = rocm_env(bdfs, visible)
+            self._monitor = ThermalMonitor(cards)
+            self._monitor.start()
         self._last_cached = 0
         self._last_pp = 0.0
         self._last_tg = 0.0
@@ -118,16 +128,28 @@ class _Hy41Resident:
         self._queues: dict[int, queue.Queue] = {}
         self._demux: threading.Thread | None = None
 
+    def _check_thermal(self):
+        if self._monitor is not None:
+            self._monitor.check()
+
     def _ensure_started(self):
+        if self.closed:
+            raise RuntimeError("HY4.1 worker is closed")
+        self._check_thermal()
         if self.proc is not None and self.proc.poll() is None:
             return
+        self.ready = False
         env = os.environ.copy()
-        env.setdefault("ROCM_PATH", "/opt/rocm")
-        env["LD_LIBRARY_PATH"] = f"/opt/rocm/lib:{env.get('LD_LIBRARY_PATH', '')}"
-        env["HSA_ENABLE_SDMA"] = "1"
-        env["HSA_USE_SVM"] = "0"
-        env["GPU_MAX_HW_QUEUES"] = "1"
-        env["HSA_USERPTR_FOR_PAGED_MEM"] = "0"
+        if self._gpu_env is not None:
+            env.update(self._gpu_env)
+        else:
+            rocm = env.setdefault("ROCM_PATH", "/opt/rocm")
+            ld = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{rocm}/lib:{ld}" if ld else f"{rocm}/lib"
+            env["HSA_ENABLE_SDMA"] = "1"
+            env["HSA_USE_SVM"] = "0"
+            env["GPU_MAX_HW_QUEUES"] = "1"
+            env["HSA_USERPTR_FOR_PAGED_MEM"] = "0"
         cmd = [str(self.binary), str(self.model_dir), "--ctx", str(self.max_ctx),
                "--spec-k", str(self.spec_k), "--cache-ram-gb", str(self.cache_ram_gb), "--serve"]
         if self.max_concurrent > 1:
@@ -170,30 +192,41 @@ class _Hy41Resident:
                 except ValueError:
                     continue
                 payload = parts[2] if len(parts) > 2 else ""
-                with self.stdin_lock:
+                with self._q_lock:
                     q = self._queues.get(rid)
                 if q is not None:
                     q.put((kind, payload))
         finally:
-            with self.stdin_lock:
+            with self._q_lock:
                 for q in self._queues.values():
                     q.put(("EOF", ""))
                 self._queues.clear()
 
+    def _telemetry(self):
+        if self._monitor is None:
+            return {}
+        return {
+            "gpu_temp_c": self._monitor.temp_c,
+            "free_vram_mib": self._monitor.free_vram_mib,
+        }
+
     def status(self):
         alive = self.proc is not None and self.proc.poll() is None
+        thermal_ok = self._monitor is None or self._monitor.error is None
         return {
-            "ready": self.ready and alive and not self.closed,
+            "ready": self.ready and alive and not self.closed and thermal_ok,
             "cached_tokens": self._last_cached,
             "pp": self._last_pp,
             "tg": self._last_tg,
+            **self._telemetry(),
         }
 
     def request_status(self):
         alive = self.proc is not None and self.proc.poll() is None
+        thermal_ok = self._monitor is None or self._monitor.error is None
         req = getattr(self._tls, "status", None)
         if req is not None:
-            return {"ready": self.ready and alive and not self.closed, **req}
+            return {"ready": self.ready and alive and not self.closed and thermal_ok, **self._telemetry(), **req}
         return self.status()
 
     def _parse_done(self, line: str):
@@ -225,14 +258,20 @@ class _Hy41Resident:
                 pass
 
     def _tokens_concurrent(self, request, cancel=None):
+        from concurrent.futures import CancelledError
+        self._tls.status = None
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
         with self.stdin_lock:
             self._ensure_started()
-            self._next_id += 1
-            rid = self._next_id
-            q: queue.Queue = queue.Queue()
-            self._queues[rid] = q
+            with self._q_lock:
+                self._next_id += 1
+                rid = self._next_id
+                q: queue.Queue = queue.Queue()
+                self._queues[rid] = q
         tmpdir = None
         finished = False
+        req_sent = False
         try:
             row = request.row
             temp = float(row.get("temperature", 0.0))
@@ -243,6 +282,7 @@ class _Hy41Resident:
             freq = float(row.get("frequency_penalty", 0.0))
             rep = float(row.get("repetition_penalty", 1.0))
             seed = int(row.get("seed", 0))
+            has_seed = 1 if row.get("has_seed") else 0
             n_lp = int(row.get("n_logprobs", 0))
             img_lines = []
             if request.images:
@@ -252,18 +292,26 @@ class _Hy41Resident:
                     p.write_bytes(rgb)
                     img_lines.append(f"IMG {rid} {offset} {gh} {gw} {p}\n")
             ids_str = ",".join(str(i) for i in request.ids)
+            if cancel is not None and cancel.is_set():
+                finished = True
+                raise CancelledError()
             with self.stdin_lock:
+                if self.closed or self.proc is None or self.proc.poll() is not None:
+                    finished = True
+                    raise RuntimeError("HY4.1 worker is not running")
                 self.proc.stdin.write(
                     f"SAMPLE {rid} {temp:.6g} {top_p:.6g} {top_k} {min_p:.6g} "
-                    f"{pres:.6g} {freq:.6g} {rep:.6g} {seed} {n_lp}\n"
+                    f"{pres:.6g} {freq:.6g} {rep:.6g} {seed} {n_lp} {has_seed}\n"
                 )
                 for iline in img_lines:
                     self.proc.stdin.write(iline)
                 self.proc.stdin.write(f"REQ {rid} {request.limit} {self.spec_k} {ids_str}\n")
                 self.proc.stdin.flush()
+                req_sent = True
 
             cancel_sent = False
             while True:
+                self._check_thermal()
                 if cancel is not None and cancel.is_set() and not cancel_sent:
                     cancel_sent = True
                     with self.stdin_lock:
@@ -290,6 +338,8 @@ class _Hy41Resident:
                 elif kind == "DONE":
                     self._parse_done("DONE " + payload)
                     finished = True
+                    if cancel_sent or (cancel is not None and cancel.is_set()):
+                        raise CancelledError()
                     break
                 elif kind == "ERR":
                     finished = True
@@ -298,7 +348,7 @@ class _Hy41Resident:
                     finished = True
                     raise RuntimeError("HY4.1 worker terminated unexpectedly")
         finally:
-            if not finished:
+            if req_sent and not finished:
                 sent_cancel = False
                 with self.stdin_lock:
                     if self.proc is not None and self.proc.poll() is None:
@@ -320,7 +370,7 @@ class _Hy41Resident:
                             break
                         if kind in ("ERR", "EOF"):
                             break
-            with self.stdin_lock:
+            with self._q_lock:
                 self._queues.pop(rid, None)
             if tmpdir is not None:
                 tmpdir.cleanup()
@@ -329,10 +379,15 @@ class _Hy41Resident:
         if self.max_concurrent > 1:
             yield from self._tokens_concurrent(request, cancel)
             return
+        from concurrent.futures import CancelledError
+        self._tls.status = None
+        if cancel is not None and cancel.is_set():
+            raise CancelledError()
         with self.lock:
             self._ensure_started()
             tmpdir = None
             finished = False
+            req_sent = False
             try:
                 row = request.row
                 temp = float(row.get("temperature", 0.0))
@@ -343,8 +398,12 @@ class _Hy41Resident:
                 freq = float(row.get("frequency_penalty", 0.0))
                 rep = float(row.get("repetition_penalty", 1.0))
                 seed = int(row.get("seed", 0))
+                has_seed = 1 if row.get("has_seed") else 0
                 n_lp = int(row.get("n_logprobs", 0))
-                self.proc.stdin.write(f"SAMPLE {temp:.6g} {top_p:.6g} {top_k} {min_p:.6g} {pres:.6g} {freq:.6g} {rep:.6g} {seed} {n_lp}\n")
+                self.proc.stdin.write(
+                    f"SAMPLE {temp:.6g} {top_p:.6g} {top_k} {min_p:.6g} "
+                    f"{pres:.6g} {freq:.6g} {rep:.6g} {seed} {n_lp} {has_seed}\n"
+                )
                 self.proc.stdin.flush()
                 sack = self.proc.stdout.readline().strip()
                 if sack != "OK":
@@ -361,10 +420,14 @@ class _Hy41Resident:
                         if ack != "OK":
                             finished = True
                             raise RuntimeError(f"HY4.1 worker image error: {ack!r}")
+                if cancel is not None and cancel.is_set():
+                    finished = True
+                    raise CancelledError()
                 self._last_cached = 0
                 ids_str = ",".join(str(i) for i in request.ids)
                 self.proc.stdin.write(f"REQ {request.limit} {self.spec_k} {ids_str}\n")
                 self.proc.stdin.flush()
+                req_sent = True
                 done_evt = threading.Event()
                 watcher = None
                 if cancel is not None:
@@ -380,6 +443,7 @@ class _Hy41Resident:
                     watcher.start()
                 try:
                     while True:
+                        self._check_thermal()
                         line = self.proc.stdout.readline()
                         if not line:
                             finished = True
@@ -401,6 +465,8 @@ class _Hy41Resident:
                         elif line.startswith("DONE "):
                             self._parse_done(line)
                             finished = True
+                            if cancel is not None and cancel.is_set():
+                                raise CancelledError()
                             break
                         elif line.startswith("ERR "):
                             finished = True
@@ -410,7 +476,7 @@ class _Hy41Resident:
                     if watcher is not None:
                         watcher.join(timeout=0.5)
             finally:
-                if not finished and self.proc is not None and self.proc.poll() is None:
+                if req_sent and not finished and self.proc is not None and self.proc.poll() is None:
                     self._signal_cancel()
                     while True:
                         line = self.proc.stdout.readline()
@@ -425,7 +491,7 @@ class _Hy41Resident:
                     tmpdir.cleanup()
 
     def close(self):
-        with self.lock:
+        with self.lock, self.stdin_lock:
             self.closed = True
             self.ready = False
             if self.proc is not None and self.proc.poll() is None:
@@ -437,6 +503,8 @@ class _Hy41Resident:
                     self.proc.kill()
                     self.proc.wait()
             self.proc = None
+        if self._monitor is not None:
+            self._monitor.close()
 
 
 class _Resident:
@@ -713,7 +781,8 @@ class SupervisedModel(ChatModel):
         if production:
             if hy41_production:
                 self.session = _Hy41Resident(binary, model, max_ctx=262144, spec_k=depth,
-                                             cache_ram_gb=cache_ram_gb or 4, max_concurrent=max_concurrent)
+                                             cache_ram_gb=cache_ram_gb or 4, max_concurrent=max_concurrent,
+                                             gpus=gpus)
                 return
             from src.models.glimmer.client import Production
             self.command[1] = f"{family}-production"
@@ -766,8 +835,7 @@ class SupervisedModel(ChatModel):
             tokens = self.session.tokens(request, cancel)
             if self.family == "hy41":
                 with closing(tokens):
-                    start_think = request.thinking and not bool(request.row.get("continue_final"))
-                    yield from self.tokenizer.iter_deltas(tokens, start_in_think=start_think)
+                    yield from self.tokenizer.iter_deltas(tokens, start_in_think=request.thinking)
                 return
             if self.family in ("swift", "nemochonk"):
                 with closing(tokens):

@@ -22,6 +22,8 @@ ARG_VALUE_START = 120042
 ARG_VALUE_END = 120043
 _STRAY_TOOL_CONTROL_IDS = frozenset(
     {
+        120031,
+        120032,
         TOOL_CALL_END,
         TOOL_CALLS_END,
         ARG_KEY_START,
@@ -62,6 +64,8 @@ def parse_hy41_tool_calls(raw: str) -> list[tuple[str, str]]:
 class Hy41Tokenizer:
     """Tokenizer and official Jinja2 chat template wrapper for HY4.1 Flash."""
 
+    bos = BOS
+
     def __init__(self, model_dir: Path):
         import jinja2
         from tokenizers import Tokenizer
@@ -69,7 +73,9 @@ class Hy41Tokenizer:
         self.model_dir = Path(model_dir)
         self._tok = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         env = jinja2.Environment(
-            keep_trailing_newline=True,
+            trim_blocks=True,
+            lstrip_blocks=True,
+            keep_trailing_newline=False,
             extensions=["jinja2.ext.loopcontrols"],
         )
         env.globals["raise_exception"] = self._raise_exception
@@ -80,6 +86,12 @@ class Hy41Tokenizer:
     def _raise_exception(msg: str):
         raise ValueError(msg)
 
+    def encode(self, text: str, *, special: bool = False) -> list[int]:
+        return self._tok.encode(text, add_special_tokens=special).ids
+
+    def decode(self, ids: list[int]) -> bytes:
+        return self._tok.decode(ids, skip_special_tokens=False).encode("utf-8", errors="replace")
+
     def encode_chat(
         self,
         messages: list[dict],
@@ -88,16 +100,24 @@ class Hy41Tokenizer:
         reasoning_effort: str = "high",
         continue_final: bool = False,
     ) -> list[int]:
-        effort = "no_think" if reasoning_effort in ("none", "no_think", "low") else "high"
+        effort = "no_think" if reasoning_effort in ("none", "off", "no_think", "low") else "high"
         norm_msgs = []
         for m in messages:
             role = "system" if m["role"] == "developer" else m["role"]
             item = dict(m)
             item["role"] = role
             if role == "assistant" and item.get("tool_calls"):
+                raw_calls = item["tool_calls"]
+                if not isinstance(raw_calls, list):
+                    raise ValueError("tool_calls must be a list")
                 fixed_calls = []
-                for tc in item["tool_calls"]:
-                    fn = dict(tc.get("function", tc))
+                for tc in raw_calls:
+                    if not isinstance(tc, dict):
+                        raise ValueError("expected tool_call object")
+                    fn_raw = tc.get("function", tc)
+                    if not isinstance(fn_raw, dict):
+                        raise ValueError("expected tool_call function object")
+                    fn = dict(fn_raw)
                     args = fn.get("arguments", {})
                     if isinstance(args, str):
                         try:
@@ -105,7 +125,8 @@ class Hy41Tokenizer:
                         except Exception:
                             args = {}
                     fn["arguments"] = args if isinstance(args, dict) else {}
-                    fixed_calls.append({"id": tc.get("id", ""), "function": fn})
+                    tc_id = tc.get("id") or tc.get("tool_call_id") or ""
+                    fixed_calls.append({"id": tc_id, "tool_call_id": tc_id, "function": fn})
                 item["tool_calls"] = fixed_calls
             norm_msgs.append(item)
         prompt = self._tpl.render(
@@ -124,19 +145,32 @@ class Hy41Tokenizer:
         """Yield exactly one Delta per generated token ID for src.chat_api._generate."""
         in_think = start_in_think
         in_tools = False
+        in_tools_block = False
         tool_buf: list[int] = []
         pending_ids: list[int] = []
         emitted_text = ""
 
-        def _take_delta() -> str:
-            nonlocal emitted_text
+        def _take_delta(*, reset_window: bool = False) -> str:
+            nonlocal emitted_text, pending_ids
             if not pending_ids:
                 return ""
             full = self._tok.decode(pending_ids, skip_special_tokens=True)
-            if full.endswith("\ufffd"):
+            if full.endswith("\ufffd") and not reset_window:
                 return ""
             delta = full[len(emitted_text):]
-            emitted_text = full
+            if reset_window:
+                pending_ids = []
+                emitted_text = ""
+            else:
+                # Keep only the last token as decoder anchor -> O(1) per token instead of O(N^2).
+                last_id = pending_ids[-1]
+                anchor = self._tok.decode([last_id], skip_special_tokens=True)
+                if anchor.endswith("\ufffd"):
+                    pending_ids = []
+                    emitted_text = ""
+                else:
+                    pending_ids = [last_id]
+                    emitted_text = anchor
             return delta
 
         def _fmt_lp(lp_entries):
@@ -156,7 +190,7 @@ class Hy41Tokenizer:
             else:
                 tid, lp_entries = raw_item, None
             if tid == EOS:
-                rem = _take_delta()
+                rem = _take_delta(reset_window=True)
                 if in_tools and tool_buf:
                     calls = parse_hy41_tool_calls(self._tok.decode(tool_buf, skip_special_tokens=False))
                     tool_buf.clear()
@@ -169,46 +203,53 @@ class Hy41Tokenizer:
                     yield Delta(stop=True)
                 return
             if tid == THINK_START:
-                rem = _take_delta()
-                pending_ids.clear()
-                emitted_text = ""
+                rem = _take_delta(reset_window=True)
                 prev_think = in_think
                 in_think = True
+                in_tools = False
+                in_tools_block = False
+                tool_buf.clear()
                 yield Delta(reasoning_content=rem, reasoning=True) if (rem and prev_think) else Delta(content=rem, reasoning=True)
                 continue
             if tid == THINK_END:
-                rem = _take_delta()
-                pending_ids.clear()
-                emitted_text = ""
+                rem = _take_delta(reset_window=True)
+                prev_think = in_think
                 in_think = False
-                yield Delta(reasoning_content=rem, reasoning=True) if rem else Delta(reasoning=True)
+                in_tools = False
+                in_tools_block = False
+                tool_buf.clear()
+                if rem:
+                    yield Delta(reasoning_content=rem, reasoning=True) if prev_think else Delta(content=rem)
+                else:
+                    yield Delta(reasoning=prev_think)
                 continue
-            if tid in (TOOL_CALLS_START, TOOL_CALL_START):
-                rem = _take_delta()
-                pending_ids.clear()
-                emitted_text = ""
+            if not in_think and tid in (TOOL_CALLS_START, TOOL_CALL_START):
+                rem = _take_delta(reset_window=True)
                 in_tools = True
+                if tid == TOOL_CALLS_START:
+                    in_tools_block = True
                 tool_buf.append(tid)
-                yield Delta(reasoning_content=rem, reasoning=True) if (rem and in_think) else Delta(content=rem)
+                yield Delta(content=rem)
                 continue
             if in_tools:
                 if tid == TOOL_CALLS_END:
                     in_tools = False
+                    in_tools_block = False
                     yield Delta()
                     continue
                 tool_buf.append(tid)
                 if tid == TOOL_CALL_END:
                     calls = parse_hy41_tool_calls(self._tok.decode(tool_buf, skip_special_tokens=False))
                     tool_buf.clear()
+                    if not in_tools_block:
+                        in_tools = False
                     if calls:
                         yield Delta(call=calls[-1])
                         continue
                 yield Delta()
                 continue
             if tid in _STRAY_TOOL_CONTROL_IDS:
-                rem = _take_delta()
-                pending_ids.clear()
-                emitted_text = ""
+                rem = _take_delta(reset_window=True)
                 if rem:
                     yield Delta(reasoning_content=rem, reasoning=True) if in_think else Delta(content=rem)
                 else:

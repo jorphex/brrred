@@ -95,14 +95,20 @@ def _generate(model, request, job):
                         if lp_items is not None:
                             lp_items.append(token.logprob)
                     job.token(ev)
+                elif token.logprob is not None and not matched:
+                    if lp_items is not None:
+                        lp_items.append(token.logprob)
+                    job.token({"_logprob": token.logprob})
                 if matched:
                     # Closing the token generator cancels and drains the private
                     # worker channel before the next queued request can start.
                     tokens.close()
                     reason = "tool_calls" if calls else "stop"
                     break
-            elif token.logprob is not None and lp_items is not None:
-                lp_items.append(token.logprob)
+            elif token.logprob is not None:
+                if lp_items is not None:
+                    lp_items.append(token.logprob)
+                job.token({"_logprob": token.logprob})
             if token.reasoning_content:
                 job.token({"reasoning_content": token.reasoning_content})
             if token.call:
@@ -260,12 +266,7 @@ def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0
     async def tokenize(request: Request):
         if not hasattr(model, "tokenize"):
             raise _error(501, "Tokenization is not supported by this model.", "not_implemented")
-        try:
-            body = json.loads(await request.body())
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise _error(400, "Invalid JSON body.") from exc
-        if not isinstance(body, dict):
-            raise _error(400, "Expected a JSON object.")
+        body = await _body(request, getattr(model, "max_request_bytes", 1 << 20))
         try:
             tokens = model.tokenize(body)
         except ValueError as exc:
@@ -276,12 +277,7 @@ def create_app(model, *, api_key: str | None, lifespan=None, queue_size: int = 0
     async def detokenize(request: Request):
         if not hasattr(model, "detokenize"):
             raise _error(501, "Detokenization is not supported by this model.", "not_implemented")
-        try:
-            body = json.loads(await request.body())
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise _error(400, "Invalid JSON body.") from exc
-        if not isinstance(body, dict):
-            raise _error(400, "Expected a JSON object.")
+        body = await _body(request, getattr(model, "max_request_bytes", 1 << 20))
         try:
             content = model.detokenize(body)
         except ValueError as exc:

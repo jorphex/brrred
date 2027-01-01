@@ -3,10 +3,9 @@
 import base64
 from io import BytesIO
 import math
-from pathlib import Path
 import urllib.request
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 PATCH_SIZE = 14
 MERGE_SIZE = 2
@@ -18,6 +17,18 @@ IMAGE_END_TOKEN = 200081    # <|image_end|>
 IMAGE_PATCH_TOKEN = 200092  # <|patch|>
 
 
+_MAX_IMAGE_BYTES = 32 << 20
+
+
+def _open_rgb(raw: bytes) -> Image.Image:
+    try:
+        img = Image.open(BytesIO(raw))
+        img = ImageOps.exif_transpose(img)
+        return img.convert("RGB")
+    except Exception as exc:
+        raise ValueError(f"invalid image payload: {exc}") from exc
+
+
 def _load_pil(url: str) -> Image.Image:
     if not isinstance(url, str) or not url:
         raise ValueError("image_url must be a nonempty string")
@@ -25,17 +36,26 @@ def _load_pil(url: str) -> Image.Image:
         head, sep, data = url.partition(",")
         if not sep or ";base64" not in head:
             raise ValueError("data: image_url must be base64-encoded")
-        raw = base64.b64decode(data)
-        return Image.open(BytesIO(raw)).convert("RGB")
+        if len(data) > (_MAX_IMAGE_BYTES * 4) // 3 + 64:
+            raise ValueError("data: image_url exceeds 32 MiB limit")
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except Exception as exc:
+            raise ValueError(f"invalid base64 image_url: {exc}") from exc
+        if len(raw) > _MAX_IMAGE_BYTES:
+            raise ValueError("decoded image exceeds 32 MiB limit")
+        return _open_rgb(raw)
     if url.startswith(("http://", "https://")):
         req = urllib.request.Request(url, headers={"User-Agent": "brrred/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read(32 << 20)
-        return Image.open(BytesIO(raw)).convert("RGB")
-    path = Path(url.removeprefix("file://"))
-    if not path.is_file():
-        raise ValueError(f"image file not found: {url}")
-    return Image.open(path).convert("RGB")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read(_MAX_IMAGE_BYTES + 1)
+        except Exception as exc:
+            raise ValueError(f"failed to fetch image_url: {exc}") from exc
+        if len(raw) > _MAX_IMAGE_BYTES:
+            raise ValueError("remote image exceeds 32 MiB limit")
+        return _open_rgb(raw)
+    raise ValueError("image_url must use data:, http://, or https://")
 
 
 def preprocess_image(url: str, *, max_tokens: int = DEFAULT_MAX_TOKENS) -> tuple[int, int, bytes]:

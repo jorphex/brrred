@@ -43,6 +43,13 @@ def smart_resize(
         h = math.ceil(height * scale / factor) * factor
         w = math.ceil(width * scale / factor) * factor
     h, w = max(h, factor), max(w, factor)
+    while h * w > max_pixels:
+        if h >= w and h > factor:
+            h -= factor
+        elif w > factor:
+            w -= factor
+        else:
+            break
     if h * w > max_pixels:
         raise ValueError("resized image exceeds max_pixels")
     return h, w
@@ -54,7 +61,7 @@ def preprocess_image(url: str, *, max_pixels: int = MAX_PIXELS) -> tuple[int, in
     w, h = img.size
     th, tw = smart_resize(h, w, max_pixels=max_pixels)
     if (tw, th) != (w, h):
-        img = img.resize((tw, th), Image.Resampling.BICUBIC)
+        img = img.resize((tw, th), Image.Resampling.LANCZOS)
     return th // PATCH_SIZE, tw // PATCH_SIZE, img.tobytes()
 
 
