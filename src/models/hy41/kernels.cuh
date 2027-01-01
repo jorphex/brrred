@@ -408,6 +408,163 @@ static __global__ void hy41_hc_pre_fused(
     }
 }
 
+// Shared device tail for fused hc_post + next hc_pre_fused (Grid: T, Block: 256):
+// Expects normalized sub-layer output s_buf[3072] already in LDS, applies x += s_buf * post[0..3]
+// via coalesced float4 RMW while accumulating ss + 8 IHC dots in registers (eliminates 50.33 MB/layer x re-read!),
+// updates post[t, 0..3] in place after __syncthreads(), and writes next cur_norm.
+static __device__ __forceinline__ void hy41_hc_post_to_pre_fused_tail(
+    float *__restrict__ x,
+    const float *__restrict__ s_buf,      // [3072] in LDS
+    float *__restrict__ post,             // [T, 4] in-place (read before barrier, written after)
+    const uint16_t *__restrict__ hc_fn,   // [8, 12288] BF16
+    const float *__restrict__ hc_sc,      // [2] F32
+    const float *__restrict__ hc_b,       // [8] F32
+    const uint16_t *__restrict__ nw_next, // [3072] BF16
+    float *__restrict__ cur_norm,         // [T, 3072]
+    float rms_eps, float hc_eps, float hc_mag,
+    float s_red[9][8], float s_pre[4]) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31;
+    const float *pin = post + size_t(t) * 4;
+    const float pin_arr[4] = {pin[0], pin[1], pin[2], pin[3]};
+    float4 *x4 = reinterpret_cast<float4 *>(x + size_t(t) * 12288);
+    const float4 *s4 = reinterpret_cast<const float4 *>(s_buf);
+
+    float ss = 0.0f;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+    const uint2 *w0 = reinterpret_cast<const uint2 *>(hc_fn + size_t(0) * 12288);
+    const uint2 *w1 = reinterpret_cast<const uint2 *>(hc_fn + size_t(1) * 12288);
+    const uint2 *w2 = reinterpret_cast<const uint2 *>(hc_fn + size_t(2) * 12288);
+    const uint2 *w3 = reinterpret_cast<const uint2 *>(hc_fn + size_t(3) * 12288);
+    const uint2 *w4 = reinterpret_cast<const uint2 *>(hc_fn + size_t(4) * 12288);
+    const uint2 *w5 = reinterpret_cast<const uint2 *>(hc_fn + size_t(5) * 12288);
+    const uint2 *w6 = reinterpret_cast<const uint2 *>(hc_fn + size_t(6) * 12288);
+    const uint2 *w7 = reinterpret_cast<const uint2 *>(hc_fn + size_t(7) * 12288);
+    auto acc4 = [](float acc, const float4 &xv, const uint2 &wv) -> float {
+        acc = fmaf(xv.x, bf16_to_f32(wv.x & 0xFFFFu), acc);
+        acc = fmaf(xv.y, bf16_to_f32(wv.x >> 16), acc);
+        acc = fmaf(xv.z, bf16_to_f32(wv.y & 0xFFFFu), acc);
+        return fmaf(xv.w, bf16_to_f32(wv.y >> 16), acc);
+    };
+    for (int i = tid; i < 3072; i += 256) {
+        const int j = i / 768;
+        const float pj = pin_arr[j];
+        const float4 sv = s4[i - j * 768];
+        float4 xv = x4[i];
+        xv.x += sv.x * pj;
+        xv.y += sv.y * pj;
+        xv.z += sv.z * pj;
+        xv.w += sv.w * pj;
+        x4[i] = xv;
+        ss = fmaf(xv.x, xv.x, fmaf(xv.y, xv.y, fmaf(xv.z, xv.z, fmaf(xv.w, xv.w, ss))));
+        d0 = acc4(d0, xv, w0[i]);
+        d1 = acc4(d1, xv, w1[i]);
+        d2 = acc4(d2, xv, w2[i]);
+        d3 = acc4(d3, xv, w3[i]);
+        d4 = acc4(d4, xv, w4[i]);
+        d5 = acc4(d5, xv, w5[i]);
+        d6 = acc4(d6, xv, w6[i]);
+        d7 = acc4(d7, xv, w7[i]);
+    }
+    float vals[9] = {d0, d1, d2, d3, d4, d5, d6, d7, ss};
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        float v = vals[k];
+        for (int off = 16; off; off >>= 1) v += __shfl_xor(v, off, 32);
+        if (lane == 0) s_red[k][wave] = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float ts = 0.0f;
+        for (int w = 0; w < 8; ++w) ts += s_red[8][w];
+        const float inv = rsqrtf(ts / 12288.0f + rms_eps);
+        const float sc0 = hc_sc[0], sc1 = hc_sc[1];
+        for (int r = 0; r < 8; ++r) {
+            float td = 0.0f;
+            for (int w = 0; w < 8; ++w) td += s_red[r][w];
+            const float mix = td * inv;
+            if (r < 4) s_pre[r] = hy_sig(mix * sc0 + hc_b[r]) + hc_eps;
+            else post[size_t(t) * 4 + (r - 4)] = hc_mag * hy_sig(mix * sc1 + hc_b[r]) + hc_eps;
+        }
+    }
+    __syncthreads();
+
+    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    const float *xt = x + size_t(t) * 12288;
+    float *out = cur_norm + size_t(t) * 3072;
+    float cs = 0.0f;
+    float reg[12];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        const float v = xt[d] * p0 + xt[3072 + d] * p1 + xt[6144 + d] * p2 + xt[9216 + d] * p3;
+        reg[k] = v;
+        cs += v * v;
+    }
+    for (int off = 16; off; off >>= 1) cs += __shfl_xor(cs, off, 32);
+    if (lane == 0) s_red[0][wave] = cs;
+    __syncthreads();
+    if (tid < 8) {
+        float v = s_red[0][tid];
+        for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
+        if (tid == 0) s_red[0][0] = rsqrtf(v / 3072.0f + rms_eps);
+    }
+    __syncthreads();
+    const float inv_c = s_red[0][0];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        out[d] = reg[k] * inv_c * bf16_to_f32(nw_next[d]);
+    }
+}
+
+// Fused rms_norm_bf16(sub) + hc_post + next hc_pre_fused for hidden=3072 (Grid: T, Block: 256).
+static __global__ void hy41_rms_norm_bf16_hc_post_pre_fused(
+    float *__restrict__ x,
+    const float *__restrict__ sub,
+    const uint16_t *__restrict__ nw_post,
+    float *__restrict__ post,
+    const uint16_t *__restrict__ hc_fn,
+    const float *__restrict__ hc_sc,
+    const float *__restrict__ hc_b,
+    const uint16_t *__restrict__ nw_next,
+    float *__restrict__ cur_norm,
+    float rms_eps, float hc_eps, float hc_mag) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float *st = sub + size_t(t) * 3072;
+    __shared__ float s_buf[3072];
+    __shared__ float s_red[9][8];
+    __shared__ float s_pre[4];
+    float reg[12], cs = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        const float v = st[d];
+        reg[k] = v;
+        cs += v * v;
+    }
+    for (int off = 16; off; off >>= 1) cs += __shfl_xor(cs, off, 32);
+    if ((tid & 31) == 0) s_red[0][tid >> 5] = cs;
+    __syncthreads();
+    if (tid < 8) {
+        float v = s_red[0][tid];
+        for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
+        if (tid == 0) s_red[0][0] = rsqrtf(v / 3072.0f + rms_eps);
+    }
+    __syncthreads();
+    const float inv_c = s_red[0][0];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        s_buf[d] = reg[k] * inv_c * bf16_to_f32(nw_post[d]);
+    }
+    __syncthreads();
+    hy41_hc_post_to_pre_fused_tail(
+        x, s_buf, post, hc_fn, hc_sc, hc_b, nw_next, cur_norm,
+        rms_eps, hc_eps, hc_mag, s_red, s_pre);
+}
+
 // Fused rms_norm_bf16(sub) + hc_post(x, sub, post) for hidden=3072 (Grid: T, Block: 256).
 static __global__ void hy41_rms_norm_bf16_hc_post(
     float *__restrict__ x,
@@ -4614,6 +4771,83 @@ static __global__ void hy41_p2p_sum3_q8_rms_hc_post(
         xt[6144 + d] += s * p2;
         xt[9216 + d] += s * p3;
     }
+}
+
+// Fused Q8 P2P all-reduce + RMSNorm + HC-post + next HC-pre_fused (eliminates 50.33 MB/layer x re-read + 42 launches!).
+// Grid: (T), block: 256 threads, 12.3 KB LDS.
+static __global__ void hy41_p2p_sum3_q8_rms_hc_post_pre_fused(
+    const int8_t *__restrict__ qa, const _Float16 *__restrict__ sa,
+    const int8_t *__restrict__ qb, const _Float16 *__restrict__ sb,
+    const int8_t *__restrict__ qc, const _Float16 *__restrict__ sc,
+    float *__restrict__ x,
+    const uint16_t *__restrict__ nw_post,
+    float *__restrict__ post,
+    const uint16_t *__restrict__ hc_fn,
+    const float *__restrict__ hc_sc,
+    const float *__restrict__ hc_b,
+    const uint16_t *__restrict__ nw_next,
+    float *__restrict__ cur_norm,
+    float rms_eps, float hc_eps, float hc_mag) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const int wave = tid >> 5, lane = tid & 31;
+    __shared__ float s_buf[3072];
+    __shared__ float s_red[9][8];
+    __shared__ float s_pre[4];
+    const size_t t_blk0 = size_t(t) * 96;
+    const int sub_blk = lane >> 3;
+    const int lane_off4 = (lane & 7) * 4;
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        const int b4 = (g * 8 + wave) * 4;
+        float sa_l = 0.0f, sb_l = 0.0f, sc_l = 0.0f;
+        if (lane < 4) {
+            sa_l = float(sa[t_blk0 + b4 + lane]);
+            sb_l = float(sb[t_blk0 + b4 + lane]);
+            sc_l = float(sc[t_blk0 + b4 + lane]);
+        }
+        const float fa = __shfl(sa_l, sub_blk, 32);
+        const float fb = __shfl(sb_l, sub_blk, 32);
+        const float fc = __shfl(sc_l, sub_blk, 32);
+        const size_t off = (t_blk0 + b4 + sub_blk) * 32 + lane_off4;
+        int8_t a4[4], b4v[4], c4[4];
+        __builtin_memcpy(a4,  qa + off, 4);
+        __builtin_memcpy(b4v, qb + off, 4);
+        __builtin_memcpy(c4,  qc + off, 4);
+        const float4 v4 = {
+            a4[0] * fa + b4v[0] * fb + c4[0] * fc,
+            a4[1] * fa + b4v[1] * fb + c4[1] * fc,
+            a4[2] * fa + b4v[2] * fb + c4[2] * fc,
+            a4[3] * fa + b4v[3] * fb + c4[3] * fc,
+        };
+        __builtin_memcpy(s_buf + (b4 + sub_blk) * 32 + lane_off4, &v4, 16);
+    }
+    __syncthreads();
+    float reg[12], cs = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const float v = s_buf[k * 256 + tid];
+        reg[k] = v;
+        cs += v * v;
+    }
+    for (int off = 16; off; off >>= 1) cs += __shfl_xor(cs, off, 32);
+    if (lane == 0) s_red[0][wave] = cs;
+    __syncthreads();
+    if (tid < 8) {
+        float v = s_red[0][tid];
+        for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
+        if (tid == 0) s_red[0][0] = rsqrtf(v / 3072.0f + rms_eps);
+    }
+    __syncthreads();
+    const float inv_c = s_red[0][0];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        s_buf[d] = reg[k] * inv_c * bf16_to_f32(nw_post[d]);
+    }
+    __syncthreads();
+    hy41_hc_post_to_pre_fused_tail(
+        x, s_buf, post, hc_fn, hc_sc, hc_b, nw_next, cur_norm,
+        rms_eps, hc_eps, hc_mag, s_red, s_pre);
 }
 
 // Generic MXFP4 GEMV (M=1) for DFly 2.1 logit_correction.{gate,up,down,out}_proj!
