@@ -3171,26 +3171,29 @@ public:
                     if (use_dsa) {
                         const int max_pools = max_ctx_ >> 2;
                         const int active_pools = (pos0 + T) >> 2;
+                        const int score_stride = std::min(max_pools, std::max(64, (active_pools + 15) & ~15));
+                        const int dsa_chunk = std::min(256, std::max(64, int((size_t(64) * max_pools) / size_t(score_stride)) & ~15));
                         launch_bf16(rk.stream, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false);
                         hy41_idx_q_rope<<<dim3(T, 16), 32, 0, rk.stream>>>(rk.idx_iq.data(), rk.d_pos.data(), rk.d_rope_delta.data(), p3, T);
                         launch_bf16(rk.stream, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false);
-                        for (int ci = 0, c0 = 0; c0 < T; c0 += 64, ++ci) rk.h_cp_arr[ci] = pos0 + c0;
-                        hip_check(hipMemcpyAsync(rk.idx_d_pos_tmp.data(), rk.h_cp_arr, 16 * 4, hipMemcpyHostToDevice, rk.stream));
-                        for (int ci = 0, c0 = 0; c0 < T; c0 += 64, ++ci) {
-                            const int cc = std::min(64, T - c0);
+                        int n_chunks = 0;
+                        for (int c0 = 0; c0 < T; c0 += dsa_chunk) rk.h_cp_arr[n_chunks++] = pos0 + c0;
+                        hip_check(hipMemcpyAsync(rk.idx_d_pos_tmp.data(), rk.h_cp_arr, size_t(n_chunks) * 4, hipMemcpyHostToDevice, rk.stream));
+                        for (int ci = 0, c0 = 0; c0 < T; c0 += dsa_chunk, ++ci) {
+                            const int cc = std::min(dsa_chunk, T - c0);
                             const int cp = pos0 + c0;
                             if (cp + cc <= 2048) continue;
                             if (cc >= 8) {
                                 hy41_idx_score_pools_wmma<<<dim3(std::min((active_pools + 31) / 32, 256), (cc + 15) / 16), 64, 0, rk.stream>>>(
                                     rk.idx_iq.data() + size_t(c0) * 2048, rk.idx_hw.data() + size_t(c0) * 16,
-                                    pk_p, rk.idx_scores.data(), cc, active_pools, max_pools, rk.idx_d_pos_tmp.data() + ci);
+                                    pk_p, rk.idx_scores.data(), cc, active_pools, score_stride, rk.idx_d_pos_tmp.data() + ci);
                             } else {
                                 hy41_idx_score_pools<<<std::min((active_pools + 3) / 4, 256), 128, 0, rk.stream>>>(
                                     rk.idx_iq.data() + size_t(c0) * 2048, rk.idx_hw.data() + size_t(c0) * 16,
-                                    pk_p, rk.idx_scores.data(), max_pools, rk.idx_d_pos_tmp.data() + ci, cc);
+                                    pk_p, rk.idx_scores.data(), score_stride, rk.idx_d_pos_tmp.data() + ci, cc);
                             }
                             hy41_idx_top511<<<cc, 256, 0, rk.stream>>>(
-                                rk.idx_scores.data(), rk.idx_top_g.data() + size_t(c0) * 511, max_pools, rk.idx_d_pos_tmp.data() + ci);
+                                rk.idx_scores.data(), rk.idx_top_g.data() + size_t(c0) * 511, score_stride, rk.idx_d_pos_tmp.data() + ci);
                         }
                         if (has_dfly_) {
                             for (int d = 0; d < kDflyLayers; ++d) {

@@ -1804,16 +1804,45 @@ static __global__ void hy41_gemm_mxfp8_wmma(
     const int n1 = n0 + 16;
     const Float8 as[4] = {a0, a1, a2, a3};
     const Float8 bs[4] = {b0, b1, b2, b3};
+    const bool full_n = (n1 + half + 7 < N);
+    if (full_n) {
+        if (add_out) {
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        const int gm = bm + t * 16 + r;
-        if (gm < M) {
-            float *yr0 = Y + size_t(gm) * N + n0 + half;
-            float *yr1 = Y + size_t(gm) * N + n1 + half;
+            for (int t = 0; t < 4; ++t) {
+                const int gm = bm + t * 16 + r;
+                if (gm < M) {
+                    float *yr0 = Y + size_t(gm) * N + n0 + half;
+                    float *yr1 = Y + size_t(gm) * N + n1 + half;
+                    Float8 v0, v1;
+                    __builtin_memcpy(&v0, yr0, sizeof(Float8));
+                    __builtin_memcpy(&v1, yr1, sizeof(Float8));
+                    v0 += as[t]; v1 += bs[t];
+                    __builtin_memcpy(yr0, &v0, sizeof(Float8));
+                    __builtin_memcpy(yr1, &v1, sizeof(Float8));
+                }
+            }
+        } else {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (n0 + half + i < N) { if (add_out) yr0[i] += as[t][i]; else yr0[i] = as[t][i]; }
-                if (n1 + half + i < N) { if (add_out) yr1[i] += bs[t][i]; else yr1[i] = bs[t][i]; }
+            for (int t = 0; t < 4; ++t) {
+                const int gm = bm + t * 16 + r;
+                if (gm < M) {
+                    __builtin_memcpy(Y + size_t(gm) * N + n0 + half, &as[t], sizeof(Float8));
+                    __builtin_memcpy(Y + size_t(gm) * N + n1 + half, &bs[t], sizeof(Float8));
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int gm = bm + t * 16 + r;
+            if (gm < M) {
+                float *yr0 = Y + size_t(gm) * N + n0 + half;
+                float *yr1 = Y + size_t(gm) * N + n1 + half;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (n0 + half + i < N) { if (add_out) yr0[i] += as[t][i]; else yr0[i] = as[t][i]; }
+                    if (n1 + half + i < N) { if (add_out) yr1[i] += bs[t][i]; else yr1[i] = bs[t][i]; }
+                }
             }
         }
     }
@@ -4394,8 +4423,9 @@ static __global__ void hy41_p2p_sum3_q8(
     __builtin_memcpy(dst + size_t(i) * 16, out, 64);
 }
 
-// Fused prefill Q8 P2P all-reduce + RMSNorm + HC-post for hidden=3072 (eliminates rk.sub write/read & 43 launches/tile!).
-// Grid: T, Block: 256 threads (8 waves; each wave reads 1 coalesced 32B Q8 block per k=0..11!).
+// Fused prefill Q8 P2P all-reduce + RMSNorm + HC-post for hidden=3072:
+// Coalesced 128B/wave PCIe BAR reads (uint32_t + __shfl scales -> 4x fewer TLPs, 12x fewer scale loads),
+// staged via 12 KB LDS to preserve 100% bit-exact 256-thread cs reduction order!
 static __global__ void hy41_p2p_sum3_q8_rms_hc_post(
     const int8_t *__restrict__ qa, const _Float16 *__restrict__ sa,
     const int8_t *__restrict__ qb, const _Float16 *__restrict__ sb,
@@ -4410,17 +4440,41 @@ static __global__ void hy41_p2p_sum3_q8_rms_hc_post(
     const float *p = post + size_t(t) * 4;
     const float p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
     float *xt = x + size_t(t) * 12288;
+    __shared__ float s_buf[3072];
     __shared__ float smem[8];
+    const size_t t_blk0 = size_t(t) * 96;
+    const int sub_blk = lane >> 3;     // 0..3 (4 Q8 blocks per wave per pass)
+    const int lane_off4 = (lane & 7) * 4;
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        const int b4 = (g * 8 + wave) * 4; // 0,4,8,...,92
+        float sa_l = 0.0f, sb_l = 0.0f, sc_l = 0.0f;
+        if (lane < 4) {
+            sa_l = float(sa[t_blk0 + b4 + lane]);
+            sb_l = float(sb[t_blk0 + b4 + lane]);
+            sc_l = float(sc[t_blk0 + b4 + lane]);
+        }
+        const float fa = __shfl(sa_l, sub_blk, 32);
+        const float fb = __shfl(sb_l, sub_blk, 32);
+        const float fc = __shfl(sc_l, sub_blk, 32);
+        const size_t off = (t_blk0 + b4 + sub_blk) * 32 + lane_off4;
+        int8_t a4[4], b4v[4], c4[4];
+        __builtin_memcpy(a4,  qa + off, 4);
+        __builtin_memcpy(b4v, qb + off, 4);
+        __builtin_memcpy(c4,  qc + off, 4);
+        const float4 v4 = {
+            a4[0] * fa + b4v[0] * fb + c4[0] * fc,
+            a4[1] * fa + b4v[1] * fb + c4[1] * fc,
+            a4[2] * fa + b4v[2] * fb + c4[2] * fc,
+            a4[3] * fa + b4v[3] * fb + c4[3] * fc,
+        };
+        __builtin_memcpy(s_buf + (b4 + sub_blk) * 32 + lane_off4, &v4, 16);
+    }
+    __syncthreads();
     float reg[12], cs = 0.0f;
-    const size_t blk_base = size_t(t) * 96 + wave;
 #pragma unroll
     for (int k = 0; k < 12; ++k) {
-        const size_t blk = blk_base + k * 8;
-        const float fa = float(sa[blk]);
-        const float fb = float(sb[blk]);
-        const float fc = float(sc[blk]);
-        const size_t off = blk * 32 + lane;
-        const float v = qa[off] * fa + qb[off] * fb + qc[off] * fc;
+        const float v = s_buf[k * 256 + tid];
         reg[k] = v;
         cs += v * v;
     }
@@ -4430,7 +4484,7 @@ static __global__ void hy41_p2p_sum3_q8_rms_hc_post(
     if (tid < 8) {
         float v = smem[tid];
         for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
-        smem[0] = rsqrtf(v / 3072.0f + rms_eps);
+        if (tid == 0) smem[0] = rsqrtf(v / 3072.0f + rms_eps);
     }
     __syncthreads();
     const float inv_c = smem[0];
