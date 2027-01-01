@@ -91,6 +91,7 @@ static __global__ void vit_layernorm_bf16(
     const int row = blockIdx.x;
     const int tid = threadIdx.x; // 256 threads
     __shared__ float smem[8];
+    __shared__ float smem_v[8];
     const float *xr = x + size_t(row) * D;
     float sum = 0.0f;
     for (int d = tid; d < D; d += 256) sum += xr[d];
@@ -111,15 +112,15 @@ static __global__ void vit_layernorm_bf16(
         var += v * v;
     }
     for (int off = 16; off; off >>= 1) var += __shfl_xor(var, off, 32);
-    if ((tid & 31) == 0) smem[tid >> 5] = var;
+    if ((tid & 31) == 0) smem_v[tid >> 5] = var;
     __syncthreads();
     if (tid == 0) {
         float s = 0.0f;
-        for (int i = 0; i < 8; ++i) s += smem[i];
-        smem[0] = rsqrtf(s / float(D) + eps);
+        for (int i = 0; i < 8; ++i) s += smem_v[i];
+        smem_v[0] = rsqrtf(s / float(D) + eps);
     }
     __syncthreads();
-    const float inv = smem[0];
+    const float inv = smem_v[0];
 
     uint16_t *orow = out + size_t(row) * D;
     for (int d = tid; d < D; d += 256) {

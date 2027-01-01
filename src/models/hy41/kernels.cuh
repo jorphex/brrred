@@ -105,12 +105,13 @@ static __device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float x) {
     uint32_t u;
     __builtin_memcpy(&u, &x, 4);
     const uint8_t sign = uint8_t((u >> 24) & 0x80u);
+    if (isnan(x)) return sign | 0x7Fu;
     float ax = fabsf(x);
     if (ax >= 448.0f) return sign | 0x7Eu;
     if (ax < (1.0f / 1024.0f)) return sign;
     if (ax < (1.0f / 64.0f)) {
         int man = __float2int_rn(ax * 512.0f);
-        if (man > 7) man = 7;
+        if (man >= 8) return sign | 0x08u; // promote [15/1024, 16/1024) to smallest normal
         return sign | uint8_t(man);
     }
     __builtin_memcpy(&u, &ax, 4);
@@ -165,12 +166,14 @@ static __global__ void hy41_quant_bf16_to_mxfp8(
 static __global__ void hy41_p2p_barrier(volatile uint32_t *flags, int rank,
                                         const uint32_t *d_base, uint32_t k) {
     const uint32_t target = *d_base + k;
+    uint32_t *af = const_cast<uint32_t *>(flags);
     __threadfence_system();
-    flags[rank] = target;
-    __threadfence_system();
-    while (int32_t(flags[0] - target) < 0 ||
-           int32_t(flags[1] - target) < 0 ||
-           int32_t(flags[2] - target) < 0) {}
+    __hip_atomic_store(&af[rank], target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    while (int32_t(__hip_atomic_load(&af[0], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - target) < 0 ||
+           int32_t(__hip_atomic_load(&af[1], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - target) < 0 ||
+           int32_t(__hip_atomic_load(&af[2], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - target) < 0) {
+        __builtin_amdgcn_s_sleep(1);
+    }
 }
 
 // System-coherent wait on a host-released Engram module flag (allows CPU NVMe pread to overlap verify layers).
@@ -845,10 +848,11 @@ static __global__ void hy41_logits_top_chunks(
     const int wave = tid >> 5, lane = tid & 31;
     const size_t obase = (size_t(row) * n_chunks + ch) * K;
     for (int k = 0; k < K; ++k) {
-        float bv = -1e30f;
-        int32_t bi = -1;
+        float bv = -INFINITY;
+        int32_t bi = INT32_MAX;
         int bl = -1;
         for (int j = 0; j < cnt; ++j) {
+            if (ids[j] < 0) continue;
             if (vals[j] > bv || (vals[j] == bv && ids[j] < bi)) {
                 bv = vals[j]; bi = ids[j]; bl = j;
             }
@@ -869,15 +873,16 @@ static __global__ void hy41_logits_top_chunks(
                 if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
             }
             if (tid == 0) {
-                sv[0] = wv; si[0] = wi;
+                const int32_t out_i = (wi == INT32_MAX) ? -1 : wi;
+                sv[0] = wv; si[0] = out_i;
                 out_val[obase + k] = wv;
-                out_idx[obase + k] = wi;
+                out_idx[obase + k] = out_i;
             }
         }
         __syncthreads();
         const int32_t win = si[0];
         __syncthreads();
-        if (bl >= 0 && ids[bl] == win) vals[bl] = -1e30f;
+        if (bl >= 0 && ids[bl] == win) ids[bl] = -1;
     }
 }
 
@@ -1295,8 +1300,8 @@ static __global__ void hy41_gemm_bf16_wmma_m16(
     const int bn = blockIdx.x * 64;
     if (bn >= N) return;
 
-    __shared__ _Float16 sW[64][36]; // 4.5 KB (+4 pad eliminates LDS bank conflicts)
-    __shared__ _Float16 sX[16][36]; // 1.1 KB
+    __shared__ uint16_t sW[64][40]; // 5.0 KB (+8 pad, 16B-aligned bank-free native BF16)
+    __shared__ uint16_t sX[16][40]; // 1.25 KB
 
     Float8 acc{};
     const int w_col = (tid & 3) * 8;
@@ -1306,31 +1311,21 @@ static __global__ void hy41_gemm_bf16_wmma_m16(
         for (int pass = 0; pass < 2; ++pass) {
             const int wr = w_row0 + pass * 32;
             const int gn = bn + wr;
-            _Float16 *dst = &sW[wr][w_col];
-            if (gn < N) {
-                uint4 wv;
-                __builtin_memcpy(&wv, W + size_t(gn) * K + k0 + w_col, 16);
-                Half8 wh;
-                wh[0] = _Float16(bf16_to_f32(wv.x & 0xFFFFu)); wh[1] = _Float16(bf16_to_f32(wv.x >> 16));
-                wh[2] = _Float16(bf16_to_f32(wv.y & 0xFFFFu)); wh[3] = _Float16(bf16_to_f32(wv.y >> 16));
-                wh[4] = _Float16(bf16_to_f32(wv.z & 0xFFFFu)); wh[5] = _Float16(bf16_to_f32(wv.z >> 16));
-                wh[6] = _Float16(bf16_to_f32(wv.w & 0xFFFFu)); wh[7] = _Float16(bf16_to_f32(wv.w >> 16));
-                __builtin_memcpy(dst, &wh, 16);
-            } else {
-                Half8 z{};
-                __builtin_memcpy(dst, &z, 16);
-            }
+            uint4 wv = {0, 0, 0, 0};
+            if (gn < N) __builtin_memcpy(&wv, W + size_t(gn) * K + k0 + w_col, 16);
+            __builtin_memcpy(&sW[wr][w_col], &wv, 16);
         }
         if (tid < 64) {
             const int xr = tid >> 2;
             const int xc = (tid & 3) * 8;
-            Half8 xh{};
+            uint16_t xb[8] = {0, 0, 0, 0, 0, 0, 0, 0};
             if (xr < M) {
                 Float8 xf;
                 __builtin_memcpy(&xf, X + size_t(xr) * K + k0 + xc, sizeof(Float8));
-                xh = __builtin_convertvector(xf, Half8);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) xb[i] = f32_to_bf16(xf[i]);
             }
-            __builtin_memcpy(&sX[xr][xc], &xh, 16);
+            __builtin_memcpy(&sX[xr][xc], xb, 16);
         }
         __syncthreads();
 
@@ -1338,10 +1333,10 @@ static __global__ void hy41_gemm_bf16_wmma_m16(
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
             const int kc = sub * 16 + half;
-            Half8 wh, xh;
-            __builtin_memcpy(&wh, &sW[wr][kc], 16);
-            __builtin_memcpy(&xh, &sX[r][kc], 16);
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh, acc);
+            Bf16_8 wb, xb;
+            __builtin_memcpy(&wb, &sW[wr][kc], 16);
+            __builtin_memcpy(&xb, &sX[r][kc], 16);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wb, xb, acc);
         }
         __syncthreads();
     }
@@ -2177,6 +2172,7 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
     const int slot = is_swa ? (pos % cache_cap) : hy41_phys_tok(bt, pos);
     uint8_t *dst = kv_cache + size_t(slot) * 576;
     __shared__ float smem[8];
+    __shared__ float smem_am[8];
     __shared__ float s_buf[512];
 
     float ss = 0.0f;
@@ -2187,7 +2183,7 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
     if (tid < 8) {
         float v = smem[tid];
         for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
-        smem[0] = rsqrtf(v / 512.0f + rms_eps);
+        if (tid == 0) smem[0] = rsqrtf(v / 512.0f + rms_eps);
     }
     __syncthreads();
     const float inv = smem[0];
@@ -2199,15 +2195,15 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
         amax_c = fmaxf(amax_c, fabsf(v));
     }
     for (int off = 16; off; off >>= 1) amax_c = fmaxf(amax_c, __shfl_xor(amax_c, off, 32));
-    if (tid % 32 == 0) smem[tid / 32] = amax_c;
+    if (tid % 32 == 0) smem_am[tid / 32] = amax_c;
     __syncthreads();
     if (tid < 8) {
-        float v = smem[tid];
+        float v = smem_am[tid];
         for (int off = 4; off; off >>= 1) v = fmaxf(v, __shfl_xor(v, off, 8));
-        smem[0] = v > 0.0f ? (v / 448.0f) : 1.0f;
+        if (tid == 0) smem_am[0] = v > 1e-30f ? (v / 448.0f) : 1.0f;
     }
     __syncthreads();
-    const float sc_c = smem[0];
+    const float sc_c = smem_am[0];
     const float inv_sc_c = 1.0f / sc_c;
     for (int i = tid; i < 512; i += 256) dst[i] = f32_to_fp8_e4m3(s_buf[i] * inv_sc_c);
 
@@ -2221,7 +2217,7 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
         const float r0 = x0 * c - x1 * s, r1 = x0 * s + x1 * c;
         float am = fmaxf(fabsf(r0), fabsf(r1));
         for (int off = 16; off; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
-        const float sc_k = am > 0.0f ? (am / 448.0f) : 1.0f;
+        const float sc_k = am > 1e-30f ? (am / 448.0f) : 1.0f;
         const float inv_sc_k = 1.0f / sc_k;
         dst[512 + 2 * tid]     = f32_to_fp8_e4m3(r0 * inv_sc_k);
         dst[512 + 2 * tid + 1] = f32_to_fp8_e4m3(r1 * inv_sc_k);
@@ -3298,7 +3294,7 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
 
     const int pos = per_tok ? d_pos[t] : ((*d_pos) + t);
     const int grp = pos >> 2;
-    const bool sparse = (!is_swa && top_g != nullptr && grp > 511);
+    const bool sparse = (!is_swa && top_g != nullptr && (shared_top_g ? ((*d_pos) > 2048) : (grp > 511)));
     const int tail_start = shared_top_g ? ((((*d_pos) - 1) >> 2) * 4) : (grp * 4);
     const int j_start = sparse ? 0 : (is_swa ? max(0, pos - window + 1) : 0);
     const int j_end = sparse ? (511 * 4 + (pos - tail_start + 1)) : (pos + 1);
@@ -3396,14 +3392,13 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
                 const int lslot = sparse ? ((j < 2044) ? (tg[j >> 2] * 4 + (j & 3)) : (tail_start + (j - 2044)))
                                          : (is_swa ? (j % cache_cap) : j);
                 const int slot = is_swa ? lslot : hy41_phys_tok(bt, lslot);
-                const _Float16 sc_k = _Float16(kv_scales[size_t(slot) * 2 + 1]);
-                const Half2 hsc = {sc_k, sc_k};
+                const float sc_k = kv_scales[size_t(slot) * 2 + 1];
                 uint2 kp2;
                 __builtin_memcpy(&kp2, kv + size_t(slot) * 576 + 512 + col, 8);
-                dst2[0] = fp8x2_to_half2<0>(kp2.x) * hsc;
-                dst2[1] = fp8x2_to_half2<1>(kp2.x) * hsc;
-                dst2[2] = fp8x2_to_half2<0>(kp2.y) * hsc;
-                dst2[3] = fp8x2_to_half2<1>(kp2.y) * hsc;
+                dst2[0] = fp8x2_scale_to_half2<0>(kp2.x, sc_k);
+                dst2[1] = fp8x2_scale_to_half2<1>(kp2.x, sc_k);
+                dst2[2] = fp8x2_scale_to_half2<0>(kp2.y, sc_k);
+                dst2[3] = fp8x2_scale_to_half2<1>(kp2.y, sc_k);
             } else {
                 Half8 z{};
                 __builtin_memcpy(dst2, &z, 16);
@@ -3514,12 +3509,13 @@ static __global__ void hy41_mla_attn_fp8_split(
     if (h >= local_NH) return;
     const int pos = (*d_pos) + t;
     const int grp = pos >> 2;
-    const bool sparse = (!is_swa && top_g != nullptr && grp > 511);
+    const bool sparse = (!is_swa && top_g != nullptr && (shared_top_g ? ((*d_pos) > 2048) : (grp > 511)));
     const int tail_start = shared_top_g ? ((((*d_pos) - 1) >> 2) * 4) : (grp * 4);
     const int j_start = sparse ? 0 : (is_swa ? max(0, pos - window + 1) : 0);
     const int j_end = sparse ? (511 * 4 + (pos - tail_start + 1)) : (pos + 1);
     const int len = j_end - j_start;
-    const int chunk = (len + 15) / 16;
+    const int n_splits = gridDim.x;
+    const int chunk = (len + n_splits - 1) / n_splits;
     const int a = j_start + sp * chunk;
     const int b = min(j_end, a + chunk);
     const int32_t *tg = sparse ? (shared_top_g ? top_g : (top_g + size_t(t) * 511)) : nullptr;
@@ -3574,15 +3570,15 @@ static __global__ void hy41_mla_attn_fp8_split(
         }
     }
     const size_t th = size_t(t) * local_NH + h;
-    const size_t ph = (size_t(t) * 16 + sp) * local_NH + h;
+    const size_t ph = (size_t(t) * n_splits + sp) * local_NH + h;
     float4 *out4 = reinterpret_cast<float4 *>(part_acc + ph * 512) + lane * 4;
     out4[0] = {a0, a1, a2, a3};
     out4[1] = {a4, a5, a6, a7};
     out4[2] = {a8, a9, a10, a11};
     out4[3] = {a12, a13, a14, a15};
     if (lane == 0) {
-        part_m[th * 16 + sp] = m_max;
-        part_l[th * 16 + sp] = l_sum;
+        part_m[th * n_splits + sp] = m_max;
+        part_l[th * n_splits + sp] = l_sum;
     }
 }
 
@@ -3596,18 +3592,19 @@ static __global__ void hy41_mla_attn_combine(
     int local_NH = 0, int n_splits = 16) {
     const int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
     const int NH = local_NH > 0 ? local_NH : gridDim.x;
+    const int ns = min(n_splits, 16);
     const size_t th = size_t(t) * NH + h;
     __shared__ float sm[16], sl[16], sw[16], s_inv;
-    if (tid < n_splits) {
+    if (tid < ns) {
         sm[tid] = part_m[th * n_splits + tid];
         sl[tid] = part_l[th * n_splits + tid];
     }
     __syncthreads();
     if (tid == 0) {
         float gmax = sinks[h];
-        for (int s = 0; s < n_splits; ++s) gmax = fmaxf(gmax, sm[s]);
+        for (int s = 0; s < ns; ++s) gmax = fmaxf(gmax, sm[s]);
         float gsum = __expf(sinks[h] - gmax);
-        for (int s = 0; s < n_splits; ++s) {
+        for (int s = 0; s < ns; ++s) {
             float w = sl[s] > 0.0f ? __expf(sm[s] - gmax) : 0.0f;
             sw[s] = w;
             gsum += w * sl[s];
@@ -3617,7 +3614,7 @@ static __global__ void hy41_mla_attn_combine(
     __syncthreads();
     const float inv = s_inv;
     float a0 = 0.0f, a1 = 0.0f;
-    for (int s = 0; s < n_splits; ++s) {
+    for (int s = 0; s < ns; ++s) {
         const float w = sw[s];
         if (w > 0.0f) {
             const float *p = part_acc + ((size_t(t) * n_splits + s) * NH + h) * 512;
@@ -5003,7 +5000,7 @@ static __global__ void hy41_gemv_mxfp4_k128_add_argmax(
     const int row_in_blk = threadIdx.x >> 2; // 0..31
     const int b = threadIdx.x & 3;           // 0..3 (K=128 = 4 blocks!)
     const int n = blockIdx.x * 32 + row_in_blk;
-    float val = -1e30f;
+    float val = -INFINITY;
     if (n < N) {
         const float4 *x4 = reinterpret_cast<const float4 *>(X);
         const uint4 wb = reinterpret_cast<const uint4 *>(W_packed + size_t(n) * 64)[b];
@@ -5020,7 +5017,7 @@ static __global__ void hy41_gemv_mxfp4_k128_add_argmax(
         const int g_n = int(blockIdx.x) * 32 + int(threadIdx.x);
         float bv = sv[threadIdx.x];
         int32_t bi = vbeg + g_n;
-        if (g_n >= N) { bv = -1e30f; bi = 0; }
+        if (g_n >= N) { bv = -INFINITY; bi = INT32_MAX; }
         for (int off = 16; off; off >>= 1) {
             float ov = __shfl_xor(bv, off, 32);
             int32_t oi = __shfl_xor(bi, off, 32);
@@ -5041,8 +5038,8 @@ static __global__ void hy41_argmax_pairs(
     float *__restrict__ out_val,
     int32_t *__restrict__ out_idx) {
     const int tid = threadIdx.x;
-    float bv = -1e30f;
-    int32_t bi = 0;
+    float bv = -INFINITY;
+    int32_t bi = INT32_MAX;
     for (int i = tid; i < n; i += 256) {
         const float v = vals[i];
         const int32_t id = idxs[i];
@@ -5103,23 +5100,36 @@ static __global__ void hy41_dfly_cat2_norm(
     const float *__restrict__ b, const uint16_t *__restrict__ wb,
     float *__restrict__ out, float eps) {
     const int tid = threadIdx.x;
-    __shared__ float smem[8];
+    __shared__ float smem[16];
+    float reg_a[12], reg_b[12];
     float sa = 0.0f, sb = 0.0f;
-    for (int i = tid; i < 3072; i += 256) { sa += a[i] * a[i]; sb += b[i] * b[i]; }
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int i = k * 256 + tid;
+        const float va = a[i], vb = b[i];
+        reg_a[k] = va;
+        reg_b[k] = vb;
+        sa += va * va;
+        sb += vb * vb;
+    }
     for (int off = 16; off; off >>= 1) { sa += __shfl_xor(sa, off, 32); sb += __shfl_xor(sb, off, 32); }
-    if (tid % 32 == 0) smem[tid / 32] = sa;
+    if (tid % 32 == 0) { smem[tid / 32] = sa; smem[8 + tid / 32] = sb; }
     __syncthreads();
-    if (tid < 8) { float v = smem[tid]; for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8); smem[0] = rsqrtf(v / 3072.0f + eps); }
+    if (tid < 8) {
+        float va = smem[tid], vb = smem[8 + tid];
+        for (int off = 4; off; off >>= 1) { va += __shfl_xor(va, off, 8); vb += __shfl_xor(vb, off, 8); }
+        if (tid == 0) {
+            smem[0] = rsqrtf(va / 3072.0f + eps);
+            smem[8] = rsqrtf(vb / 3072.0f + eps);
+        }
+    }
     __syncthreads();
-    const float ia = smem[0];
-    if (tid % 32 == 0) smem[tid / 32] = sb;
-    __syncthreads();
-    if (tid < 8) { float v = smem[tid]; for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8); smem[0] = rsqrtf(v / 3072.0f + eps); }
-    __syncthreads();
-    const float ib = smem[0];
-    for (int i = tid; i < 3072; i += 256) {
-        out[i]        = a[i] * ia * bf16_to_f32(wa[i]);
-        out[3072 + i] = b[i] * ib * bf16_to_f32(wb[i]);
+    const float ia = smem[0], ib = smem[8];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int i = k * 256 + tid;
+        out[i]        = reg_a[k] * ia * bf16_to_f32(wa[i]);
+        out[3072 + i] = reg_b[k] * ib * bf16_to_f32(wb[i]);
     }
 }
 
@@ -5232,8 +5242,8 @@ static __global__ void hy41_argmax_local(
     const float *lg = logits + size_t(row) * n_local;
     __shared__ float sv[256];
     __shared__ int32_t si[256];
-    float bv = -1e30f;
-    int32_t bi = 0;
+    float bv = -INFINITY;
+    int32_t bi = INT32_MAX;
     for (int i = tid; i < n_local; i += 256) {
         const float v = lg[i];
         const int32_t id = vocab_offset + i;

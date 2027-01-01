@@ -9,24 +9,82 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _strip_cpp_comments_and_strings(text: str) -> str:
+    """Replace C++ comments and string/char literals with spaces, preserving newlines."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            if i < n:
+                out.append("  ")
+                i += 2
+        elif ch in ('"', "'"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    out.append(" ")
+                    i += 1
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def _extract_function_body(text: str, name: str) -> str:
-    """Return the brace-delimited body of a C++/HIP function by exact name."""
-    match = re.search(rf"\b{re.escape(name)}\s*\(", text)
-    if not match:
-        raise AssertionError(f"Function {name!r} not found")
-    brace = text.find("{", match.end())
-    if brace == -1:
-        raise AssertionError(f"Opening brace for {name!r} not found")
-    depth = 0
-    for idx in range(brace, len(text)):
-        ch = text[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[brace : idx + 1]
-    raise AssertionError(f"Unmatched braces in {name!r}")
+    """Return the brace-delimited body of a C++/HIP function definition by exact name."""
+    clean = _strip_cpp_comments_and_strings(text)
+    for match in re.finditer(rf"\b{re.escape(name)}\s*\(", clean):
+        # Skip calls or forward declarations (';' before '{' at paren depth 0).
+        pdepth = 0
+        idx = match.end() - 1
+        while idx < len(clean):
+            c = clean[idx]
+            if c == "(":
+                pdepth += 1
+            elif c == ")":
+                pdepth -= 1
+                if pdepth == 0:
+                    idx += 1
+                    break
+            idx += 1
+        brace = -1
+        for j in range(idx, len(clean)):
+            if clean[j] == ";":
+                break
+            if clean[j] == "{":
+                brace = j
+                break
+        if brace == -1:
+            continue
+        depth = 0
+        for j in range(brace, len(clean)):
+            if clean[j] == "{":
+                depth += 1
+            elif clean[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[brace : j + 1]
+    raise AssertionError(f"Function definition {name!r} not found")
 
 
 class HipDeterminismInvariantsTest(unittest.TestCase):
@@ -90,23 +148,27 @@ class HipDeterminismInvariantsTest(unittest.TestCase):
         )
 
     def test_hy41_smem_reuse_has_syncthreads_after_smem0_reads(self) -> None:
-        hy_kernels = (ROOT / "src/models/hy41/kernels.cuh").read_text(encoding="utf-8")
-        for fn in ("hy41_engram_compute_gates2", "hy41_engram_compute_basev", "hy41_hc_head_norm"):
-            with self.subTest(fn=fn):
-                body = _extract_function_body(hy_kernels, fn)
-                lines = body.splitlines()
-                for idx, line in enumerate(lines):
-                    if "smem[0]" not in line or "smem[0] =" in line:
-                        continue
-                    # If any later line writes to smem[, there must be a __syncthreads() before it.
-                    for nxt in lines[idx + 1 :]:
-                        if "__syncthreads()" in nxt:
-                            break
-                        if re.search(r"\bsmem\[[^\]]+\]\s*=", nxt):
-                            self.fail(
-                                f"{fn}: missing __syncthreads() between smem[0] read "
-                                f"({line.strip()!r}) and smem write ({nxt.strip()!r})"
-                            )
+        """Every __global__ kernel in hy41 kernels.cuh & vision.hpp must barrier before overwriting smem after smem[0] read."""
+        for rel in ("src/models/hy41/kernels.cuh", "src/models/hy41/vision.hpp"):
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            clean = _strip_cpp_comments_and_strings(src)
+            kernels = re.findall(r"__global__\s+void\s+(\w+)\s*\(", clean)
+            self.assertTrue(kernels, f"No __global__ kernels found in {rel}")
+            for fn in kernels:
+                with self.subTest(file=rel, fn=fn):
+                    body = _extract_function_body(src, fn)
+                    lines = _strip_cpp_comments_and_strings(body).splitlines()
+                    for idx, line in enumerate(lines):
+                        if not re.search(r"\bsmem\[0\]", line) or re.search(r"\bsmem\[0\]\s*=", line):
+                            continue
+                        for nxt in lines[idx + 1 :]:
+                            if "__syncthreads()" in nxt:
+                                break
+                            if re.search(r"\bsmem\[[^\]]+\]\s*=", nxt):
+                                self.fail(
+                                    f"{rel}:{fn}: missing __syncthreads() between smem[0] read "
+                                    f"({line.strip()!r}) and smem write ({nxt.strip()!r})"
+                                )
 
     def test_hy41_event_ring_and_vram_tile_cap(self) -> None:
         tp = (ROOT / "src/models/hy41/tp_engine.hpp").read_text(encoding="utf-8")
