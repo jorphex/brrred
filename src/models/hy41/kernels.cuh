@@ -1432,13 +1432,15 @@ static __global__ void hy41_gemm_bf16_wmma(
 }
 
 // ---------------------------------------------------------------------------
-// Fast MXFP8 GEMV (M=1, constant-cache LUT) + RDNA4 WMMA MXFP8 Prefill GEMM
+// Fast MXFP8 GEMV (gfx1201 hardware v_cvt_pk_f32_fp8, 0 LDS) + RDNA4 WMMA MXFP8 Prefill GEMM
 // ---------------------------------------------------------------------------
-static __device__ __forceinline__ float dot_fp8_u32_f4(uint32_t w, float4 x, const float *__restrict__ lut) {
-    float s = lut[w & 0xFFu] * x.x;
-    s = fmaf(lut[(w >> 8) & 0xFFu], x.y, s);
-    s = fmaf(lut[(w >> 16) & 0xFFu], x.z, s);
-    s = fmaf(lut[(w >> 24) & 0xFFu], x.w, s);
+static __device__ __forceinline__ float dot_fp8_u32_f4(uint32_t w, float4 x) {
+    const Float2 lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, 0);
+    const Float2 hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, 1);
+    float s = lo[0] * x.x;
+    s = fmaf(lo[1], x.y, s);
+    s = fmaf(hi[0], x.z, s);
+    s = fmaf(hi[1], x.w, s);
     return s;
 }
 
@@ -1449,10 +1451,6 @@ static __global__ void hy41_gemv_mxfp8(
     const uint8_t *__restrict__ S,
     OutT *__restrict__ Y,
     int N, int K, bool add_out, int K_stride = 0) {
-    __shared__ float s_fp8[256];
-    s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
-    s_fp8[threadIdx.x + 128] = kFp8Lut[threadIdx.x + 128];
-    __syncthreads();
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
@@ -1468,14 +1466,14 @@ static __global__ void hy41_gemv_mxfp8(
         const uint4 wa = w16[2 * b];
         const uint4 wb = w16[2 * b + 1];
         const int xb = b << 3;
-        float s = dot_fp8_u32_f4(wa.x, x4[xb + 0], s_fp8)
-                + dot_fp8_u32_f4(wa.y, x4[xb + 1], s_fp8)
-                + dot_fp8_u32_f4(wa.z, x4[xb + 2], s_fp8)
-                + dot_fp8_u32_f4(wa.w, x4[xb + 3], s_fp8)
-                + dot_fp8_u32_f4(wb.x, x4[xb + 4], s_fp8)
-                + dot_fp8_u32_f4(wb.y, x4[xb + 5], s_fp8)
-                + dot_fp8_u32_f4(wb.z, x4[xb + 6], s_fp8)
-                + dot_fp8_u32_f4(wb.w, x4[xb + 7], s_fp8);
+        float s = dot_fp8_u32_f4(wa.x, x4[xb + 0])
+                + dot_fp8_u32_f4(wa.y, x4[xb + 1])
+                + dot_fp8_u32_f4(wa.z, x4[xb + 2])
+                + dot_fp8_u32_f4(wa.w, x4[xb + 3])
+                + dot_fp8_u32_f4(wb.x, x4[xb + 4])
+                + dot_fp8_u32_f4(wb.y, x4[xb + 5])
+                + dot_fp8_u32_f4(wb.z, x4[xb + 6])
+                + dot_fp8_u32_f4(wb.w, x4[xb + 7]);
         acc = fmaf(sc, s, acc);
     }
     for (int off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
@@ -1486,7 +1484,7 @@ static __global__ void hy41_gemv_mxfp8(
 }
 
 // High-occupancy batched MXFP8 GEMV for small M (DFly B=7 & Verify T=8):
-// 4 rows/block, 1 KB LDS FP8 LUT (ds_load_b32, zero VMEM LUT traffic), 1x W for all M tokens!
+// 4 rows/block, hardware v_cvt_pk_f32_fp8 (0 LDS, 0 LUT traffic), 1x W for all M tokens!
 template <int M, typename OutT = float>
 static __global__ void hy41_gemv_mxfp8_m(
     const float *__restrict__ X,
@@ -1494,10 +1492,6 @@ static __global__ void hy41_gemv_mxfp8_m(
     const uint8_t *__restrict__ S,
     OutT *__restrict__ Y,
     int N, int K, bool add_out, int K_stride = 0) {
-    __shared__ float s_fp8[256];
-    s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
-    s_fp8[threadIdx.x + 128] = kFp8Lut[threadIdx.x + 128];
-    __syncthreads();
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
@@ -1523,12 +1517,12 @@ static __global__ void hy41_gemv_mxfp8_m(
 #pragma unroll
         for (int g = 0; g < 8; ++g) {
             const uint32_t w = words[g];
-            const float f0 = s_fp8[w & 0xFFu], f1 = s_fp8[(w >> 8) & 0xFFu],
-                        f2 = s_fp8[(w >> 16) & 0xFFu], f3 = s_fp8[(w >> 24) & 0xFFu];
+            const Float2 lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, 0);
+            const Float2 hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, 1);
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const float4 xv = x4[size_t(m) * k4 + xb + g];
-                s[m] = fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, s[m]))));
+                s[m] = fmaf(lo[0], xv.x, fmaf(lo[1], xv.y, fmaf(hi[0], xv.z, fmaf(hi[1], xv.w, s[m]))));
             }
         }
 #pragma unroll
@@ -1552,10 +1546,6 @@ static __global__ void hy41_gemv_mxfp8_k512(
     const uint8_t *__restrict__ S,
     float *__restrict__ Y,
     int N, bool add_out, int K_stride = 0) {
-    __shared__ float s_fp8[256];
-    s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
-    s_fp8[threadIdx.x + 128] = kFp8Lut[threadIdx.x + 128];
-    __syncthreads();
     const int hw = threadIdx.x >> 4;
     const int hl = threadIdx.x & 15;
     const int n = blockIdx.x * 8 + hw;
@@ -1567,14 +1557,14 @@ static __global__ void hy41_gemv_mxfp8_k512(
     const int xb = hl << 3;
     const uint4 wa = w16[2 * hl];
     const uint4 wb = w16[2 * hl + 1];
-    float s = dot_fp8_u32_f4(wa.x, x4[xb + 0], s_fp8)
-            + dot_fp8_u32_f4(wa.y, x4[xb + 1], s_fp8)
-            + dot_fp8_u32_f4(wa.z, x4[xb + 2], s_fp8)
-            + dot_fp8_u32_f4(wa.w, x4[xb + 3], s_fp8)
-            + dot_fp8_u32_f4(wb.x, x4[xb + 4], s_fp8)
-            + dot_fp8_u32_f4(wb.y, x4[xb + 5], s_fp8)
-            + dot_fp8_u32_f4(wb.z, x4[xb + 6], s_fp8)
-            + dot_fp8_u32_f4(wb.w, x4[xb + 7], s_fp8);
+    float s = dot_fp8_u32_f4(wa.x, x4[xb + 0])
+            + dot_fp8_u32_f4(wa.y, x4[xb + 1])
+            + dot_fp8_u32_f4(wa.z, x4[xb + 2])
+            + dot_fp8_u32_f4(wa.w, x4[xb + 3])
+            + dot_fp8_u32_f4(wb.x, x4[xb + 4])
+            + dot_fp8_u32_f4(wb.y, x4[xb + 5])
+            + dot_fp8_u32_f4(wb.z, x4[xb + 6])
+            + dot_fp8_u32_f4(wb.w, x4[xb + 7]);
     float acc = e8m0_to_f32(sr[hl]) * s;
     for (int off = 8; off; off >>= 1) acc += __shfl_xor(acc, off, 16);
     if (hl == 0) {
@@ -1590,10 +1580,6 @@ static __global__ void hy41_gemv_mxfp8_m_k512(
     const uint8_t *__restrict__ S,
     float *__restrict__ Y,
     int N, bool add_out, int K_stride = 0) {
-    __shared__ float s_fp8[256];
-    s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
-    s_fp8[threadIdx.x + 128] = kFp8Lut[threadIdx.x + 128];
-    __syncthreads();
     const int hw = threadIdx.x >> 4;
     const int hl = threadIdx.x & 15;
     const int n = blockIdx.x * 8 + hw;
@@ -1613,12 +1599,12 @@ static __global__ void hy41_gemv_mxfp8_m_k512(
 #pragma nounroll
     for (int g = 0; g < 8; ++g) {
         const uint32_t w = words[g];
-        const float f0 = s_fp8[w & 0xFFu], f1 = s_fp8[(w >> 8) & 0xFFu],
-                    f2 = s_fp8[(w >> 16) & 0xFFu], f3 = s_fp8[(w >> 24) & 0xFFu];
+        const Float2 lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, 0);
+        const Float2 hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, 1);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const float4 xv = x4[size_t(m) * 128 + xb + g];
-            s[m] = fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, s[m]))));
+            s[m] = fmaf(lo[0], xv.x, fmaf(lo[1], xv.y, fmaf(hi[0], xv.z, fmaf(hi[1], xv.w, s[m]))));
         }
     }
 #pragma unroll
@@ -1632,7 +1618,7 @@ static __global__ void hy41_gemv_mxfp8_m_k512(
     }
 }
 
-// Fused MXFP8 gate + up + SwiGLU GEMV for DFly MLP (M=1..8): 1x X read, 1 KB LDS LUT, -2 launches/layer!
+// Fused MXFP8 gate + up + SwiGLU GEMV for DFly MLP (M=1..8): 1x X read, hardware v_cvt_pk_f32_fp8, 0 LDS!
 template <int M>
 static __global__ void hy41_gemv_mxfp8_swiglu_m(
     const float *__restrict__ X,
@@ -1640,10 +1626,6 @@ static __global__ void hy41_gemv_mxfp8_swiglu_m(
     const uint8_t *__restrict__ Wu, const uint8_t *__restrict__ Su,
     float *__restrict__ Y,
     int N, int K) {
-    __shared__ float s_fp8[256];
-    s_fp8[threadIdx.x] = kFp8Lut[threadIdx.x];
-    s_fp8[threadIdx.x + 128] = kFp8Lut[threadIdx.x + 128];
-    __syncthreads();
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
@@ -1671,15 +1653,15 @@ static __global__ void hy41_gemv_mxfp8_swiglu_m(
 #pragma unroll
         for (int g = 0; g < 8; ++g) {
             const uint32_t w1 = gw[g], w2 = uw[g];
-            const float g0 = s_fp8[w1 & 0xFFu], g1 = s_fp8[(w1 >> 8) & 0xFFu],
-                        g2 = s_fp8[(w1 >> 16) & 0xFFu], g3 = s_fp8[(w1 >> 24) & 0xFFu];
-            const float u0 = s_fp8[w2 & 0xFFu], u1 = s_fp8[(w2 >> 8) & 0xFFu],
-                        u2 = s_fp8[(w2 >> 16) & 0xFFu], u3 = s_fp8[(w2 >> 24) & 0xFFu];
+            const Float2 glo = __builtin_amdgcn_cvt_pk_f32_fp8(w1, 0);
+            const Float2 ghi = __builtin_amdgcn_cvt_pk_f32_fp8(w1, 1);
+            const Float2 ulo = __builtin_amdgcn_cvt_pk_f32_fp8(w2, 0);
+            const Float2 uhi = __builtin_amdgcn_cvt_pk_f32_fp8(w2, 1);
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const float4 xv = x4[size_t(m) * k4 + xb + g];
-                sg_m[m] = fmaf(g0, xv.x, fmaf(g1, xv.y, fmaf(g2, xv.z, fmaf(g3, xv.w, sg_m[m]))));
-                su_m[m] = fmaf(u0, xv.x, fmaf(u1, xv.y, fmaf(u2, xv.z, fmaf(u3, xv.w, su_m[m]))));
+                sg_m[m] = fmaf(glo[0], xv.x, fmaf(glo[1], xv.y, fmaf(ghi[0], xv.z, fmaf(ghi[1], xv.w, sg_m[m]))));
+                su_m[m] = fmaf(ulo[0], xv.x, fmaf(ulo[1], xv.y, fmaf(uhi[0], xv.z, fmaf(uhi[1], xv.w, su_m[m]))));
             }
         }
 #pragma unroll
@@ -2484,20 +2466,21 @@ static __global__ void hy41_mla_attn_fp8(
         const float sc_c = kv_scales[size_t(slot) * 2 + 0];
         const float sc_k = kv_scales[size_t(slot) * 2 + 1];
         const uint4 kv4 = reinterpret_cast<const uint4 *>(kj)[lane];
-        const float k0 = kFp8Lut[kv4.x & 0xFFu], k1 = kFp8Lut[(kv4.x >> 8) & 0xFFu],
-                    k2 = kFp8Lut[(kv4.x >> 16) & 0xFFu], k3 = kFp8Lut[(kv4.x >> 24) & 0xFFu];
-        const float k4 = kFp8Lut[kv4.y & 0xFFu], k5 = kFp8Lut[(kv4.y >> 8) & 0xFFu],
-                    k6 = kFp8Lut[(kv4.y >> 16) & 0xFFu], k7 = kFp8Lut[(kv4.y >> 24) & 0xFFu];
-        const float k8 = kFp8Lut[kv4.z & 0xFFu], k9 = kFp8Lut[(kv4.z >> 8) & 0xFFu],
-                    k10 = kFp8Lut[(kv4.z >> 16) & 0xFFu], k11 = kFp8Lut[(kv4.z >> 24) & 0xFFu];
-        const float k12 = kFp8Lut[kv4.w & 0xFFu], k13 = kFp8Lut[(kv4.w >> 8) & 0xFFu],
-                    k14 = kFp8Lut[(kv4.w >> 16) & 0xFFu], k15 = kFp8Lut[(kv4.w >> 24) & 0xFFu];
+        const Float2 kv01 = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.x, 0), kv23 = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.x, 1);
+        const Float2 kv45 = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.y, 0), kv67 = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.y, 1);
+        const Float2 kv89 = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.z, 0), kvab = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.z, 1);
+        const Float2 kvcd = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.w, 0), kvef = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.w, 1);
+        const float k0 = kv01[0], k1 = kv01[1], k2 = kv23[0], k3 = kv23[1];
+        const float k4 = kv45[0], k5 = kv45[1], k6 = kv67[0], k7 = kv67[1];
+        const float k8 = kv89[0], k9 = kv89[1], k10 = kvab[0], k11 = kvab[1];
+        const float k12 = kvcd[0], k13 = kvcd[1], k14 = kvef[0], k15 = kvef[1];
         float dot_c = fmaf(q0.x, k0, fmaf(q0.y, k1, fmaf(q0.z, k2, q0.w * k3)))
                     + fmaf(q1.x, k4, fmaf(q1.y, k5, fmaf(q1.z, k6, q1.w * k7)))
                     + fmaf(q2.x, k8, fmaf(q2.y, k9, fmaf(q2.z, k10, q2.w * k11)))
                     + fmaf(q3.x, k12, fmaf(q3.y, k13, fmaf(q3.z, k14, q3.w * k15)));
         const uint16_t kp2 = reinterpret_cast<const uint16_t *>(kj + 512)[lane];
-        float dot_k = qr0 * kFp8Lut[kp2 & 0xFFu] + qr1 * kFp8Lut[kp2 >> 8];
+        const Float2 kpf = __builtin_amdgcn_cvt_pk_f32_fp8(uint32_t(kp2), 0);
+        float dot_k = qr0 * kpf[0] + qr1 * kpf[1];
         float dot = dot_c * sc_c + dot_k * sc_k;
         for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
         const float sc = dot * scale;
@@ -3502,20 +3485,21 @@ static __global__ void hy41_mla_attn_fp8_split(
             const float sc_c = kv_scales[size_t(slot) * 2 + 0];
             const float sc_k = kv_scales[size_t(slot) * 2 + 1];
             const uint4 kv4 = reinterpret_cast<const uint4 *>(kj)[lane];
-            const float k0 = kFp8Lut[kv4.x & 0xFFu], k1 = kFp8Lut[(kv4.x >> 8) & 0xFFu],
-                        k2 = kFp8Lut[(kv4.x >> 16) & 0xFFu], k3 = kFp8Lut[(kv4.x >> 24) & 0xFFu];
-            const float k4 = kFp8Lut[kv4.y & 0xFFu], k5 = kFp8Lut[(kv4.y >> 8) & 0xFFu],
-                        k6 = kFp8Lut[(kv4.y >> 16) & 0xFFu], k7 = kFp8Lut[(kv4.y >> 24) & 0xFFu];
-            const float k8 = kFp8Lut[kv4.z & 0xFFu], k9 = kFp8Lut[(kv4.z >> 8) & 0xFFu],
-                        k10 = kFp8Lut[(kv4.z >> 16) & 0xFFu], k11 = kFp8Lut[(kv4.z >> 24) & 0xFFu];
-            const float k12 = kFp8Lut[kv4.w & 0xFFu], k13 = kFp8Lut[(kv4.w >> 8) & 0xFFu],
-                        k14 = kFp8Lut[(kv4.w >> 16) & 0xFFu], k15 = kFp8Lut[(kv4.w >> 24) & 0xFFu];
+            const Float2 kv01 = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.x, 0), kv23 = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.x, 1);
+            const Float2 kv45 = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.y, 0), kv67 = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.y, 1);
+            const Float2 kv89 = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.z, 0), kvab = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.z, 1);
+            const Float2 kvcd = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.w, 0), kvef = __builtin_amdgcn_cvt_pk_f32_fp8(kv4.w, 1);
+            const float k0 = kv01[0], k1 = kv01[1], k2 = kv23[0], k3 = kv23[1];
+            const float k4 = kv45[0], k5 = kv45[1], k6 = kv67[0], k7 = kv67[1];
+            const float k8 = kv89[0], k9 = kv89[1], k10 = kvab[0], k11 = kvab[1];
+            const float k12 = kvcd[0], k13 = kvcd[1], k14 = kvef[0], k15 = kvef[1];
             float dot_c = fmaf(q0.x, k0, fmaf(q0.y, k1, fmaf(q0.z, k2, q0.w * k3)))
                         + fmaf(q1.x, k4, fmaf(q1.y, k5, fmaf(q1.z, k6, q1.w * k7)))
                         + fmaf(q2.x, k8, fmaf(q2.y, k9, fmaf(q2.z, k10, q2.w * k11)))
                         + fmaf(q3.x, k12, fmaf(q3.y, k13, fmaf(q3.z, k14, q3.w * k15)));
             const uint16_t kp2 = reinterpret_cast<const uint16_t *>(kj + 512)[lane];
-            float dot_k = qr0 * kFp8Lut[kp2 & 0xFFu] + qr1 * kFp8Lut[kp2 >> 8];
+            const Float2 kpf = __builtin_amdgcn_cvt_pk_f32_fp8(uint32_t(kp2), 0);
+            float dot_k = qr0 * kpf[0] + qr1 * kpf[1];
             float dot = dot_c * sc_c + dot_k * sc_k;
             for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
             const float sc = dot * scale;
