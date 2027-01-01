@@ -3184,7 +3184,9 @@ public:
             const int cols = (img.gw >> 1) + 1;
             const int count = rows * cols;
             detail::require(img.offset >= start_pos && img.offset + count <= n_p, "image span out of bounds");
-            detail::require(int(img.embeds.size()) == count * kHidden, "image embedding size mismatch");
+            if (img.offset + count > cached) {
+                detail::require(int(img.embeds.size()) == count * kHidden, "image embedding size mismatch");
+            }
             for (int p = start_pos; p < img.offset; ++p) {
                 pos3_full[0 * n_p + p] = start_idx;
                 pos3_full[1 * n_p + p] = start_idx;
