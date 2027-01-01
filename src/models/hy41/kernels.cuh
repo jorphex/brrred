@@ -934,10 +934,13 @@ static __global__ void hy41_hc_head_norm(
 
     const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
     float *yr = out + size_t(t) * 3072;
+    float reg[12];
     float cs = 0.0f;
-    for (int d = tid; d < 3072; d += 256) {
-        float v = xt[d] * p0 + xt[3072 + d] * p1 + xt[6144 + d] * p2 + xt[9216 + d] * p3;
-        yr[d] = v;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        const float v = xt[d] * p0 + xt[3072 + d] * p1 + xt[6144 + d] * p2 + xt[9216 + d] * p3;
+        reg[k] = v;
         cs += v * v;
     }
     for (int off = 16; off; off >>= 1) cs += __shfl_xor(cs, off, 32);
@@ -946,11 +949,15 @@ static __global__ void hy41_hc_head_norm(
     if (tid < 8) {
         float v = smem[tid];
         for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
-        smem[0] = rsqrtf(v / 3072.0f + rms_eps);
+        if (tid == 0) smem[0] = rsqrtf(v / 3072.0f + rms_eps);
     }
     __syncthreads();
     const float inv_c = smem[0];
-    for (int d = tid; d < 3072; d += 256) yr[d] = yr[d] * inv_c * bf16_to_f32(nw[d]);
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        yr[d] = reg[k] * inv_c * bf16_to_f32(nw[d]);
+    }
 }
 
 static __global__ void hy41_rms_norm_bf16(
@@ -1740,8 +1747,8 @@ static __global__ void hy41_gemm_mxfp8_wmma_m16(
     const int bn = blockIdx.x * 64;
     if (bn >= N) return;
 
-    __shared__ _Float16 sW[64][36]; // 4.5 KB (+4 pad eliminates LDS bank conflicts)
-    __shared__ _Float16 sX[16][36]; // 1.1 KB
+    __shared__ _Float16 sW[64][40]; // 5.0 KB (+8 pad: 16B-aligned ds_load_b128)
+    __shared__ _Float16 sX[16][40]; // 1.25 KB
     const int nblk = K >> 5;
 
     Float8 acc{};
@@ -1821,9 +1828,9 @@ static __global__ void hy41_gemm_mxfp8_wmma_swiglu(
     const int half = (lane >> 4) * 8;
     const int nblk = K >> 5;
 
-    __shared__ _Float16 sWg[64][36]; // 4.5 KB (+4 pad)
-    __shared__ _Float16 sWu[64][36]; // 4.5 KB (+4 pad)
-    __shared__ _Float16 sX[64][36];  // 4.5 KB (+4 pad, total 13.5 KB -> 4 blocks/CU, halves barriers!)
+    __shared__ _Float16 sWg[64][40]; // 5.0 KB (+8 pad: 16B-aligned ds_load_b128)
+    __shared__ _Float16 sWu[64][40]; // 5.0 KB (+8 pad)
+    __shared__ _Float16 sX[64][40];  // 5.0 KB (+8 pad, total 15.0 KB -> 4 blocks/CU)
 
     Float8 g0{}, g1{}, g2{}, g3{};
     Float8 u0{}, u1{}, u2{}, u3{};
@@ -1949,8 +1956,8 @@ static __global__ void hy41_gemm_mxfp8_wmma(
     const int bm = blockIdx.y * 64;
     if (bn >= N || bm >= M) return;
 
-    __shared__ _Float16 sW[128][36]; // 9.0 KB (+4 pad eliminates LDS bank conflicts)
-    __shared__ _Float16 sX[64][36];  // 4.5 KB
+    __shared__ _Float16 sW[128][40]; // 10.0 KB (+8 pad: 16B-aligned ds_load_b128)
+    __shared__ _Float16 sX[64][40];  //  5.0 KB (total 15.0 KB -> 4 blocks/CU)
     const int nblk = K >> 5;
 
     Float8 a0{}, a1{}, a2{}, a3{};
@@ -2560,6 +2567,7 @@ static __global__ void hy41_idx_q_rope(
     int T_pos3 = 0,
     bool per_tok = false) {
     const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x; // 32 threads
+    if (!per_tok && !d_pos3 && ((*d_pos) + t) < 2048) return;
     const int rpos = per_tok ? (d_pos[t] + (d_rope_delta ? d_rope_delta[t] : 0))
                              : hy41_mrope_pos(d_pos, d_rope_delta, d_pos3, t, T_pos3, i);
     const float a = float(rpos) * kRopeInvMla[i];
@@ -2995,22 +3003,25 @@ static __global__ void hy41_idx_top511(
     int32_t *out = top_g + size_t(t) * 511;
 
     __shared__ int hist[4][256]; // 4-bank replicated histogram -> 4x less LDS atomic contention at 64K-262K ctx
+    __shared__ int s_wt[8];
     __shared__ uint32_t prefix_s;
     __shared__ int need_s;
     __shared__ uint32_t thr_s;
-    const int hbank = (tid >> 5) & 3;
+    const int wave = tid >> 5, lane = tid & 31;
+    const int hbank = wave & 3;
     if (tid == 0) { prefix_s = 0; need_s = 511; }
     __syncthreads();
 
+    const int grp4 = grp >> 2;
+    const float4 *sc4 = reinterpret_cast<const float4 *>(sc);
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - pass * 8;
         const uint32_t mask = (pass == 0) ? 0u : (0xFFFFFFFFu << (shift + 8));
         hist[0][tid] = 0; hist[1][tid] = 0; hist[2][tid] = 0; hist[3][tid] = 0;
-        __syncthreads();
         const uint32_t pref = prefix_s;
+        const int rem = need_s;
+        __syncthreads();
         if (pass == 0) {
-            const int grp4 = grp >> 2;
-            const float4 *sc4 = reinterpret_cast<const float4 *>(sc);
             for (int g4 = tid; g4 < grp4; g4 += 256) {
                 const float4 v = sc4[g4];
                 atomicAdd(&hist[hbank][(idx_f2key(v.x) >> 24) & 255u], 1);
@@ -3021,24 +3032,48 @@ static __global__ void hy41_idx_top511(
             const int tail = (grp4 << 2) + tid;
             if (tail < grp) atomicAdd(&hist[hbank][(idx_f2key(sc[tail]) >> 24) & 255u], 1);
         } else {
-            for (int g = tid; g < grp; g += 256) {
-                uint32_t k = idx_f2key(sc[g]);
+            for (int g4 = tid; g4 < grp4; g4 += 256) {
+                const float4 v = sc4[g4];
+                const uint32_t kx = idx_f2key(v.x), ky = idx_f2key(v.y);
+                const uint32_t kz = idx_f2key(v.z), kw = idx_f2key(v.w);
+                if ((kx & mask) == pref) atomicAdd(&hist[hbank][(kx >> shift) & 255u], 1);
+                if ((ky & mask) == pref) atomicAdd(&hist[hbank][(ky >> shift) & 255u], 1);
+                if ((kz & mask) == pref) atomicAdd(&hist[hbank][(kz >> shift) & 255u], 1);
+                if ((kw & mask) == pref) atomicAdd(&hist[hbank][(kw >> shift) & 255u], 1);
+            }
+            const int tail = (grp4 << 2) + tid;
+            if (tail < grp) {
+                const uint32_t k = idx_f2key(sc[tail]);
                 if ((k & mask) == pref) atomicAdd(&hist[hbank][(k >> shift) & 255u], 1);
             }
         }
         __syncthreads();
-        hist[0][tid] += hist[1][tid] + hist[2][tid] + hist[3][tid];
+        const int rev_b = 255 - tid;
+        const int c = hist[0][rev_b] + hist[1][rev_b] + hist[2][rev_b] + hist[3][rev_b];
+        int wi = c;
+#pragma unroll
+        for (int step = 1; step < 32; step <<= 1) {
+            const int other = __shfl_up(wi, step, 32);
+            if (lane >= step) wi += other;
+        }
+        if (lane == 31) s_wt[wave] = wi;
         __syncthreads();
-        if (tid == 0) {
-            int rem = need_s;
-            for (int b = 255; b >= 0; --b) {
-                if (hist[0][b] >= rem) {
-                    prefix_s = pref | (uint32_t(b) << shift);
-                    need_s = rem;
-                    break;
-                }
-                rem -= hist[0][b];
+        if (wave == 0) {
+            int wt = (lane < 8) ? s_wt[lane] : 0;
+            int incl = wt;
+#pragma unroll
+            for (int step = 1; step < 8; step <<= 1) {
+                const int other = __shfl_up(incl, step, 32);
+                if (lane >= step) incl += other;
             }
+            if (lane < 8) s_wt[lane] = incl - wt;
+        }
+        __syncthreads();
+        const int incl = s_wt[wave] + wi;
+        const int excl = incl - c;
+        if (excl < rem && incl >= rem) {
+            prefix_s = pref | (uint32_t(rev_b) << shift);
+            need_s = rem - excl;
         }
         __syncthreads();
     }
@@ -3049,7 +3084,6 @@ static __global__ void hy41_idx_top511(
     // Deterministic parallel compaction: ascending pool order, cutoff ties broken by smallest pool g.
     __shared__ uint32_t wtot[8];
     __shared__ uint32_t chunk_tot;
-    const int wave = tid >> 5, lane = tid & 31;
     const uint32_t lane_mask = (1u << lane) - 1u;
     uint32_t gt_running = 0, eq_running = 0;
     for (int base = 0; base < grp; base += 256) {
@@ -3351,7 +3385,7 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
 
     __shared__ _Float16 sK[16][520];  // 16.25 KB (+8 pad)
     __shared__ _Float16 sKr[16][72];  //  2.25 KB (+8 pad, bank-free)
-    __shared__ float sS[4][16][16];   //  4 KB (total 22.5 KB -> 2x CU occupancy)
+    __shared__ float sS[4][16][17];   //  4.25 KB (+1 pad eliminates 8-way LDS bank conflicts, keeps 2 WGs/CU)
 
     // Load Q_abs [h_cnt, 512] and Q_rope [h_cnt, 64] directly into wave registers
     Half8 q_reg[8] = {};
@@ -3379,14 +3413,16 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
     float m_max = -1e30f;
     float l_sum = 0.0f;
 
+    const int kc = (tid & 31) * 16; // 32 lanes cover 512 bytes = 1 contiguous KV row per wave!
+    const int kr0 = tid >> 5;       // 4 waves x 4 passes = 16 rows
     for (int k0 = a; k0 < b; k0 += 16) {
         const int k_cnt = min(16, b - k0);
-        // Load 16 FP8 KV rows into sK[16][512] + sKr[16][64] (128 threads = 16 rows x 8 chunks of 64)
+        // Load 16 FP8 KV rows into sK[16][512] + sKr[16][64] with coalesced 1-row/wave reads.
+#pragma unroll
         for (int pass = 0; pass < 4; ++pass) {
-            const int row = (tid >> 3);
-            const int col = ((tid & 7) + pass * 8) * 16;
+            const int row = kr0 + pass * 4;
             const int j = k0 + row;
-            Half2 *dst2 = reinterpret_cast<Half2 *>(&sK[row][col]);
+            Half2 *dst2 = reinterpret_cast<Half2 *>(&sK[row][kc]);
             if (j < b) {
                 const int lslot = sparse ? ((j < 2044) ? (tg[j >> 2] * 4 + (j & 3)) : (tail_start + (j - 2044)))
                                          : (is_swa ? (j % cache_cap) : j);
@@ -3394,7 +3430,7 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
                 const _Float16 sc_c = _Float16(kv_scales[size_t(slot) * 2 + 0]);
                 const Half2 hsc = {sc_c, sc_c};
                 uint4 kv4;
-                __builtin_memcpy(&kv4, kv + size_t(slot) * 576 + col, 16);
+                __builtin_memcpy(&kv4, kv + size_t(slot) * 576 + kc, 16);
                 dst2[0] = fp8x2_to_half2<0>(kv4.x) * hsc;
                 dst2[1] = fp8x2_to_half2<1>(kv4.x) * hsc;
                 dst2[2] = fp8x2_to_half2<0>(kv4.y) * hsc;
@@ -3608,7 +3644,7 @@ static __global__ void hy41_mla_attn_fp8_split(
     }
 }
 
-// Grid: (local_NH, T), block: 256.
+// Grid: (local_NH, T), block: 128 (4 waves x float4 = 512 dims, 2x occupancy + 4x fewer memory ops).
 static __global__ void hy41_mla_attn_combine(
     const float *__restrict__ part_acc,
     const float *__restrict__ part_m,
@@ -3639,18 +3675,20 @@ static __global__ void hy41_mla_attn_combine(
     }
     __syncthreads();
     const float inv = s_inv;
-    float a0 = 0.0f, a1 = 0.0f;
+    float4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int s = 0; s < ns; ++s) {
         const float w = sw[s];
         if (w > 0.0f) {
             const float *p = part_acc + ((size_t(t) * n_splits + s) * NH + h) * 512;
-            a0 = fmaf(w, p[tid], a0);
-            a1 = fmaf(w, p[tid + 256], a1);
+            const float4 pv = reinterpret_cast<const float4 *>(p)[tid];
+            acc.x = fmaf(w, pv.x, acc.x);
+            acc.y = fmaf(w, pv.y, acc.y);
+            acc.z = fmaf(w, pv.z, acc.z);
+            acc.w = fmaf(w, pv.w, acc.w);
         }
     }
-    float *out = lat_out + th * 512;
-    out[tid]       = a0 * inv;
-    out[tid + 256] = a1 * inv;
+    float4 *out4 = reinterpret_cast<float4 *>(lat_out + th * 512);
+    out4[tid] = {acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv};
 }
 
 // WMMA W_UK for prefill (T > 1): q_abs[T, NH, 512] = q_nope[T, NH, 192] @ W_UK[NH, 512, 192]^T
@@ -3946,12 +3984,23 @@ static __global__ void hy41_mla_v_gate(
 }
 
 static __global__ void hy41_swiglu_mul(float *__restrict__ gate, const float *__restrict__ up, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) gate[i] = hy_silu(gate[i]) * up[i];
+    const int i4 = blockIdx.x * 256 + threadIdx.x;
+    const int base = i4 * 4;
+    if (base + 3 < n) {
+        float4 gv = reinterpret_cast<const float4 *>(gate)[i4];
+        const float4 uv = reinterpret_cast<const float4 *>(up)[i4];
+        gv.x = hy_silu(gv.x) * uv.x;
+        gv.y = hy_silu(gv.y) * uv.y;
+        gv.z = hy_silu(gv.z) * uv.z;
+        gv.w = hy_silu(gv.w) * uv.w;
+        reinterpret_cast<float4 *>(gate)[i4] = gv;
+    } else {
+        for (int i = base; i < n && i < base + 4; ++i) gate[i] = hy_silu(gate[i]) * up[i];
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Wave-parallel MoE Router (1 wave = 32 lanes, 16 experts/lane -> 45x faster!)
+// Wave-parallel MoE Router (1 wave = 32 lanes, 16 experts/lane, coalesced + low VGPR!)
 // ---------------------------------------------------------------------------
 static __global__ void hy41_moe_router(
     const float *__restrict__ logits,
@@ -3964,19 +4013,19 @@ static __global__ void hy41_moe_router(
     float pr[16], sel[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
-        const int e = lane * 16 + i;
+        const int e = i * 32 + lane;
         pr[i] = hy_sig(lg[e]);
         sel[i] = pr[i] + bias[e];
     }
-    int out_e[16];
-    float out_p[16];
+    int my_e = 512;
+    float my_p = 0.0f;
     float sum = 0.0f;
     for (int k = 0; k < 16; ++k) {
         float best_s = -1e30f, best_p = 0.0f;
         int best_e = 512, best_i = -1;
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-            if (sel[i] > best_s) { best_s = sel[i]; best_p = pr[i]; best_e = lane * 16 + i; best_i = i; }
+            if (sel[i] > best_s) { best_s = sel[i]; best_p = pr[i]; best_e = i * 32 + lane; best_i = i; }
         }
         float ws = best_s, wp = best_p;
         int we = best_e;
@@ -3988,14 +4037,13 @@ static __global__ void hy41_moe_router(
             if (os > ws || (os == ws && oe < we)) { ws = os; wp = op; we = oe; }
         }
         if (we == best_e && best_i >= 0) sel[best_i] = -1e30f;
-        out_e[k] = we;
-        out_p[k] = wp;
+        if (lane == k) { my_e = we; my_p = wp; }
         sum += wp;
     }
     if (lane < 16) {
         const float inv = routed_scale / (sum + 1e-20f);
-        top_idx[size_t(t) * 16 + lane] = out_e[lane];
-        top_w[size_t(t) * 16 + lane] = out_p[lane] * inv;
+        top_idx[size_t(t) * 16 + lane] = my_e;
+        top_w[size_t(t) * 16 + lane] = my_p * inv;
     }
 }
 
@@ -4125,6 +4173,7 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
     _Float16 *__restrict__ h_mid,
     float swiglu_limit) {
     const int num_tiles = *e_num_tiles;
+    if (int(blockIdx.y) >= num_tiles) return;
     const int tid = threadIdx.x;
     const int wave = tid >> 5; // 0..3 -> 64 output rows (16/wave)
     const int lane = tid & 31;
@@ -4271,6 +4320,7 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
     const uint8_t *__restrict__ dn_scale,
     float *__restrict__ slot_out) {
     const int num_tiles = *e_num_tiles;
+    if (int(blockIdx.y) >= num_tiles) return;
     const int tid = threadIdx.x;
     const int wave = tid >> 5; // 0..3 -> 64 output rows
     const int lane = tid & 31;
@@ -4425,6 +4475,7 @@ static __global__ void hy41_moe_mxfp4_gate_up_ver(
     float *__restrict__ h_mid,
     float swiglu_limit) {
     const int num_act = *e_num_active;
+    if (int(blockIdx.y) >= num_act) return;
     __shared__ float2 s_fp4[256];
     s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
     s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
@@ -4450,7 +4501,7 @@ static __global__ void hy41_moe_mxfp4_gate_up_ver(
             const int ts0 = e_tok[start];
             const float4 *z0 = reinterpret_cast<const float4 *>(z + size_t(ts0 >> 4) * 1536);
             float ag0 = 0.0f, au0 = 0.0f;
-#pragma unroll
+#pragma nounroll
             for (int b = hl; b < 48; b += 16) {
                 const float4 *zb = z0 + (b << 3);
                 ag0 = fmaf(e8m0_to_f32(gs[b]), dot_fp4_blk32(gp[b], zb, s_fp4), ag0);
@@ -4472,7 +4523,7 @@ static __global__ void hy41_moe_mxfp4_gate_up_ver(
             const float4 *z0 = reinterpret_cast<const float4 *>(z + size_t(ts0 >> 4) * 1536);
             const float4 *z1 = reinterpret_cast<const float4 *>(z + size_t(ts1 >> 4) * 1536);
             float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
-#pragma unroll
+#pragma nounroll
             for (int b = hl; b < 48; b += 16) {
                 // Keep only ONE Fp4Dequant32 (32 VGPRs) live at a time for higher CU occupancy!
                 {
@@ -4508,7 +4559,7 @@ static __global__ void hy41_moe_mxfp4_gate_up_ver(
             au[c] = 0.0f;
         }
 
-#pragma unroll
+#pragma nounroll
         for (int b = hl; b < 48; b += 16) {
             {
                 const Fp4Dequant32 gq = dequant_fp4_blk32(gp[b], s_fp4);
@@ -4555,6 +4606,7 @@ static __global__ void hy41_moe_mxfp4_down_ver(
     const uint8_t *__restrict__ dn_scale,
     float *__restrict__ slot_out) {
     const int num_act = *e_num_active;
+    if (int(blockIdx.y) >= num_act) return;
     __shared__ float2 s_fp4[256];
     s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
     s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
@@ -4577,7 +4629,7 @@ static __global__ void hy41_moe_mxfp4_down_ver(
             const int ts0 = e_tok[start];
             const float4 *h0 = reinterpret_cast<const float4 *>(h_mid + size_t(ts0) * 1536);
             float a0 = 0.0f;
-#pragma unroll
+#pragma nounroll
             for (int b = hl; b < 48; b += 16)
                 a0 = fmaf(e8m0_to_f32(ds[b]), dot_fp4_blk32(dp[b], h0 + (b << 3), s_fp4), a0);
             for (int off = 8; off; off >>= 1) a0 += __shfl_xor(a0, off, 16);
@@ -4589,7 +4641,7 @@ static __global__ void hy41_moe_mxfp4_down_ver(
             const float4 *h0 = reinterpret_cast<const float4 *>(h_mid + size_t(ts0) * 1536);
             const float4 *h1 = reinterpret_cast<const float4 *>(h_mid + size_t(ts1) * 1536);
             float a0 = 0.0f, a1 = 0.0f;
-#pragma unroll
+#pragma nounroll
             for (int b = hl; b < 48; b += 16) {
                 const Fp4Dequant32 dq = dequant_fp4_blk32(dp[b], s_fp4);
                 const float dsc = e8m0_to_f32(ds[b]);
@@ -4614,7 +4666,7 @@ static __global__ void hy41_moe_mxfp4_down_ver(
             acc[c] = 0.0f;
         }
 
-#pragma unroll
+#pragma nounroll
         for (int b = hl; b < 48; b += 16) {
             const Fp4Dequant32 dq = dequant_fp4_blk32(dp[b], s_fp4);
             const float dsc = e8m0_to_f32(ds[b]);
@@ -4660,7 +4712,7 @@ static __global__ void hy41_moe_mxfp4_gate_up_v4(
     const uint8_t *us = gu_scale + u_row * 48;
 
     float ag = 0.0f, au = 0.0f;
-#pragma unroll
+#pragma nounroll
     for (int b = hl; b < 48; b += 16) {
         const float4 *zb = z4 + (b << 3);
         ag = fmaf(e8m0_to_f32(gs[b]), dot_fp4_blk32(gp[b], zb, s_fp4), ag);
@@ -5266,8 +5318,6 @@ static __global__ void hy41_argmax_local(
     float *__restrict__ out_val, int32_t *__restrict__ out_idx) {
     const int row = blockIdx.x, tid = threadIdx.x;
     const float *lg = logits + size_t(row) * n_local;
-    __shared__ float sv[256];
-    __shared__ int32_t si[256];
     float bv = -INFINITY;
     int32_t bi = INT32_MAX;
     for (int i = tid; i < n_local; i += 256) {
@@ -5275,17 +5325,25 @@ static __global__ void hy41_argmax_local(
         const int32_t id = vocab_offset + i;
         if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
     }
-    sv[tid] = bv;
-    si[tid] = bi;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s && (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid]))) {
-            sv[tid] = sv[tid + s];
-            si[tid] = si[tid + s];
-        }
-        __syncthreads();
+    for (int off = 16; off; off >>= 1) {
+        const float ov = __shfl_xor(bv, off, 32);
+        const int32_t oi = __shfl_xor(bi, off, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
-    if (tid == 0) { out_val[row] = sv[0]; out_idx[row] = si[0]; }
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid < 8) {
+        float wv = sv[tid];
+        int32_t wi = si[tid];
+        for (int off = 4; off; off >>= 1) {
+            const float ov = __shfl_xor(wv, off, 8);
+            const int32_t oi = __shfl_xor(wi, off, 8);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (tid == 0) { out_val[row] = wv; out_idx[row] = wi; }
+    }
 }
 
 } // namespace engine::hy41
