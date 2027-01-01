@@ -9,6 +9,8 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -67,13 +69,34 @@ inline int64_t parse_int(const std::string &s, size_t &p) {
     bool neg = false;
     if (p < s.size() && s[p] == '-') { neg = true; ++p; }
     require(p < s.size() && std::isdigit(static_cast<unsigned char>(s[p])), "safetensors json: expected int");
-    int64_t v = 0;
-    while (p < s.size() && std::isdigit(static_cast<unsigned char>(s[p])))
-        v = v * 10 + (s[p++] - '0');
-    return neg ? -v : v;
+    uint64_t v = 0;
+    const uint64_t limit = neg ? (uint64_t(INT64_MAX) + 1ULL) : uint64_t(INT64_MAX);
+    while (p < s.size() && std::isdigit(static_cast<unsigned char>(s[p]))) {
+        const uint64_t d = uint64_t(s[p++] - '0');
+        require(v <= (limit - d) / 10ULL, "safetensors json: int overflow");
+        v = v * 10ULL + d;
+    }
+    if (neg) return (v == uint64_t(INT64_MAX) + 1ULL) ? INT64_MIN : -int64_t(v);
+    return int64_t(v);
 }
 
-inline void skip_value(const std::string &s, size_t &p) {
+inline bool pread_all_raw(int fd, void *dst, size_t nbytes, off_t off) {
+    uint8_t *out = static_cast<uint8_t *>(dst);
+    size_t done = 0;
+    while (done < nbytes) {
+        ssize_t r = ::pread(fd, out + done, nbytes - done, off + off_t(done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += size_t(r);
+    }
+    return true;
+}
+
+inline void skip_value(const std::string &s, size_t &p, int depth = 0) {
+    require(depth < 64, "safetensors json: max nesting depth exceeded");
     skip_ws(s, p);
     require(p < s.size(), "safetensors json: unexpected eof");
     char c = s[p];
@@ -85,7 +108,7 @@ inline void skip_value(const std::string &s, size_t &p) {
         while (p < s.size()) {
             (void)parse_str(s, p);
             skip_ws(s, p); require(p < s.size() && s[p] == ':', "expected ':'"); ++p;
-            skip_value(s, p);
+            skip_value(s, p, depth + 1);
             skip_ws(s, p);
             if (p < s.size() && s[p] == ',') { ++p; continue; }
             require(p < s.size() && s[p] == '}', "expected '}'"); ++p; return;
@@ -96,7 +119,7 @@ inline void skip_value(const std::string &s, size_t &p) {
         skip_ws(s, p);
         if (p < s.size() && s[p] == ']') { ++p; return; }
         while (p < s.size()) {
-            skip_value(s, p);
+            skip_value(s, p, depth + 1);
             skip_ws(s, p);
             if (p < s.size() && s[p] == ',') { ++p; continue; }
             require(p < s.size() && s[p] == ']', "expected ']'"); ++p; return;
@@ -118,6 +141,8 @@ class SafetensorsModel {
         std::lock_guard<std::mutex> lk(fd_mu_);
         auto it = fds_.find(shard);
         if (it != fds_.end()) return it->second;
+        detail::require(!shard.empty() && shard[0] != '/' && shard.find("..") == std::string::npos,
+                        ("invalid shard name: " + shard).c_str());
         std::string path = dir_ + "/" + shard;
         int fd = ::open(path.c_str(), O_RDONLY);
         detail::require(fd >= 0, ("failed to open shard: " + path).c_str());
@@ -127,12 +152,16 @@ class SafetensorsModel {
 
     void parse_shard_header(const std::string &shard) {
         int fd = get_fd(shard);
+        struct stat st_buf{};
+        detail::require(::fstat(fd, &st_buf) == 0 && st_buf.st_size >= 8, "safetensors shard stat failed");
+        const uint64_t file_size = uint64_t(st_buf.st_size);
         uint64_t hlen = 0;
-        detail::require(::pread(fd, &hlen, 8, 0) == 8, "safetensors header len");
-        detail::require(hlen > 0 && hlen < (64ULL << 20), "safetensors header bounds");
+        detail::require(detail::pread_all_raw(fd, &hlen, 8, 0), "safetensors header len");
+        detail::require(hlen > 0 && hlen < (64ULL << 20) && 8ULL + hlen <= file_size, "safetensors header bounds");
         std::string hdr(hlen, '\0');
-        detail::require(::pread(fd, hdr.data(), hlen, 8) == ssize_t(hlen), "safetensors header read");
+        detail::require(detail::pread_all_raw(fd, hdr.data(), size_t(hlen), 8), "safetensors header read");
         const uint64_t base = 8 + hlen;
+        const uint64_t data_size = file_size - base;
         size_t p = 0;
         detail::skip_ws(hdr, p);
         detail::require(p < hdr.size() && hdr[p] == '{', "shard header '{'");
@@ -179,11 +208,15 @@ class SafetensorsModel {
                         detail::skip_ws(hdr, p);
                         detail::require(p < hdr.size() && hdr[p] == '[', "offsets '['");
                         ++p;
-                        off0 = uint64_t(detail::parse_int(hdr, p));
+                        const int64_t s_off0 = detail::parse_int(hdr, p);
                         detail::skip_ws(hdr, p);
                         detail::require(p < hdr.size() && hdr[p] == ',', "offsets ','");
                         ++p;
-                        off1 = uint64_t(detail::parse_int(hdr, p));
+                        const int64_t s_off1 = detail::parse_int(hdr, p);
+                        detail::require(s_off0 >= 0 && s_off1 >= s_off0 && uint64_t(s_off1) <= data_size,
+                                        "safetensors data_offsets out of bounds");
+                        off0 = uint64_t(s_off0);
+                        off1 = uint64_t(s_off1);
                         detail::skip_ws(hdr, p);
                         detail::require(p < hdr.size() && hdr[p] == ']', "offsets ']'");
                         ++p;
@@ -221,15 +254,16 @@ public:
         std::unordered_map<std::string, bool> seen;
         while (pos < text.size()) {
             detail::skip_ws(text, pos);
+            detail::require(pos < text.size(), "index.json unexpected eof");
             if (text[pos] == '}') break;
             (void)detail::parse_str(text, pos);
             detail::skip_ws(text, pos);
-            detail::require(text[pos] == ':', "index ':'");
+            detail::require(pos < text.size() && text[pos] == ':', "index ':'");
             ++pos;
             std::string shard = detail::parse_str(text, pos);
             if (!seen[shard]) { seen[shard] = true; shards.push_back(shard); }
             detail::skip_ws(text, pos);
-            if (text[pos] == ',') ++pos;
+            if (pos < text.size() && text[pos] == ',') ++pos;
         }
         for (const auto &sh : shards) parse_shard_header(sh);
     }
@@ -249,15 +283,11 @@ public:
     void read_slice(const std::string &name, uint64_t byte_off, uint64_t nbytes, void *dst,
                     bool evict = true) const {
         const auto &t = info(name);
-        detail::require(byte_off + nbytes <= t.nbytes, ("slice out of bounds: " + name).c_str());
+        detail::require(byte_off <= t.nbytes && nbytes <= t.nbytes - byte_off,
+                        ("slice out of bounds: " + name).c_str());
         int fd = get_fd(t.shard);
-        uint8_t *out = static_cast<uint8_t *>(dst);
-        uint64_t done = 0;
-        while (done < nbytes) {
-            ssize_t r = ::pread(fd, out + done, nbytes - done, off_t(t.data_offset + byte_off + done));
-            detail::require(r > 0, ("pread failed: " + name).c_str());
-            done += uint64_t(r);
-        }
+        detail::require(detail::pread_all_raw(fd, dst, size_t(nbytes), off_t(t.data_offset + byte_off)),
+                        ("pread failed: " + name).c_str());
         // Evict large disjoint weight chunks (>= 16 MiB, e.g. EP expert slices) so loading >62 GiB doesn't thrash page cache.
         if (evict && nbytes >= (16ULL << 20)) {
             (void)::posix_fadvise(fd, off_t(t.data_offset + byte_off), off_t(nbytes), POSIX_FADV_DONTNEED);
@@ -420,7 +450,9 @@ public:
             base_offs[m] = ti.data_offset;
         }
         const auto &lt = sf.info("model.layers.1.engram_layer.lookup_table");
-        const size_t n_lt = lt.nbytes / 4;
+        detail::require((lt.nbytes % 4) == 0 && (lt.nbytes / 4) <= size_t(kVocab),
+                        "engram lookup_table size exceeds kVocab");
+        const size_t n_lt = size_t(lt.nbytes / 4);
         token_map.resize(kVocab);
         sf.read_all("model.layers.1.engram_layer.lookup_table", token_map.data(), lt.nbytes);
         for (size_t i = n_lt; i < kVocab; ++i) token_map[i] = int32_t(i);
@@ -460,12 +492,16 @@ public:
             }
         }
         const int total = T * kCols;
+        std::atomic<bool> io_err{false};
         pool_->run([&](int tid) {
             for (int idx = tid; idx < total; idx += kThreads) {
                 const uint64_t foff = base + row_ids[idx] * kRowDim * 2ULL;
-                (void)::pread(fd, out_bf16 + size_t(idx) * kRowDim, kRowDim * 2ULL, off_t(foff));
+                if (!detail::pread_all_raw(fd, out_bf16 + size_t(idx) * kRowDim, kRowDim * 2ULL, off_t(foff))) {
+                    io_err.store(true, std::memory_order_relaxed);
+                }
             }
         });
+        detail::require(!io_err.load(std::memory_order_relaxed), "engram fetch pread failed");
     }
 
     // Parallel fetch of a single Engram module `mod` (0..3) for token range [t_begin, t_end) into T_stride-strided buffer.
@@ -508,6 +544,7 @@ public:
                 rids[base_i + 8 + h] = (r2 % pr[8 + h]) + off[8 + h];
             }
         }
+        std::atomic<bool> io_err{false};
         pool_->run([&](int tid) {
             for (int idx = tid; idx < total; idx += kThreads) {
                 const int ti = idx / kCols;
@@ -515,9 +552,12 @@ public:
                 const int t = t_begin + ti;
                 const uint64_t foff = base_offs[mod] + rids[idx] * kRowDim * 2ULL;
                 uint16_t *dst = out_bf16 + ((size_t(mod) * T_stride + t) * kCols + col) * kRowDim;
-                (void)::pread(fds[mod], dst, kRowDim * 2ULL, off_t(foff));
+                if (!detail::pread_all_raw(fds[mod], dst, kRowDim * 2ULL, off_t(foff))) {
+                    io_err.store(true, std::memory_order_relaxed);
+                }
             }
         });
+        detail::require(!io_err.load(std::memory_order_relaxed), "engram fetch_mod_batch_range pread failed");
     }
 
     // Parallel fetch of ALL 4 modules for token range [t_begin, t_end) into a T_stride-strided batch buffer.
@@ -556,6 +596,7 @@ public:
                 }
             }
         }
+        std::atomic<bool> io_err{false};
         pool_->run([&](int tid) {
             for (int idx = tid; idx < total; idx += kThreads) {
                 const int mod = idx / (n_tok * kCols);
@@ -565,9 +606,12 @@ public:
                 const int t = t_begin + ti;
                 const uint64_t foff = base_offs[mod] + row_ids[idx] * kRowDim * 2ULL;
                 uint16_t *dst = out_bf16 + ((size_t(mod) * T_stride + t) * kCols + col) * kRowDim;
-                (void)::pread(fds[mod], dst, kRowDim * 2ULL, off_t(foff));
+                if (!detail::pread_all_raw(fds[mod], dst, kRowDim * 2ULL, off_t(foff))) {
+                    io_err.store(true, std::memory_order_relaxed);
+                }
             }
         });
+        detail::require(!io_err.load(std::memory_order_relaxed), "engram fetch_all4_batch_range pread failed");
     }
 
     // Parallel QD=32 fetch of ALL 4 modules for a small batch of T tokens (e.g. T=8 verify = 512 rows in 1 call!).
@@ -605,13 +649,17 @@ public:
                 row_ids[mod * 16 + 8 + h] = (r2 % pr[8 + h]) + off[8 + h];
             }
         }
+        std::atomic<bool> io_err{false};
         pool_->run([&](int tid) {
             for (int idx = tid; idx < 64; idx += kThreads) {
                 const int mod = idx >> 4;
                 const uint64_t foff = base_offs[mod] + row_ids[idx] * kRowDim * 2ULL;
-                (void)::pread(fds[mod], out_bf16 + size_t(idx) * kRowDim, kRowDim * 2ULL, off_t(foff));
+                if (!detail::pread_all_raw(fds[mod], out_bf16 + size_t(idx) * kRowDim, kRowDim * 2ULL, off_t(foff))) {
+                    io_err.store(true, std::memory_order_relaxed);
+                }
             }
         });
+        detail::require(!io_err.load(std::memory_order_relaxed), "engram fetch_all4_decode pread failed");
     }
 };
 

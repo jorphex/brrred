@@ -434,7 +434,7 @@ int main(int argc, char **argv) try {
                                 else img.embeds = eng.encode_image(rgbs[i].data(), pi.gh, pi.gw);
                                 enc_imgs.push_back(std::move(img));
                             }
-                            first_tok = eng.prefill_with_images(qr.ids.data(), n_p, cached, enc_imgs, true);
+                            first_tok = eng.prefill_with_images(qr.ids.data(), n_p, cached, enc_imgs, true, sig);
                         }
                     } catch (const std::exception &e) {
                         std::fprintf(stderr, "hy41 prefill error (req %lld): %s\n", (long long)qr.id, e.what());
@@ -854,7 +854,7 @@ int main(int argc, char **argv) try {
                 }
                 last_img_sig = sig;
                 pending_imgs.clear();
-                first_tok = eng.prefill_with_images(ids.data(), n_p, cached, enc_imgs, true);
+                first_tok = eng.prefill_with_images(ids.data(), n_p, cached, enc_imgs, true, sig);
             }
             const double pp_s = std::chrono::duration<double>(Clock::now() - t_pp0).count();
             const double pp_tps = (pp_s > 0.0) ? double(n_p - cached) / pp_s : 0.0;

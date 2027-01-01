@@ -2123,7 +2123,8 @@ static __global__ void hy41_inject_vis_hc(
     const float *src = vis + size_t(k) * 3072;
     float *dst = x + size_t(t) * 12288;
     for (int d = threadIdx.x; d < 3072; d += blockDim.x) {
-        const float v = src[d];
+        // Round to BF16 on Rank 0 so all 3 TP ranks hold bit-identical visual inputs after P2P broadcast.
+        const float v = bf16_to_f32(f32_to_bf16(src[d]));
         dst[0 * 3072 + d] = v;
         dst[1 * 3072 + d] = v;
         dst[2 * 3072 + d] = v;
@@ -2629,7 +2630,10 @@ static __global__ void hy41_idx_prefill_pools(
     const float *__restrict__ kn_w,
     _Float16 *__restrict__ pool_k,
     int pos0, int g_start, float rms_eps,
-    const int32_t *__restrict__ blk_tbl = nullptr) {
+    const int32_t *__restrict__ blk_tbl = nullptr,
+    const int32_t *__restrict__ d_rope_delta = nullptr,
+    const int32_t *__restrict__ d_pos3 = nullptr,
+    int T_pos3 = 0) {
     const int g = g_start + blockIdx.x;
     const int pg = hy41_phys_pool(blk_tbl, g);
     const int d = threadIdx.x;
@@ -2663,7 +2667,16 @@ static __global__ void hy41_idx_prefill_pools(
         pool_k[size_t(pg) * 128 + d] = _Float16(s_pool[d]);
     } else if (d < 96) {
         const int i = d - 64;
-        const float a = float(g * 4) * kRopeInvMla[i];
+        int rpos;
+        if (d_pos3 && T_pos3 > 0) {
+            const int t0 = g * 4 - pos0;
+            if (t0 >= 0 && t0 < T_pos3) rpos = hy41_mrope_pos(nullptr, nullptr, d_pos3, t0, T_pos3, i);
+            else if (t0 < 0) rpos = hy41_mrope_pos(nullptr, nullptr, d_pos3, 0, T_pos3, i) + t0;
+            else rpos = g * 4 + (d_rope_delta ? *d_rope_delta : 0);
+        } else {
+            rpos = g * 4 + (d_rope_delta ? *d_rope_delta : 0);
+        }
+        const float a = float(rpos) * kRopeInvMla[i];
         float s, c;
         __sincosf(a, &s, &c);
         const float x0 = s_pool[64 + 2 * i], x1 = s_pool[64 + 2 * i + 1];
@@ -2689,7 +2702,10 @@ static __global__ void hy41_idx_update_pools(
     const int32_t *__restrict__ d_mla_base = nullptr,
     const int32_t *__restrict__ d_slot_idx = nullptr,
     bool per_tok = false,
-    const int32_t *__restrict__ blk_tbl = nullptr) {
+    const int32_t *__restrict__ blk_tbl = nullptr,
+    const int32_t *__restrict__ d_rope_delta = nullptr,
+    const int32_t *__restrict__ d_pos3 = nullptr,
+    int T_pos3 = 0) {
     const int d = threadIdx.x; // 0..127
     __shared__ float s_ik[128];
     __shared__ float s_pool[128];
@@ -2772,7 +2788,17 @@ static __global__ void hy41_idx_update_pools(
                 pk_r[size_t(pg) * 128 + d] = _Float16(s_pool[d]);
             } else if (d < 96) {
                 const int i = d - 64;
-                const float a = float(g * 4) * kRopeInvMla[i];
+                int rpos;
+                if (d_pos3 && !per_tok && T_pos3 > 0) {
+                    const int t0 = g * 4 - pos0;
+                    if (t0 >= 0 && t0 < T_pos3) rpos = hy41_mrope_pos(nullptr, nullptr, d_pos3, t0, T_pos3, i);
+                    else if (t0 < 0) rpos = hy41_mrope_pos(nullptr, nullptr, d_pos3, 0, T_pos3, i) + t0;
+                    else rpos = g * 4 + (d_rope_delta ? *d_rope_delta : 0);
+                } else {
+                    const int rd = d_rope_delta ? (per_tok ? d_rope_delta[t] : *d_rope_delta) : 0;
+                    rpos = g * 4 + rd;
+                }
+                const float a = float(rpos) * kRopeInvMla[i];
                 float s, c;
                 __sincosf(a, &s, &c);
                 const float x0 = s_pool[64 + 2 * i], x1 = s_pool[64 + 2 * i + 1];

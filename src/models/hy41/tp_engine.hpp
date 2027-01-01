@@ -180,6 +180,7 @@ struct SamplingParams {
     float frequency_penalty = 0.0f;
     float repetition_penalty = 1.0f;
     uint64_t seed = 0;
+    bool has_seed = false;
     int n_logprobs = 0; // 0 = disabled, 1 + top_logprobs when enabled
 
     bool is_greedy_nopenalty() const {
@@ -399,8 +400,10 @@ public:
     size_t ring_off(int s) const { return size_t(s) * 16 * 128; }
     int pos_ = 0;
     int swa_valid_from_ = 0;
+    int idx_ring_valid_from_ = 0;
     int rope_delta_ = 0;
     uint64_t img_sig_ = 0;
+    std::vector<int32_t> init_dfly_top_g_;
     double engram_ms_ = 0.0;
     std::unique_ptr<Hy41VisionEncoder> vision_;
 
@@ -408,6 +411,20 @@ public:
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
             hip_check(hipMemcpyAsync(ranks_[r].d_rope_delta.data(), &rope_delta_, 4, hipMemcpyHostToDevice, ranks_[r].stream));
+        }
+    }
+
+    void reset_slot_dfly_top_g(int s) {
+        if (!has_dfly_ || init_dfly_top_g_.empty()) return;
+        const size_t tg_n = size_t(kDflyLayers) * 511;
+        for (int r = 0; r < 3; ++r) {
+            auto &rk = ranks_[r];
+            hip_check(hipSetDevice(r));
+            int32_t *dst = (s == active_vram_slot_)
+                               ? rk.dfly_top_g.data()
+                               : (rk.slot_dfly_top_g.data() + size_t(s) * tg_n);
+            hip_check(hipMemcpyAsync(dst, init_dfly_top_g_.data(), tg_n * sizeof(int32_t),
+                                     hipMemcpyHostToDevice, rk.stream));
         }
     }
 
@@ -432,6 +449,7 @@ public:
         }
         ~PinnedUploader() {
             (void)hipSetDevice(dev);
+            if (st) (void)hipStreamSynchronize(st);
             for (int i = 0; i < 2; ++i) {
                 if (ev[i]) (void)hipEventDestroy(ev[i]);
                 if (buf[i]) (void)hipHostFree(buf[i]);
@@ -454,6 +472,7 @@ public:
 
         uint8_t *acquire(size_t nbytes) {
             const size_t aligned = (nbytes + 255ULL) & ~255ULL;
+            detail::require(aligned <= kCap, "PinnedUploader acquire exceeds buffer capacity");
             if (pos + aligned > kCap) flush_slot();
             uint8_t *p = buf[cur] + pos;
             pos += aligned;
@@ -757,7 +776,8 @@ public:
         if (gen_counts_.empty()) return;
         const float pp = sampling_.presence_penalty;
         const float fp = sampling_.frequency_penalty;
-        const float rp = sampling_.repetition_penalty;
+        const float rp = (sampling_.repetition_penalty > 0.0f && std::isfinite(sampling_.repetition_penalty))
+                             ? sampling_.repetition_penalty : 1.0f;
         if (pp == 0.0f && fp == 0.0f && rp == 1.0f) return;
         for (const auto &kv : gen_counts_) {
             const int32_t id = kv.first;
@@ -773,13 +793,13 @@ public:
     // If temperature <= 0, returns single argmax token with prob 1.0.
     void build_dist(float *row, std::vector<std::pair<int32_t, float>> &cands) const {
         apply_penalties(row);
-        float max_l = -1e30f;
+        float max_l = -INFINITY;
         int32_t best_id = 0;
         for (int i = 0; i < kVocab; ++i) {
             if (row[i] > max_l) { max_l = row[i]; best_id = i; }
         }
         cands.clear();
-        if (sampling_.temperature <= 0.0f) {
+        if (sampling_.temperature <= 0.0f || !std::isfinite(sampling_.temperature)) {
             cands.push_back({best_id, 1.0f});
             return;
         }
@@ -799,7 +819,9 @@ public:
             return;
         }
         if (sampling_.min_p > 0.0f || sampling_.top_p < 1.0f || (sampling_.top_k > 0 && int(cands.size()) > sampling_.top_k)) {
-            std::sort(cands.begin(), cands.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+            std::sort(cands.begin(), cands.end(), [](const auto &a, const auto &b) {
+                return a.second != b.second ? a.second > b.second : a.first < b.first;
+            });
             if (sampling_.top_k > 0 && int(cands.size()) > sampling_.top_k) {
                 cands.resize(size_t(sampling_.top_k));
             }
@@ -846,13 +868,24 @@ public:
     }
 
     int32_t sample_row(float *row) {
+        std::vector<std::pair<int32_t, float>> saved_raw;
+        if (sampling_.n_logprobs > 0 && !gen_counts_.empty() &&
+            (sampling_.presence_penalty != 0.0f || sampling_.frequency_penalty != 0.0f ||
+             sampling_.repetition_penalty != 1.0f)) {
+            saved_raw.reserve(gen_counts_.size());
+            for (const auto &kv : gen_counts_) {
+                if (kv.first >= 0 && kv.first < kVocab) saved_raw.push_back({kv.first, row[kv.first]});
+            }
+        }
         std::vector<std::pair<int32_t, float>> cands;
         build_dist(row, cands);
         const int32_t tok = sample_from_dist(cands);
         ++gen_counts_[tok];
         if (sampling_.n_logprobs > 0) {
+            // Restore unpenalized raw logits so reported logprobs reflect the true model distribution.
+            for (const auto &sv : saved_raw) row[sv.first] = sv.second;
             last_logprobs_.clear();
-            float max_l = -1e30f;
+            float max_l = -INFINITY;
             for (int i = 0; i < kVocab; ++i) if (row[i] > max_l) max_l = row[i];
             double sum_e = 0.0;
             for (int i = 0; i < kVocab; ++i) sum_e += std::exp(double(row[i] - max_l));
@@ -864,7 +897,9 @@ public:
                 for (int i = 0; i < kVocab; ++i) all[i] = {i, row[i]};
                 const int k_clamped = std::min(top_k, kVocab);
                 std::partial_sort(all.begin(), all.begin() + k_clamped, all.end(),
-                                  [](const auto &a, const auto &b) { return a.second > b.second; });
+                                  [](const auto &a, const auto &b) {
+                                      return a.second != b.second ? a.second > b.second : a.first < b.first;
+                                  });
                 for (int i = 0; i < k_clamped; ++i)
                     last_logprobs_.push_back({all[i].first, all[i].second - log_z});
             }
@@ -936,6 +971,7 @@ public:
     struct VramSlotMeta {
         int pos = 0;
         int swa_valid_from = 0;
+        int idx_ring_valid_from = 0;
         int rope_delta = 0;
         uint64_t img_sig = 0;
         std::vector<int32_t> history;
@@ -952,6 +988,7 @@ public:
         int pos = 0;
         int saved_pos = 0; // high-water mark already saved in host kv_cache/idx_pool_k for delta-only saves!
         int swa_valid_from = 0;
+        int idx_ring_valid_from = 0;
         int rope_delta = 0;
         uint64_t img_sig = 0;
         std::array<std::vector<uint8_t>, kLayers> kv_cache;
@@ -1183,7 +1220,8 @@ public:
                 hy41_idx_update_pools<<<1, 128, 0, st>>>(
                     rk.idx_ikp.data(), L.idx_tkn_w.data(), L.idx_kv_w.data(), L.idx_kg_w.data(),
                     L.idx_ape.data(), L.idx_kn_w.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
-                    L.idx_pool_k.data(), pos_p, T, kRmsEps, mla_p, slot_p, batched, rk.d_blk_tbl.data());
+                    L.idx_pool_k.data(), pos_p, T, kRmsEps, mla_p, slot_p, batched, rk.d_blk_tbl.data(),
+                    rdelta_p);
                 launch_bf16(st, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false, batched ? nullptr : pos_p, 2048);
                 hy41_idx_q_rope<<<dim3(T, 16), 32, 0, st>>>(rk.idx_iq.data(), pos_p, rdelta_p, nullptr, 0, batched);
                 launch_bf16(st, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false, batched ? nullptr : pos_p, 2048);
@@ -1599,6 +1637,10 @@ public:
     ~Hy41Engine() {
         for (int r = 0; r < 3; ++r) {
             (void)hipSetDevice(r);
+            if (ranks_[r].stream) (void)hipStreamSynchronize(ranks_[r].stream);
+        }
+        for (int r = 0; r < 3; ++r) {
+            (void)hipSetDevice(r);
             if (ranks_[r].decode_exec) (void)hipGraphExecDestroy(ranks_[r].decode_exec);
             for (int t = 0; t <= kDflyBlock; ++t) {
                 if (ranks_[r].verify_exec[t]) (void)hipGraphExecDestroy(ranks_[r].verify_exec[t]);
@@ -1609,7 +1651,10 @@ public:
             }
             for (int e = 0; e < Rank::kArEvents; ++e)
                 if (ranks_[r].ar_done[e]) (void)hipEventDestroy(ranks_[r].ar_done[e]);
-            if (ranks_[r].stream) (void)hipStreamDestroy(ranks_[r].stream);
+            if (ranks_[r].stream) {
+                (void)hipStreamDestroy(ranks_[r].stream);
+                ranks_[r].stream = nullptr;
+            }
         }
         if (p2p_flags_) {
             (void)hipSetDevice(0);
@@ -1625,18 +1670,20 @@ public:
     void set_sampling(const SamplingParams &sp) {
         sampling_ = sp;
         gen_counts_.clear();
-        rng_.seed(sp.seed ? sp.seed : std::random_device{}());
+        rng_.seed((sp.has_seed || sp.seed) ? sp.seed : std::random_device{}());
     }
     void reset_gen_counts() { gen_counts_.clear(); }
 
     void reset() {
         pos_ = 0;
         swa_valid_from_ = 0;
+        idx_ring_valid_from_ = 0;
         rope_delta_ = 0;
         img_sig_ = 0;
         history_.clear();
         live_swa_ckpts_.clear();
         release_slot_blocks(active_vram_slot_, 0);
+        reset_slot_dfly_top_g(active_vram_slot_);
         sync_rope_delta();
     }
 
@@ -1656,6 +1703,7 @@ public:
         int pos = 0;
         int saved_pos = 0; // high-water mark already saved in host kv_cache/idx_pool_k for delta-only saves!
         int swa_valid_from = 0;
+        int idx_ring_valid_from = 0;
         int rope_delta = 0;
         uint64_t img_sig = 0;
         std::array<std::vector<uint8_t>, kLayers> kv_cache;
@@ -1877,6 +1925,7 @@ public:
         auto &mo = vram_meta_[old];
         mo.pos = pos_;
         mo.swa_valid_from = swa_valid_from_;
+        mo.idx_ring_valid_from = idx_ring_valid_from_;
         mo.rope_delta = rope_delta_;
         mo.img_sig = img_sig_;
         mo.history = std::move(history_);
@@ -1888,6 +1937,7 @@ public:
         auto &mn = vram_meta_[s];
         pos_ = mn.pos;
         swa_valid_from_ = mn.swa_valid_from;
+        idx_ring_valid_from_ = mn.idx_ring_valid_from;
         rope_delta_ = mn.rope_delta;
         img_sig_ = mn.img_sig;
         history_ = std::move(mn.history);
@@ -1924,9 +1974,10 @@ public:
             reset();
         } else {
             auto &m = vram_meta_[s];
-            m.pos = 0; m.swa_valid_from = 0; m.rope_delta = 0; m.img_sig = 0;
+            m.pos = 0; m.swa_valid_from = 0; m.idx_ring_valid_from = 0; m.rope_delta = 0; m.img_sig = 0;
             m.history.clear(); m.swa_ckpts.clear(); m.gen_counts.clear();
             release_slot_blocks(s, 0);
+            reset_slot_dfly_top_g(s);
         }
     }
 
@@ -1941,6 +1992,7 @@ public:
         st.history = history_;
         st.pos = pos_;
         st.swa_valid_from = (pos_ > kSwaCacheCap) ? std::max(swa_valid_from_, pos_ - kSwaWindow) : swa_valid_from_;
+        st.idx_ring_valid_from = idx_ring_valid_from_;
         st.rope_delta = rope_delta_;
         st.img_sig = img_sig_;
         st.swa_ckpts = live_swa_ckpts_;
@@ -2022,6 +2074,7 @@ public:
         history_ = st.history;
         pos_ = st.pos;
         swa_valid_from_ = st.swa_valid_from;
+        idx_ring_valid_from_ = st.idx_ring_valid_from;
         rope_delta_ = st.rope_delta;
         img_sig_ = st.img_sig;
         live_swa_ckpts_ = st.swa_ckpts;
@@ -2030,6 +2083,7 @@ public:
         rng_ = st.rng;
 
         if (common == 0) release_slot_blocks(active_vram_slot_, 0);
+        else if (pos_ < prev_pos) release_slot_blocks(active_vram_slot_, pos_);
         detail::require(ensure_slot_blocks(active_vram_slot_, pos_), "paged KV OOM in restore_slot_state");
 
         const size_t sb = swa_off(active_vram_slot_);
@@ -2130,6 +2184,21 @@ public:
     void save_kv_snapshot(uint64_t img_sig = 0) {
         img_sig_ = img_sig;
         if (pos_ < 128 || kv_pool_limit_bytes_ == 0) return;
+        // Pre-check byte budget before D2H copy and eviction so an oversized snapshot never wipes kv_pool_.
+        {
+            const int n_pools_est = pos_ >> 2;
+            size_t est_b = 0;
+            for (int il = 0; il < kLayers; ++il) {
+                if (ranks_[0].layers[il].is_swa) {
+                    const int rows = std::min(pos_, ranks_[0].layers[il].cache_cap);
+                    est_b += size_t(rows) * (576 + 8);
+                } else {
+                    est_b += size_t(pos_) * (576 + 8) + size_t(n_pools_est) * 256 + 16 * 128 * 8;
+                }
+            }
+            for (const auto &ck : live_swa_ckpts_) est_b += ck.bytes;
+            if (est_b > kv_pool_limit_bytes_) return;
+        }
         // Skip if an identical or longer snapshot already covers this exact history
         int replace_idx = -1;
         for (int i = 0; i < int(kv_pool_.size()); ++i) {
@@ -2147,6 +2216,7 @@ public:
         snap.tokens = history_;
         snap.pos = pos_;
         snap.swa_valid_from = swa_valid_from_;
+        snap.idx_ring_valid_from = idx_ring_valid_from_;
         snap.rope_delta = rope_delta_;
         snap.img_sig = img_sig;
         snap.lru = ++kv_pool_tick_;
@@ -2182,6 +2252,7 @@ public:
         snap.swa_ckpts = live_swa_ckpts_;
         for (const auto &ck : snap.swa_ckpts) total_b += ck.bytes;
         snap.bytes = total_b;
+        if (total_b > kv_pool_limit_bytes_) return;
         if (replace_idx >= 0) {
             kv_pool_bytes_ -= kv_pool_[replace_idx].bytes;
             kv_pool_.erase(kv_pool_.begin() + replace_idx);
@@ -2191,21 +2262,20 @@ public:
             kv_pool_bytes_ -= it->bytes;
             kv_pool_.erase(it);
         }
-        if (total_b <= kv_pool_limit_bytes_) {
-            kv_pool_bytes_ += total_b;
-            kv_pool_.push_back(std::move(snap));
-        }
+        kv_pool_bytes_ += total_b;
+        kv_pool_.push_back(std::move(snap));
     }
 
     // Exact multi-turn + multi-session KV prefix reuse (checks active GPU KV + 2K SWA checkpoints + host-RAM LRU pool!).
     int reuse_prefix(const int32_t *prompt, int n_p, uint64_t img_sig = 0, uint8_t active_mask = 0) {
         if (n_p <= 1) { reset(); return 0; }
-        auto eval_match = [](int snap_pos, int swa_valid_from, int raw_c, const std::vector<SwaCheckpoint> &ckpts) -> std::pair<int, int> {
+        auto eval_match = [](int snap_pos, int swa_valid_from, int idx_ring_valid_from, int raw_c,
+                             const std::vector<SwaCheckpoint> &ckpts) -> std::pair<int, int> {
             // Returns (usable_pos, ckpt_index) where ckpt_index == -1 means direct SWA ring hit!
             if (raw_c <= 0) return {0, -1};
             int direct = raw_c;
-            // Tighten DSA ring guard to 4 (accounts for up to 7 speculative overshoot writes in 16-slot ring).
-            if ((snap_pos - direct) > 4) direct &= ~3;
+            // Tighten DSA ring guard: require both <=4 rewind AND intact partial-pool entries in 16-slot ring.
+            if ((snap_pos - direct) > 4 || (direct & ~3) < idx_ring_valid_from) direct &= ~3;
             // Direct hit requires every SWA key in [max(0, direct - kSwaWindow + 1) .. direct - 1] to be intact.
             if (direct > 0 && std::max(0, direct - kSwaWindow + 1) < swa_valid_from) direct = 0;
 
@@ -2220,15 +2290,15 @@ public:
             return {best_ck_pos, best_ck_idx};
         };
 
-        // 1. Check live GPU KV cache in current slot (direct ring or 4K SWA checkpoint)
+        // 1. Check live GPU KV cache in current slot (direct ring or 2K SWA checkpoint)
         int best_src = -1; // -1 = live current slot, -2..-5 = other VRAM slot -(best_src + 2), >=0 = kv_pool_[best_src]
         int best_pos = 0;
         int best_ck = -1;
-        if (!history_.empty() && img_sig_ == img_sig) {
+        if (!history_.empty() && pos_ > 0 && img_sig_ == img_sig) {
             int raw_c = 0;
-            const int lim = std::min(int(history_.size()), n_p - 1);
+            const int lim = std::min({int(history_.size()), pos_, n_p - 1});
             while (raw_c < lim && history_[raw_c] == prompt[raw_c]) ++raw_c;
-            auto [p, ck] = eval_match(pos_, swa_valid_from_, raw_c, live_swa_ckpts_);
+            auto [p, ck] = eval_match(pos_, swa_valid_from_, idx_ring_valid_from_, raw_c, live_swa_ckpts_);
             if (p > best_pos) { best_pos = p; best_ck = ck; best_src = -1; }
         }
         // 1b. Check other resident VRAM slices (0.3 ms GPU D2D clone, zero PCIe/host traffic!)
@@ -2237,9 +2307,9 @@ public:
             const auto &m = vram_meta_[os];
             if (m.history.empty() || m.pos <= 0 || m.img_sig != img_sig) continue;
             int raw_c = 0;
-            const int lim = std::min(int(m.history.size()), n_p - 1);
+            const int lim = std::min({int(m.history.size()), m.pos, n_p - 1});
             while (raw_c < lim && m.history[raw_c] == prompt[raw_c]) ++raw_c;
-            auto [p, ck] = eval_match(m.pos, m.swa_valid_from, raw_c, m.swa_ckpts);
+            auto [p, ck] = eval_match(m.pos, m.swa_valid_from, m.idx_ring_valid_from, raw_c, m.swa_ckpts);
             if (p > best_pos && can_fit_vram_slot(active_vram_slot_, p, uint8_t(active_mask | (1u << active_vram_slot_) | (1u << os)))) {
                 best_pos = p; best_ck = ck; best_src = -(os + 2);
             }
@@ -2247,12 +2317,14 @@ public:
         // 2. Check host-RAM LRU pool for a longer match (e.g. switching between conversations!)
         for (int i = 0; i < int(kv_pool_.size()); ++i) {
             const auto &s = kv_pool_[i];
-            if (s.img_sig != img_sig) continue;
+            if (s.img_sig != img_sig || s.pos <= 0) continue;
             int raw_c = 0;
-            const int lim = std::min(int(s.tokens.size()), n_p - 1);
+            const int lim = std::min({int(s.tokens.size()), s.pos, n_p - 1});
             while (raw_c < lim && s.tokens[raw_c] == prompt[raw_c]) ++raw_c;
-            auto [p, ck] = eval_match(s.pos, s.swa_valid_from, raw_c, s.swa_ckpts);
-            if (p > best_pos) { best_pos = p; best_ck = ck; best_src = i; }
+            auto [p, ck] = eval_match(s.pos, s.swa_valid_from, s.idx_ring_valid_from, raw_c, s.swa_ckpts);
+            if (p > best_pos && can_fit_vram_slot(active_vram_slot_, p, uint8_t(active_mask | (1u << active_vram_slot_)))) {
+                best_pos = p; best_ck = ck; best_src = i;
+            }
         }
         if (best_pos <= 0) { reset(); return 0; }
 
@@ -2287,12 +2359,16 @@ public:
             if (best_ck >= 0) {
                 restore_swa_checkpoint(m.swa_ckpts[best_ck]);
                 swa_valid_from_ = std::max(0, m.swa_ckpts[best_ck].pos - kSwaWindow);
+                idx_ring_valid_from_ = best_pos;
             } else {
                 swa_valid_from_ = m.swa_valid_from;
+                idx_ring_valid_from_ = ((m.pos - best_pos) > 4 || (best_pos & ~3) < m.idx_ring_valid_from)
+                                           ? best_pos : m.idx_ring_valid_from;
             }
             live_swa_ckpts_.clear();
             for (const auto &ck : m.swa_ckpts) if (ck.pos <= best_pos) live_swa_ckpts_.push_back(ck);
             pos_ = best_pos;
+            if (best_pos < 2048) reset_slot_dfly_top_g(active_vram_slot_);
             rope_delta_ = (img_sig == 0) ? 0 : m.rope_delta;
             img_sig_ = img_sig;
             sync_rope_delta();
@@ -2351,12 +2427,16 @@ public:
             if (best_ck >= 0) {
                 restore_swa_checkpoint(snap.swa_ckpts[best_ck]);
                 swa_valid_from_ = std::max(0, snap.swa_ckpts[best_ck].pos - kSwaWindow);
+                idx_ring_valid_from_ = best_pos;
             } else {
                 swa_valid_from_ = snap.swa_valid_from;
+                idx_ring_valid_from_ = ((snap.pos - best_pos) > 4 || (best_pos & ~3) < snap.idx_ring_valid_from)
+                                           ? best_pos : snap.idx_ring_valid_from;
             }
             live_swa_ckpts_.clear();
             for (const auto &ck : snap.swa_ckpts) if (ck.pos <= best_pos) live_swa_ckpts_.push_back(ck);
             pos_ = best_pos;
+            if (best_pos < 2048) reset_slot_dfly_top_g(active_vram_slot_);
             rope_delta_ = (img_sig == 0) ? 0 : snap.rope_delta;
             img_sig_ = img_sig;
             sync_rope_delta();
@@ -2371,7 +2451,7 @@ public:
                 }
             }
             if (!covered && snap.bytes <= kv_pool_limit_bytes_) {
-                while (!kv_pool_.empty() && kv_pool_bytes_ + snap.bytes > kv_pool_limit_bytes_) {
+                while (!kv_pool_.empty() && (kv_pool_bytes_ + snap.bytes > kv_pool_limit_bytes_ || kv_pool_.size() >= 32)) {
                     auto lru_it = std::min_element(kv_pool_.begin(), kv_pool_.end(),
                                                    [](const KvSnapshot &a, const KvSnapshot &b) { return a.lru < b.lru; });
                     kv_pool_bytes_ -= lru_it->bytes;
@@ -2382,14 +2462,19 @@ public:
             }
             return best_pos;
         }
+        const int old_pos = pos_;
         if (best_ck >= 0) {
             restore_swa_checkpoint(live_swa_ckpts_[best_ck]);
             swa_valid_from_ = std::max(0, live_swa_ckpts_[best_ck].pos - kSwaWindow);
+            idx_ring_valid_from_ = best_pos;
+        } else if ((old_pos - best_pos) > 4 || (best_pos & ~3) < idx_ring_valid_from_) {
+            idx_ring_valid_from_ = best_pos;
         }
         live_swa_ckpts_.erase(
             std::remove_if(live_swa_ckpts_.begin(), live_swa_ckpts_.end(), [&](const SwaCheckpoint &ck) { return ck.pos > best_pos; }),
             live_swa_ckpts_.end());
         pos_ = best_pos;
+        if (best_pos < 2048) reset_slot_dfly_top_g(active_vram_slot_);
         release_slot_blocks(active_vram_slot_, best_pos);
         if (img_sig == 0 && rope_delta_ != 0) { rope_delta_ = 0; sync_rope_delta(); }
         history_.resize(size_t(best_pos));
@@ -2581,6 +2666,7 @@ public:
 
         pos_ = a + n_acc + 1;
         swa_valid_from_ = std::max(swa_valid_from_, (a + B_ver) - kSwaCacheCap);
+        idx_ring_valid_from_ = std::max(idx_ring_valid_from_, (a + B_ver) - 16);
         history_.resize(size_t(pos_));
         if ((a / kSwaCkptStep) < (pos_ / kSwaCkptStep)) {
             const int ck_p = (pos_ / kSwaCkptStep) * kSwaCkptStep;
@@ -2866,6 +2952,7 @@ public:
 
             pos_ = pos_a[si] + n_acc[si] + 1;
             swa_valid_from_ = std::max(swa_valid_from_, (pos_a[si] + B_ver[si]) - kSwaCacheCap);
+            idx_ring_valid_from_ = std::max(idx_ring_valid_from_, (pos_a[si] + B_ver[si]) - 16);
             history_.resize(size_t(pos_));
             if ((pos_a[si] / kSwaCkptStep) < (pos_ / kSwaCkptStep)) {
                 const int ck_p = (pos_ / kSwaCkptStep) * kSwaCkptStep;
@@ -2953,13 +3040,15 @@ public:
         }
         pos_ += 1;
         swa_valid_from_ = std::max(swa_valid_from_, pos_ - kSwaCacheCap);
+        idx_ring_valid_from_ = std::max(idx_ring_valid_from_, pos_ - 16);
         if (pos_ >= kSwaCkptStep && (pos_ % kSwaCkptStep) == 0) capture_swa_checkpoint(pos_);
         return best_id;
     }
 
-    // Multi-tile prefill with small first tile (T=64) to cut cold Engram stall + T=512 body tiles!
+    // Multi-tile prefill with small first tile (T=64) to cut cold Engram stall + T=1024 body tiles!
     int32_t prefill(const int32_t *tok_ids, int n_p, bool want_next_token) {
-        if (n_p <= 64) return forward_tile(tok_ids, n_p, want_next_token);
+        const int next_ck0 = ((pos_ / kSwaCkptStep) + 1) * kSwaCkptStep;
+        if (n_p <= 64 && pos_ + n_p < next_ck0) return forward_tile(tok_ids, n_p, want_next_token);
         detail::require(pos_ + n_p <= max_ctx_, "context window exceeded");
         const int base_pos = pos_;
         std::vector<int32_t> full_hist = history_;
@@ -3080,8 +3169,10 @@ public:
 
     // Prefill with optional multimodal images (injects visual embeddings + exact interleaved 3D M-RoPE).
     int32_t prefill_with_images(const int32_t *full_ids, int n_p, int cached,
-                                const std::vector<ImageInput> &images, bool want_next_token) {
+                                const std::vector<ImageInput> &images, bool want_next_token,
+                                uint64_t img_sig = 0) {
         if (images.empty()) return prefill(full_ids + cached, n_p - cached, want_next_token);
+        if (img_sig != 0) img_sig_ = img_sig;
         const int n_rem = n_p - cached;
         detail::require(n_rem >= 1 && pos_ + n_rem <= max_ctx_, "context window exceeded");
 
@@ -3129,11 +3220,10 @@ public:
         std::vector<std::pair<int, int>> tiles;
         {
             int off = 0;
-            const int first_t = std::min(64, n_rem);
-            tiles.push_back({off, first_t});
-            off += first_t;
+            bool first = true;
             while (off < n_rem) {
-                int t = std::min(kMaxTile, n_rem - off);
+                int t = std::min(first ? 64 : kMaxTile, n_rem - off);
+                first = false;
                 const int cur_p = base_pos + off;
                 const int next_ck = ((cur_p / kSwaCkptStep) + 1) * kSwaCkptStep;
                 if (cur_p + t > next_ck) t = next_ck - cur_p;
@@ -3385,7 +3475,8 @@ public:
                         hy41_idx_update_pools<<<1, 128, 0, rk.stream>>>(
                             rk.idx_ikp.data(), L.idx_tkn_w.data(), L.idx_kv_w.data(), L.idx_kg_w.data(),
                             L.idx_ape.data(), L.idx_kn_w.data(), iv_p, ig_p,
-                            pk_p, rk.d_pos.data(), T, kRmsEps, nullptr, nullptr, false, slot_bt);
+                            pk_p, rk.d_pos.data(), T, kRmsEps, nullptr, nullptr, false, slot_bt,
+                            rk.d_rope_delta.data(), p3, T);
                     } else {
                         hy41_idx_prefill_iv_ig<<<T, 128, 0, rk.stream>>>(
                             rk.idx_ikp.data(), L.idx_tkn_w.data(), L.idx_kv_w.data(), L.idx_kg_w.data(),
@@ -3395,7 +3486,8 @@ public:
                         if (g_end > g_start) {
                             hy41_idx_prefill_pools<<<g_end - g_start, 128, 0, rk.stream>>>(
                                 rk.idx_iv_tile.data(), rk.idx_ig_tile.data(), iv_p, ig_p,
-                                L.idx_ape.data(), L.idx_kn_w.data(), pk_p, pos0, g_start, kRmsEps, slot_bt);
+                                L.idx_ape.data(), L.idx_kn_w.data(), pk_p, pos0, g_start, kRmsEps, slot_bt,
+                                rk.d_rope_delta.data(), p3, T);
                         }
                         hy41_idx_ring_commit<<<std::min(16, T), 128, 0, rk.stream>>>(
                             rk.idx_iv_tile.data(), rk.idx_ig_tile.data(), iv_p, ig_p, pos0, T);
@@ -3600,6 +3692,7 @@ public:
 
         pos_ += T;
         swa_valid_from_ = std::max(swa_valid_from_, pos_ - kSwaCacheCap);
+        idx_ring_valid_from_ = std::max(idx_ring_valid_from_, pos_ - 16);
         if (!want_next_token) {
             for (int r = 0; r < 3; ++r) {
                 hip_check(hipSetDevice(r));
@@ -3620,7 +3713,8 @@ public:
         }
         int32_t best_id = 0;
         if (sampling_.is_greedy_nopenalty()) {
-            float best_v = -1e30f;
+            float best_v = -INFINITY;
+            int32_t best_r_idx = INT32_MAX;
             for (int r = 0; r < 3; ++r) {
                 float v = 0.0f;
                 int32_t idx = 0;
@@ -3628,8 +3722,9 @@ public:
                 hip_check(hipMemcpyAsync(&v, ranks_[r].arg_val.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
                 hip_check(hipMemcpyAsync(&idx, ranks_[r].arg_idx.data(), 4, hipMemcpyDeviceToHost, ranks_[r].stream));
                 hip_check(hipStreamSynchronize(ranks_[r].stream));
-                if (v > best_v) { best_v = v; best_id = idx; }
+                if (v > best_v || (v == best_v && idx < best_r_idx)) { best_v = v; best_r_idx = idx; }
             }
+            best_id = (best_r_idx == INT32_MAX) ? 0 : best_r_idx;
         } else {
             copy_logits_to_host(1);
             best_id = sample_row(h_logits_.host());
@@ -3775,17 +3870,24 @@ private:
                 const size_t uv_n = size_t(NH) * 256 * 512;
                 L.w_ukT = rk.arena.alloc<uint16_t>(uk_n);
                 L.w_uv  = rk.arena.alloc<uint16_t>(uv_n);
-                uint16_t *ukT = reinterpret_cast<uint16_t *>(up.acquire(uk_n * 2));
-                uint16_t *uv  = reinterpret_cast<uint16_t *>(up.acquire(uv_n * 2));
-                for (int h = 0; h < NH; ++h) {
-                    const uint16_t *src = raw + size_t(h) * 448 * 512;
-                    uint16_t *dk = ukT + size_t(h) * 512 * 192;
-                    for (int c = 0; c < 512; ++c)
-                        for (int k = 0; k < 192; ++k) dk[size_t(c) * 192 + k] = src[size_t(k) * 512 + c];
-                    std::memcpy(uv + size_t(h) * 256 * 512, src + 192 * 512, 256 * 512 * 2);
+                {
+                    uint16_t *ukT = reinterpret_cast<uint16_t *>(up.acquire(uk_n * 2));
+                    for (int h = 0; h < NH; ++h) {
+                        const uint16_t *src = raw + size_t(h) * 448 * 512;
+                        uint16_t *dk = ukT + size_t(h) * 512 * 192;
+                        for (int c = 0; c < 512; ++c)
+                            for (int k = 0; k < 192; ++k) dk[size_t(c) * 192 + k] = src[size_t(k) * 512 + c];
+                    }
+                    hip_check(hipMemcpyAsync(L.w_ukT.data(), ukT, uk_n * 2, hipMemcpyHostToDevice, st));
                 }
-                hip_check(hipMemcpyAsync(L.w_ukT.data(), ukT, uk_n * 2, hipMemcpyHostToDevice, st));
-                hip_check(hipMemcpyAsync(L.w_uv.data(),  uv,  uv_n * 2, hipMemcpyHostToDevice, st));
+                {
+                    uint16_t *uv = reinterpret_cast<uint16_t *>(up.acquire(uv_n * 2));
+                    for (int h = 0; h < NH; ++h) {
+                        const uint16_t *src = raw + size_t(h) * 448 * 512;
+                        std::memcpy(uv + size_t(h) * 256 * 512, src + 192 * 512, 256 * 512 * 2);
+                    }
+                    hip_check(hipMemcpyAsync(L.w_uv.data(), uv, uv_n * 2, hipMemcpyHostToDevice, st));
+                }
             }
             L.sinks = rk.arena.alloc<float>(NH);
             up.upload_slice(sf, p + "self_attn.learnable_sink_param", size_t(h_beg) * 4,
@@ -4070,17 +4172,24 @@ private:
                     const size_t uv_n = size_t(NH) * 256 * 512;
                     DL.w_ukT = rk.arena.alloc<uint16_t>(uk_n);
                     DL.w_uv  = rk.arena.alloc<uint16_t>(uv_n);
-                    uint16_t *ukT = reinterpret_cast<uint16_t *>(up.acquire(uk_n * 2));
-                    uint16_t *uv  = reinterpret_cast<uint16_t *>(up.acquire(uv_n * 2));
-                    for (int h = 0; h < NH; ++h) {
-                        const uint16_t *src = raw + size_t(h) * 448 * 512;
-                        uint16_t *dk = ukT + size_t(h) * 512 * 192;
-                        for (int k = 0; k < 192; ++k)
-                            for (int c = 0; c < 512; ++c) dk[size_t(c) * 192 + k] = src[size_t(k) * 512 + c];
-                        std::memcpy(uv + size_t(h) * 256 * 512, src + 192 * 512, 256 * 512 * 2);
+                    {
+                        uint16_t *ukT = reinterpret_cast<uint16_t *>(up.acquire(uk_n * 2));
+                        for (int h = 0; h < NH; ++h) {
+                            const uint16_t *src = raw + size_t(h) * 448 * 512;
+                            uint16_t *dk = ukT + size_t(h) * 512 * 192;
+                            for (int k = 0; k < 192; ++k)
+                                for (int c = 0; c < 512; ++c) dk[size_t(c) * 192 + k] = src[size_t(k) * 512 + c];
+                        }
+                        hip_check(hipMemcpyAsync(DL.w_ukT.data(), ukT, uk_n * 2, hipMemcpyHostToDevice, st));
                     }
-                    hip_check(hipMemcpyAsync(DL.w_ukT.data(), ukT, uk_n * 2, hipMemcpyHostToDevice, st));
-                    hip_check(hipMemcpyAsync(DL.w_uv.data(),  uv,  uv_n * 2, hipMemcpyHostToDevice, st));
+                    {
+                        uint16_t *uv = reinterpret_cast<uint16_t *>(up.acquire(uv_n * 2));
+                        for (int h = 0; h < NH; ++h) {
+                            const uint16_t *src = raw + size_t(h) * 448 * 512;
+                            std::memcpy(uv + size_t(h) * 256 * 512, src + 192 * 512, 256 * 512 * 2);
+                        }
+                        hip_check(hipMemcpyAsync(DL.w_uv.data(), uv, uv_n * 2, hipMemcpyHostToDevice, st));
+                    }
                 }
                 {
                     uint16_t sb[32];
@@ -4139,6 +4248,7 @@ private:
                 std::vector<int32_t> init_tg(size_t(kDflyLayers) * 511);
                 for (int d = 0; d < kDflyLayers; ++d)
                     for (int i = 0; i < 511; ++i) init_tg[size_t(d) * 511 + i] = i;
+                if (r == 0) init_dfly_top_g_ = init_tg;
                 up.upload_host(init_tg.data(), rk.dfly_top_g.data(), init_tg.size() * 4);
                 for (int s = 0; s < vram_slots_; ++s) {
                     up.upload_host(init_tg.data(), rk.slot_dfly_top_g.data() + size_t(s) * kDflyLayers * 511, init_tg.size() * 4);
