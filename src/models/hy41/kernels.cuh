@@ -607,6 +607,54 @@ static __global__ void hy41_rms_norm_bf16_hc_post(
     }
 }
 
+// Fused p2p_sum3_f16 + rms_norm_bf16 + hc_post + next hc_pre_fused for hidden=3072 (Grid: T, Block: 256).
+static __global__ void hy41_p2p_sum3_f16_rms_hc_post_pre_fused(
+    const _Float16 *__restrict__ a,
+    const _Float16 *__restrict__ b,
+    const _Float16 *__restrict__ c,
+    const uint16_t *__restrict__ nw_post,
+    float *__restrict__ post,
+    float *__restrict__ x,
+    const uint16_t *__restrict__ hc_fn,
+    const float *__restrict__ hc_sc,
+    const float *__restrict__ hc_b,
+    const uint16_t *__restrict__ nw_next,
+    float *__restrict__ cur_norm,
+    float rms_eps, float hc_eps, float hc_mag) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const size_t base = size_t(t) * 3072;
+    __shared__ float s_buf[3072];
+    __shared__ float s_red[9][8];
+    __shared__ float s_pre[4];
+    float reg[12], cs = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        const float v = float(a[base + d]) + float(b[base + d]) + float(c[base + d]);
+        reg[k] = v;
+        cs += v * v;
+    }
+    for (int off = 16; off; off >>= 1) cs += __shfl_xor(cs, off, 32);
+    if ((tid & 31) == 0) s_red[0][tid >> 5] = cs;
+    __syncthreads();
+    if (tid < 8) {
+        float v = s_red[0][tid];
+        for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
+        if (tid == 0) s_red[0][0] = rsqrtf(v / 3072.0f + rms_eps);
+    }
+    __syncthreads();
+    const float inv_c = s_red[0][0];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        s_buf[d] = reg[k] * inv_c * bf16_to_f32(nw_post[d]);
+    }
+    __syncthreads();
+    hy41_hc_post_to_pre_fused_tail(
+        x, s_buf, post, hc_fn, hc_sc, hc_b, nw_next, cur_norm,
+        rms_eps, hc_eps, hc_mag, s_red, s_pre);
+}
+
 // Fused p2p_sum3_f16 + rms_norm_bf16 + hc_post for hidden=3072 (Grid: T, Block: 256).
 static __global__ void hy41_p2p_sum3_f16_rms_hc_post(
     const _Float16 *__restrict__ a,
@@ -1540,11 +1588,12 @@ static __global__ void hy41_gemv_mxfp8_m(
 }
 
 // 16-lane half-wave MXFP8 GEMV specialized for K == 512 (16 blocks, 8 rows/block, 0 idle lanes!).
+template <typename OutT = float>
 static __global__ void hy41_gemv_mxfp8_k512(
     const float *__restrict__ X,
     const uint8_t *__restrict__ W,
     const uint8_t *__restrict__ S,
-    float *__restrict__ Y,
+    OutT *__restrict__ Y,
     int N, bool add_out, int K_stride = 0) {
     const int hw = threadIdx.x >> 4;
     const int hl = threadIdx.x & 15;
@@ -1568,17 +1617,17 @@ static __global__ void hy41_gemv_mxfp8_k512(
     float acc = e8m0_to_f32(sr[hl]) * s;
     for (int off = 8; off; off >>= 1) acc += __shfl_xor(acc, off, 16);
     if (hl == 0) {
-        if (add_out) Y[n] += acc;
-        else Y[n] = acc;
+        if (add_out) Y[n] = OutT(float(Y[n]) + acc);
+        else Y[n] = OutT(acc);
     }
 }
 
-template <int M>
+template <int M, typename OutT = float>
 static __global__ void hy41_gemv_mxfp8_m_k512(
     const float *__restrict__ X,
     const uint8_t *__restrict__ W,
     const uint8_t *__restrict__ S,
-    float *__restrict__ Y,
+    OutT *__restrict__ Y,
     int N, bool add_out, int K_stride = 0) {
     const int hw = threadIdx.x >> 4;
     const int hl = threadIdx.x & 15;
@@ -1612,8 +1661,8 @@ static __global__ void hy41_gemv_mxfp8_m_k512(
         float a = sc * s[m];
         for (int off = 8; off; off >>= 1) a += __shfl_xor(a, off, 16);
         if (hl == 0) {
-            if (add_out) Y[size_t(m) * N + n] += a;
-            else Y[size_t(m) * N + n] = a;
+            if (add_out) Y[size_t(m) * N + n] = OutT(float(Y[size_t(m) * N + n]) + a);
+            else Y[size_t(m) * N + n] = OutT(a);
         }
     }
 }
@@ -3251,18 +3300,10 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
     const bool h_ok = r < h_cnt;
 
     if (a >= b) {
-        if (h_ok) {
+        if (h_ok && wave == 0 && half == 0) {
             const size_t th = size_t(t) * local_NH + (h_base + r);
-            float *out = part_acc + (th * n_splits + sp) * 512 + d_base + half;
-#pragma unroll
-            for (int c = 0; c < 8; ++c) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) out[c * 16 + i] = 0.0f;
-            }
-            if (wave == 0 && half == 0) {
-                part_m[th * n_splits + sp] = -1e30f;
-                part_l[th * n_splits + sp] = 0.0f;
-            }
+            part_m[th * n_splits + sp] = -1e30f;
+            part_l[th * n_splits + sp] = 0.0f;
         }
         return;
     }
@@ -3417,11 +3458,11 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
 
     if (h_ok) {
         const size_t th = size_t(t) * local_NH + (h_base + r);
-        float *out = part_acc + (th * n_splits + sp) * 512 + d_base + half;
+        const size_t ph = (size_t(t) * n_splits + sp) * local_NH + (h_base + r);
+        float *out = part_acc + ph * 512 + d_base + half;
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) out[c * 16 + i] = O[c][i];
+            __builtin_memcpy(out + c * 16, &O[c], sizeof(Float8));
         }
         if (wave == 0 && half == 0) {
             part_m[th * n_splits + sp] = m_max;
@@ -3516,7 +3557,8 @@ static __global__ void hy41_mla_attn_fp8_split(
         }
     }
     const size_t th = size_t(t) * local_NH + h;
-    float4 *out4 = reinterpret_cast<float4 *>(part_acc + (th * 16 + sp) * 512) + lane * 4;
+    const size_t ph = (size_t(t) * 16 + sp) * local_NH + h;
+    float4 *out4 = reinterpret_cast<float4 *>(part_acc + ph * 512) + lane * 4;
     out4[0] = {a0, a1, a2, a3};
     out4[1] = {a4, a5, a6, a7};
     out4[2] = {a8, a9, a10, a11};
@@ -3536,7 +3578,8 @@ static __global__ void hy41_mla_attn_combine(
     float *__restrict__ lat_out,
     int local_NH = 0, int n_splits = 16) {
     const int h = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
-    const size_t th = size_t(t) * (local_NH > 0 ? local_NH : gridDim.x) + h;
+    const int NH = local_NH > 0 ? local_NH : gridDim.x;
+    const size_t th = size_t(t) * NH + h;
     __shared__ float sm[16], sl[16], sw[16], s_inv;
     if (tid < n_splits) {
         sm[tid] = part_m[th * n_splits + tid];
@@ -3560,7 +3603,7 @@ static __global__ void hy41_mla_attn_combine(
     for (int s = 0; s < n_splits; ++s) {
         const float w = sw[s];
         if (w > 0.0f) {
-            const float *p = part_acc + (th * n_splits + s) * 512;
+            const float *p = part_acc + ((size_t(t) * n_splits + s) * NH + h) * 512;
             a0 = fmaf(w, p[tid], a0);
             a1 = fmaf(w, p[tid + 256], a1);
         }
@@ -3607,8 +3650,7 @@ static __global__ void hy41_mla_absorb_q_wmma(
     }
     if (t_ok) {
         float *out = q_abs + (size_t(t0 + r) * local_NH + h) * 512 + c0 + half;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) out[i] = acc[i];
+        __builtin_memcpy(out, &acc, sizeof(Float8));
     }
 }
 
@@ -3650,8 +3692,12 @@ static __global__ void hy41_mla_v_gate_wmma(
     }
     if (t_ok) {
         const size_t base = (size_t(t0 + r) * local_NH + h) * 256 + d0 + half;
+        Float8 gv;
+        __builtin_memcpy(&gv, gate + base, sizeof(Float8));
+        Float8 res;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) attn_out[base + i] = acc[i] * hy_sig(gate[base + i]);
+        for (int i = 0; i < 8; ++i) res[i] = acc[i] * hy_sig(gv[i]);
+        __builtin_memcpy(attn_out + base, &res, sizeof(Float8));
     }
 }
 
@@ -4282,11 +4328,12 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
 // Deterministic fixed-order (slot 0..15) reduction of per-(t, slot) MoE down_proj outputs.
 // Shared by prefill (down_grouped) and speculative verify (down_ver).
 // Grid: (1536/256, T), block: 256 threads.
+template <typename OutT = float>
 static __global__ void hy41_moe_reduce_slots(
     const float *__restrict__ slot_out,
     const int32_t *__restrict__ top_idx,
     int e_begin, int e_end,
-    float *__restrict__ zout) {
+    OutT *__restrict__ zout) {
     const int t = blockIdx.y;
     const int d = blockIdx.x * 256 + threadIdx.x;
     const int32_t *ti = top_idx + size_t(t) * 16;
@@ -4296,7 +4343,7 @@ static __global__ void hy41_moe_reduce_slots(
         const int e = ti[s];
         if (e >= e_begin && e < e_end) sum += slot_out[size_t(t * 16 + s) * 1536 + d];
     }
-    zout[size_t(t) * 1536 + d] = sum;
+    zout[size_t(t) * 1536 + d] = OutT(sum);
 }
 
 // Fused deterministic MoE slot reduction + Q8_0 pack for prefill (eliminates zout_part HBM round-trip + 41 launches).
@@ -4590,13 +4637,14 @@ static __global__ void hy41_moe_mxfp4_gate_up_v4(
     }
 }
 
+template <typename OutT = float>
 static __global__ void hy41_moe_mxfp4_down_accum_v4(
     const float *__restrict__ h_mid,
     const int32_t *__restrict__ top_idx,
     const float *__restrict__ top_w,
     const uint8_t *__restrict__ dn_packed,
     const uint8_t *__restrict__ dn_scale,
-    float *__restrict__ zout,
+    OutT *__restrict__ zout,
     int e_begin, int e_end) {
     __shared__ float2 s_fp4[256];
     s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
@@ -4624,31 +4672,12 @@ static __global__ void hy41_moe_mxfp4_down_accum_v4(
         total = fmaf(w, acc, total);
     }
     for (int off = 8; off; off >>= 1) total += __shfl_xor(total, off, 16);
-    if (hl == 0) zout[size_t(t) * 1536 + d] = total;
+    if (hl == 0) zout[size_t(t) * 1536 + d] = OutT(total);
 }
 
 // ---------------------------------------------------------------------------
 // Vectorized Half8 (16-byte!) Direct P2P BAR All-Reduce (6x faster over PCIe!)
 // ---------------------------------------------------------------------------
-static __global__ void hy41_pack2_f16(
-    const float *__restrict__ s0, int n0,
-    const float *__restrict__ s1, int n1,
-    _Float16 *__restrict__ dst) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    const int n0_8 = n0 >> 3, n1_8 = n1 >> 3;
-    if (i < n0_8) {
-        Float8 v;
-        __builtin_memcpy(&v, s0 + i * 8, sizeof(Float8));
-        Half8 h = __builtin_convertvector(v, Half8);
-        __builtin_memcpy(dst + i * 8, &h, sizeof(Half8));
-    } else if (i < n0_8 + n1_8) {
-        Float8 v;
-        __builtin_memcpy(&v, s1 + (i - n0_8) * 8, sizeof(Float8));
-        Half8 h = __builtin_convertvector(v, Half8);
-        __builtin_memcpy(dst + i * 8, &h, sizeof(Half8));
-    }
-}
-
 static __global__ void hy41_p2p_sum3_unpack2_f16(
     const _Float16 *__restrict__ a,
     const _Float16 *__restrict__ b,
