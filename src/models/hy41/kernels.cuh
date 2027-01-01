@@ -1789,15 +1789,16 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
     const int32_t *__restrict__ d_rope_delta = nullptr,
     const int32_t *__restrict__ d_pos3 = nullptr,
     int T_pos3 = 0,
-    const int32_t *__restrict__ d_kv_base = nullptr) {
+    const int32_t *__restrict__ d_kv_base = nullptr,
+    bool per_tok = false) {
+    const int t = blockIdx.x, tid = threadIdx.x;
     if (d_kv_base) {
-        const size_t kb = size_t(*d_kv_base);
+        const size_t kb = size_t(per_tok ? d_kv_base[t] : *d_kv_base);
         kv_cache += kb * 576;
         kv_scales += kb * 2;
     }
-    const int t = blockIdx.x, tid = threadIdx.x;
     const float *src = kva + size_t(t) * 576;
-    const int pos = (*d_pos) + t;
+    const int pos = per_tok ? d_pos[t] : ((*d_pos) + t);
     const int slot = is_swa ? (pos % cache_cap) : pos;
     uint8_t *dst = kv_cache + size_t(slot) * 576;
     __shared__ float smem[8];
@@ -1836,7 +1837,8 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
     for (int i = tid; i < 512; i += 256) dst[i] = f32_to_fp8_e4m3(s_buf[i] * inv_sc_c);
 
     if (tid < 32) {
-        const int rpos = hy41_mrope_pos(d_pos, d_rope_delta, d_pos3, t, T_pos3, tid);
+        const int rpos = per_tok ? (pos + (d_rope_delta ? d_rope_delta[t] : 0))
+                                 : hy41_mrope_pos(d_pos, d_rope_delta, d_pos3, t, T_pos3, tid);
         const float a = float(rpos) * (is_swa ? kRopeInvSwa[tid] : kRopeInvMla[tid]);
         float s, c;
         __sincosf(a, &s, &c);
@@ -1860,10 +1862,12 @@ static __global__ void hy41_q_rope_dpos(
     int local_NH, const int32_t *__restrict__ d_pos, bool is_swa,
     const int32_t *__restrict__ d_rope_delta = nullptr,
     const int32_t *__restrict__ d_pos3 = nullptr,
-    int T_pos3 = 0) {
+    int T_pos3 = 0,
+    bool per_tok = false) {
     const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x;
     if (h >= local_NH) return;
-    const int rpos = hy41_mrope_pos(d_pos, d_rope_delta, d_pos3, t, T_pos3, i);
+    const int rpos = per_tok ? (d_pos[t] + (d_rope_delta ? d_rope_delta[t] : 0))
+                             : hy41_mrope_pos(d_pos, d_rope_delta, d_pos3, t, T_pos3, i);
     const float a = float(rpos) * (is_swa ? kRopeInvSwa[i] : kRopeInvMla[i]);
     float s, c;
     __sincosf(a, &s, &c);
@@ -2179,9 +2183,11 @@ static __global__ void hy41_idx_q_rope(
     const int32_t *__restrict__ d_pos,
     const int32_t *__restrict__ d_rope_delta = nullptr,
     const int32_t *__restrict__ d_pos3 = nullptr,
-    int T_pos3 = 0) {
+    int T_pos3 = 0,
+    bool per_tok = false) {
     const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x; // 32 threads
-    const int rpos = hy41_mrope_pos(d_pos, d_rope_delta, d_pos3, t, T_pos3, i);
+    const int rpos = per_tok ? (d_pos[t] + (d_rope_delta ? d_rope_delta[t] : 0))
+                             : hy41_mrope_pos(d_pos, d_rope_delta, d_pos3, t, T_pos3, i);
     const float a = float(rpos) * kRopeInvMla[i];
     float s, c;
     __sincosf(a, &s, &c);
@@ -2306,21 +2312,35 @@ static __global__ void hy41_idx_update_pools(
     const int32_t *__restrict__ d_pos,
     int T, float rms_eps,
     const int32_t *__restrict__ d_mla_base = nullptr,
-    const int32_t *__restrict__ d_slot_idx = nullptr) {
-    if (d_mla_base) pool_k += size_t((*d_mla_base) >> 2) * 128;
-    if (d_slot_idx) {
-        const size_t roff = size_t(*d_slot_idx) * 16 * 128;
-        iv_ring += roff;
-        ig_ring += roff;
-    }
+    const int32_t *__restrict__ d_slot_idx = nullptr,
+    bool per_tok = false) {
     const int d = threadIdx.x; // 0..127
     __shared__ float s_ik[128];
     __shared__ float s_pool[128];
     __shared__ float smem[4];
-    const int pos0 = *d_pos;
+    const int pos0 = per_tok ? 0 : *d_pos;
+    if (!per_tok) {
+        if (d_mla_base) pool_k += size_t((*d_mla_base) >> 2) * 128;
+        if (d_slot_idx) {
+            const size_t roff = size_t(*d_slot_idx) * 16 * 128;
+            iv_ring += roff;
+            ig_ring += roff;
+        }
+    }
 
     for (int t = 0; t < T; ++t) {
-        const int pos = pos0 + t;
+        const int pos = per_tok ? d_pos[t] : (pos0 + t);
+        float *iv_r = iv_ring;
+        float *ig_r = ig_ring;
+        _Float16 *pk_r = pool_k;
+        if (per_tok) {
+            if (d_mla_base) pk_r += size_t(d_mla_base[t] >> 2) * 128;
+            if (d_slot_idx) {
+                const size_t roff = size_t(d_slot_idx[t]) * 16 * 128;
+                iv_r += roff;
+                ig_r += roff;
+            }
+        }
         const float v = ikp[size_t(t) * 128 + d];
         float ss = v * v;
         for (int off = 16; off; off >>= 1) ss += __shfl_xor(ss, off, 32);
@@ -2341,25 +2361,25 @@ static __global__ void hy41_idx_update_pools(
             ag = fmaf(kgr[k], x, ag);
         }
         const int rslot = pos & 15;
-        iv_ring[rslot * 128 + d] = av;
-        ig_ring[rslot * 128 + d] = ag;
+        iv_r[rslot * 128 + d] = av;
+        ig_r[rslot * 128 + d] = ag;
         __syncthreads();
 
         // Finalize 4-token pool g = pos / 4 when pos % 4 == 3!
         if ((pos & 3) == 3) {
             const int g = pos >> 2;
             const int rbase = (pos - 3) & 15;
-            float l0 = ig_ring[((rbase + 0) & 15) * 128 + d] + ape[0 * 128 + d];
-            float l1 = ig_ring[((rbase + 1) & 15) * 128 + d] + ape[1 * 128 + d];
-            float l2 = ig_ring[((rbase + 2) & 15) * 128 + d] + ape[2 * 128 + d];
-            float l3 = ig_ring[((rbase + 3) & 15) * 128 + d] + ape[3 * 128 + d];
+            float l0 = ig_r[((rbase + 0) & 15) * 128 + d] + ape[0 * 128 + d];
+            float l1 = ig_r[((rbase + 1) & 15) * 128 + d] + ape[1 * 128 + d];
+            float l2 = ig_r[((rbase + 2) & 15) * 128 + d] + ape[2 * 128 + d];
+            float l3 = ig_r[((rbase + 3) & 15) * 128 + d] + ape[3 * 128 + d];
             float mx = fmaxf(fmaxf(l0, l1), fmaxf(l2, l3));
             float e0 = __expf(l0 - mx), e1 = __expf(l1 - mx), e2 = __expf(l2 - mx), e3 = __expf(l3 - mx);
             float inv_s = 1.0f / (e0 + e1 + e2 + e3);
-            float pv = (e0 * iv_ring[((rbase + 0) & 15) * 128 + d]
-                      + e1 * iv_ring[((rbase + 1) & 15) * 128 + d]
-                      + e2 * iv_ring[((rbase + 2) & 15) * 128 + d]
-                      + e3 * iv_ring[((rbase + 3) & 15) * 128 + d]) * inv_s;
+            float pv = (e0 * iv_r[((rbase + 0) & 15) * 128 + d]
+                      + e1 * iv_r[((rbase + 1) & 15) * 128 + d]
+                      + e2 * iv_r[((rbase + 2) & 15) * 128 + d]
+                      + e3 * iv_r[((rbase + 3) & 15) * 128 + d]) * inv_s;
             float pss = pv * pv;
             for (int off = 16; off; off >>= 1) pss += __shfl_xor(pss, off, 32);
             if ((d & 31) == 0) smem[d >> 5] = pss;
@@ -2369,15 +2389,15 @@ static __global__ void hy41_idx_update_pools(
             s_pool[d] = pv * smem[0] * kn_w[d];
             __syncthreads();
             if (d < 64) {
-                pool_k[size_t(g) * 128 + d] = _Float16(s_pool[d]);
+                pk_r[size_t(g) * 128 + d] = _Float16(s_pool[d]);
             } else if (d < 96) {
                 const int i = d - 64;
                 const float a = float(g * 4) * kRopeInvMla[i];
                 float s, c;
                 __sincosf(a, &s, &c);
                 const float x0 = s_pool[64 + 2 * i], x1 = s_pool[64 + 2 * i + 1];
-                pool_k[size_t(g) * 128 + 64 + 2 * i]     = _Float16(x0 * c - x1 * s);
-                pool_k[size_t(g) * 128 + 64 + 2 * i + 1] = _Float16(x0 * s + x1 * c);
+                pk_r[size_t(g) * 128 + 64 + 2 * i]     = _Float16(x0 * c - x1 * s);
+                pk_r[size_t(g) * 128 + 64 + 2 * i + 1] = _Float16(x0 * s + x1 * c);
             }
             __syncthreads();
         }
@@ -2430,7 +2450,21 @@ static __global__ void hy41_idx_score_pools_wmma(
     const _Float16 *__restrict__ pk,   // [max_ctx/4, 128]
     float *__restrict__ scores,        // [cc, max_pools]
     int cc, int active_pools, int max_pools, const int32_t *__restrict__ d_pos,
-    const int32_t *__restrict__ d_mla_base = nullptr) {
+    const int32_t *__restrict__ d_mla_base = nullptr,
+    const int32_t *__restrict__ d_slot_off = nullptr,
+    const int32_t *__restrict__ d_slot_cnt = nullptr) {
+    if (d_slot_off) {
+        const int si = blockIdx.z;
+        const int s_off = d_slot_off[si];
+        const int s_cnt = d_slot_cnt[si];
+        if (s_cnt <= 0) return;
+        iq += size_t(s_off) * 2048;
+        hw += size_t(s_off) * 16;
+        scores += size_t(s_off) * max_pools;
+        cc = s_cnt;
+        d_pos += s_off;
+        if (d_mla_base) d_mla_base += s_off;
+    }
     if (d_mla_base) pk += size_t((*d_mla_base) >> 2) * 128;
     const int t0 = blockIdx.y * 16;
     if (t0 >= cc) return;
@@ -2536,9 +2570,10 @@ static __device__ __forceinline__ uint32_t idx_f2key(float f) {
 static __global__ void hy41_idx_top511(
     const float *__restrict__ scores,
     int32_t *__restrict__ top_g, // [T, 511]
-    int max_pools, const int32_t *__restrict__ d_pos) {
+    int max_pools, const int32_t *__restrict__ d_pos,
+    bool per_tok = false) {
     const int t = blockIdx.x, tid = threadIdx.x;
-    const int pos = (*d_pos) + t;
+    const int pos = per_tok ? d_pos[t] : ((*d_pos) + t);
     const int grp = pos >> 2;
     if (grp <= 511) return;
     const float *sc = scores + size_t(t) * max_pools;
@@ -2831,19 +2866,20 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
     int local_NH, const int32_t *__restrict__ d_pos, int cache_cap, bool is_swa, int window,
     const int32_t *__restrict__ top_g = nullptr,
     bool shared_top_g = false,
-    const int32_t *__restrict__ d_kv_base = nullptr) {
-    if (d_kv_base) {
-        const size_t kb = size_t(*d_kv_base);
-        kv += kb * 576;
-        kv_scales += kb * 2;
-    }
+    const int32_t *__restrict__ d_kv_base = nullptr,
+    bool per_tok = false) {
     const int sp = blockIdx.x;
     const int h_base = blockIdx.y * 16;
     const int t = blockIdx.z;
+    if (d_kv_base) {
+        const size_t kb = size_t(per_tok ? d_kv_base[t] : *d_kv_base);
+        kv += kb * 576;
+        kv_scales += kb * 2;
+    }
     const int h_cnt = min(16, local_NH - h_base);
     if (h_cnt <= 0) return;
 
-    const int pos = (*d_pos) + t;
+    const int pos = per_tok ? d_pos[t] : ((*d_pos) + t);
     const int grp = pos >> 2;
     const bool sparse = (!is_swa && top_g != nullptr && grp > 511);
     const int tail_start = shared_top_g ? ((((*d_pos) - 1) >> 2) * 4) : (grp * 4);

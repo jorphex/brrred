@@ -434,6 +434,104 @@ int main(int argc, char **argv) try {
                 }
                 if (active.empty()) { maybe_exit_long_mode(); continue; }
 
+                // True batched multi-slot decode/verify (2..4 resident VRAM slices in ONE 42-layer target pass!)
+                if (active.size() >= 2 && !long_mode) {
+                    // First clear any already-cancelled slots before batching
+                    bool removed_any = false;
+                    for (int i = int(active.size()) - 1; i >= 0; --i) {
+                        if (active[i].cancelled) {
+                            const auto &s = active[i];
+                            const double tg_s = std::chrono::duration<double>(Clock::now() - s.t_tg0).count();
+                            const double tg_tps = (tg_s > 0.0 && s.emitted > 1) ? double(s.emitted - 1) / tg_s : 0.0;
+                            std::printf("DONE %lld %d %d %d cancel %.1f %.1f\n",
+                                        (long long)s.id, s.n_p, s.cached, s.emitted, s.pp_tps, tg_tps);
+                            std::fflush(stdout);
+                            if (resident_id == s.id) resident_id = -1;
+                            active.erase(active.begin() + i);
+                            removed_any = true;
+                        }
+                    }
+                    if (removed_any) { maybe_exit_long_mode(); continue; }
+
+                    bool can_batch = true;
+                    for (const auto &s : active) {
+                        if (s.vram_slot < 0 || eng.slot_pos(s.vram_slot) + std::max(2, s.eff_k + 1) > eng.slice_cap()) {
+                            can_batch = false;
+                            break;
+                        }
+                    }
+                    if (can_batch) {
+                        std::vector<engine::hy41::Hy41Engine::BatchSlotReq> breqs(active.size());
+                        for (size_t i = 0; i < active.size(); ++i) {
+                            breqs[i].vram_slot = active[i].vram_slot;
+                            breqs[i].anchor_tok = active[i].cur_tok;
+                            breqs[i].eff_k = active[i].eff_k;
+                        }
+                        try {
+                            eng.batched_step(breqs, conf_thresh);
+                        } catch (const std::exception &e) {
+                            std::fprintf(stderr, "hy41 batched_step error: %s\n", e.what());
+                            for (const auto &s : active) {
+                                std::printf("ERR %lld %s\n", (long long)s.id, e.what());
+                                if (s.vram_slot >= 0) eng.invalidate_vram_slot(s.vram_slot);
+                            }
+                            std::fflush(stdout);
+                            if (std::strstr(e.what(), "illegal memory access") || std::strstr(e.what(), "launch failure")) std::_Exit(1);
+                            active.clear();
+                            resident_id = -1;
+                            maybe_exit_long_mode();
+                            continue;
+                        }
+                        std::vector<bool> done_flags(active.size(), false);
+                        for (size_t i = 0; i < active.size(); ++i) {
+                            auto &s = active[i];
+                            const auto &br = breqs[i];
+                            bool hit_stop = false;
+                            s.cur_tok = br.next_tok;
+                            for (int32_t t : br.out_tokens) {
+                                if (s.req_n_lp > 0 && !br.logprobs.empty()) {
+                                    std::printf("TOK %lld %d %.6f", (long long)s.id, t, br.logprobs[0].second);
+                                    if (br.logprobs.size() > 1) {
+                                        std::printf(" ");
+                                        for (size_t li = 1; li < br.logprobs.size(); ++li)
+                                            std::printf("%s%d:%.6f", li > 1 ? "," : "", br.logprobs[li].first, br.logprobs[li].second);
+                                    }
+                                    std::printf("\n");
+                                } else {
+                                    std::printf("TOK %lld %d\n", (long long)s.id, t);
+                                }
+                                ++s.emitted;
+                                if (t == 120025) { hit_stop = true; break; }
+                                if (s.emitted >= s.limit) break;
+                            }
+                            if (hit_stop || s.emitted >= s.limit) {
+                                const double tg_s = std::chrono::duration<double>(Clock::now() - s.t_tg0).count();
+                                const double tg_tps = (tg_s > 0.0 && s.emitted > 1) ? double(s.emitted - 1) / tg_s : 0.0;
+                                try {
+                                    eng.select_vram_slot(s.vram_slot);
+                                    eng.save_kv_snapshot(s.img_sig);
+                                } catch (const std::exception &e) {
+                                    std::fprintf(stderr, "hy41 snapshot error (req %lld): %s\n", (long long)s.id, e.what());
+                                }
+                                const char *why = hit_stop ? "stop" : "length";
+                                std::printf("DONE %lld %d %d %d %s %.1f %.1f\n",
+                                            (long long)s.id, s.n_p, s.cached, s.emitted, why, s.pp_tps, tg_tps);
+                                done_flags[i] = true;
+                            }
+                        }
+                        std::fflush(stdout);
+                        for (int i = int(active.size()) - 1; i >= 0; --i) {
+                            if (done_flags[i]) active.erase(active.begin() + i);
+                        }
+                        resident_id = -1;
+                        for (const auto &s : active) {
+                            if (s.vram_slot == eng.active_vram_slot()) { resident_id = s.id; break; }
+                        }
+                        maybe_exit_long_mode();
+                        continue;
+                    }
+                }
+
                 // Keep running the just-admitted resident slot first instead of immediately swapping it out!
                 if (!incoming.empty() && resident_id >= 0) {
                     for (size_t i = 0; i < active.size(); ++i) {

@@ -285,6 +285,7 @@ public:
         hipEvent_t ar_done[kArEvents] = {};
         hipGraphExec_t decode_exec = nullptr;
         hipGraphExec_t verify_exec[kDflyBlock + 1] = {}; // indexed by T_ver = 2..8
+        hipGraphExec_t batch_exec[kDflyBlock + 1] = {};  // batched multi-slot verify, T_tot = 2..8
         hipGraphExec_t dfly_exec = nullptr;
 
         PinnedBuf<uint16_t> embed_w;
@@ -337,6 +338,13 @@ public:
         DevBuf<int32_t> d_mla_base;
         DevBuf<int32_t> d_swa_base;
         DevBuf<int32_t> d_slot_idx;
+        DevBuf<int32_t> d_bt_pos;
+        DevBuf<int32_t> d_bt_mla_base;
+        DevBuf<int32_t> d_bt_swa_base;
+        DevBuf<int32_t> d_bt_slot_idx;
+        DevBuf<int32_t> d_bt_rope_delta;
+        DevBuf<int32_t> d_bt_slot_off;
+        DevBuf<int32_t> d_bt_slot_cnt;
         DevBuf<float> slot_h_prev;      // [vram_slots_ * kHidden] (GPU 0)
         DevBuf<int32_t> slot_dfly_top_g;// [vram_slots_ * kDflyLayers * 511]
         DevBuf<int32_t> d_pos3; // [3 * kMaxTile] 3D M-RoPE positions for vision prefill
@@ -554,8 +562,18 @@ public:
         int32_t slot_swa_base[4];
         int32_t slot_idx[4];
         int32_t slot_rope_delta[4];
+        int32_t bt_tok_ids[kDflyBlock];
+        int32_t bt_pos[kDflyBlock];
+        int32_t bt_mla_base[kDflyBlock];
+        int32_t bt_swa_base[kDflyBlock];
+        int32_t bt_slot_idx[kDflyBlock];
+        int32_t bt_rope_delta[kDflyBlock];
+        int32_t bt_slot_off[4];
+        int32_t bt_slot_cnt[4];
         uint16_t h_eng_anchor[4 * 16 * 96];
         uint8_t h_eng_anchor_val[4];
+        uint16_t h_eng_anchor_s[4][4 * 16 * 96];
+        uint8_t h_eng_anchor_val_s[4][4];
         float h_top_val[3][kDflyBlock * kTopChunks * kTopMaxK];
         int32_t h_top_idx[3][kDflyBlock * kTopChunks * kTopMaxK];
     };
@@ -1023,11 +1041,16 @@ public:
         }
     }
 
-    // Record T-token (T=1 decode or T=8 verify) full 42-layer graph for rank r!
-    uint32_t emit_target_graph_rank(int r, int T) {
+    // Record T-token (T=1 decode, T=2..8 verify, or T=2..8 batched multi-slot verify) full 42-layer graph for rank r!
+    uint32_t emit_target_graph_rank(int r, int T, bool batched = false) {
         auto &rk = ranks_[r];
         auto st = rk.stream;
         uint32_t k = 0;
+        const int32_t *pos_p    = batched ? rk.d_bt_pos.data()        : rk.d_pos.data();
+        const int32_t *rdelta_p = batched ? rk.d_bt_rope_delta.data() : rk.d_rope_delta.data();
+        const int32_t *mla_p    = batched ? rk.d_bt_mla_base.data()   : rk.d_mla_base.data();
+        const int32_t *swa_p    = batched ? rk.d_bt_swa_base.data()   : rk.d_swa_base.data();
+        const int32_t *slot_p   = batched ? rk.d_bt_slot_idx.data()   : rk.d_slot_idx.data();
 
         // 1. Direct portable pinned embed_w lookup on all 3 GPUs (eliminates 1 P2P barrier + 768 KB peer copy!)
         hy41_embed_init<<<dim3(T, 12), 256, 0, st>>>(ranks_[0].embed_w.data(), rk.d_tok_ids.data(), rk.x.data(), T);
@@ -1077,30 +1100,34 @@ public:
                 launch_mxfp8(st, rk.qr.data(), L.q_b_w.data(), L.q_b_s.data(), rk.q.data(), T, QD, 1024, false);
                 launch_mxfp8(st, rk.cur.data(), L.gate_w.data(), L.gate_s.data(), rk.attn_gate.data(), T, QD, kHidden, false);
             }
-            hy41_q_rope_dpos<<<dim3(T, NH), 32, 0, st>>>(rk.q.data(), NH, rk.d_pos.data(), L.is_swa, rk.d_rope_delta.data());
+            hy41_q_rope_dpos<<<dim3(T, NH), 32, 0, st>>>(rk.q.data(), NH, pos_p, L.is_swa, rdelta_p, nullptr, 0, batched);
             launch_mxfp8(st, rk.cur.data(), L.kv_a_w.data(), L.kv_a_s.data(), rk.kva.data(), T, 576, kHidden, false);
-            const int32_t *d_kv_base = L.is_swa ? rk.d_swa_base.data() : rk.d_mla_base.data();
+            const int32_t *d_kv_base = L.is_swa ? swa_p : mla_p;
             hy41_kv_split_norm_rope_fp8<<<T, 256, 0, st>>>(
                 rk.kva.data(), L.kv_a_ln.data(), L.kv_cache.data(), L.kv_scales.data(),
-                rk.d_pos.data(), L.cache_cap, L.is_swa, kRmsEps, rk.d_rope_delta.data(), nullptr, 0, d_kv_base);
+                pos_p, L.cache_cap, L.is_swa, kRmsEps, rdelta_p, nullptr, 0, d_kv_base, batched);
             if (!L.is_swa) {
                 const int max_pools = max_ctx_ >> 2;
                 launch_bf16(st, rk.cur.data(), L.idx_tkp_w.data(), nullptr, rk.idx_ikp.data(), T, 128, kHidden, false);
                 hy41_idx_update_pools<<<1, 128, 0, st>>>(
                     rk.idx_ikp.data(), L.idx_tkn_w.data(), L.idx_kv_w.data(), L.idx_kg_w.data(),
                     L.idx_ape.data(), L.idx_kn_w.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
-                    L.idx_pool_k.data(), rk.d_pos.data(), T, kRmsEps, rk.d_mla_base.data(), rk.d_slot_idx.data());
-                launch_bf16(st, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false, rk.d_pos.data(), 2048);
-                hy41_idx_q_rope<<<dim3(T, 16), 32, 0, st>>>(rk.idx_iq.data(), rk.d_pos.data(), rk.d_rope_delta.data());
-                launch_bf16(st, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false, rk.d_pos.data(), 2048);
+                    L.idx_pool_k.data(), pos_p, T, kRmsEps, mla_p, slot_p, batched);
+                launch_bf16(st, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false, batched ? nullptr : rk.d_pos.data(), 2048);
+                hy41_idx_q_rope<<<dim3(T, 16), 32, 0, st>>>(rk.idx_iq.data(), pos_p, rdelta_p, nullptr, 0, batched);
+                launch_bf16(st, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false, batched ? nullptr : rk.d_pos.data(), 2048);
                 if (T == 1) {
                     hy41_idx_score_pools<<<std::min((max_pools + 3) / 4, 256), 128, 0, st>>>(
-                        rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.d_pos.data(), T, rk.d_mla_base.data());
+                        rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, pos_p, T, mla_p);
+                } else if (batched) {
+                    hy41_idx_score_pools_wmma<<<dim3(256, 1, 4), 64, 0, st>>>(
+                        rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(),
+                        T, 0, max_pools, pos_p, mla_p, rk.d_bt_slot_off.data(), rk.d_bt_slot_cnt.data());
                 } else {
                     hy41_idx_score_pools_wmma<<<dim3(256, 1), 64, 0, st>>>(
-                        rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), T, 0, max_pools, rk.d_pos.data(), rk.d_mla_base.data());
+                        rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), T, 0, max_pools, pos_p, mla_p);
                 }
-                hy41_idx_top511<<<T, 256, 0, st>>>(rk.idx_scores.data(), rk.idx_top_g.data(), max_pools, rk.d_pos.data());
+                hy41_idx_top511<<<T, 256, 0, st>>>(rk.idx_scores.data(), rk.idx_top_g.data(), max_pools, pos_p, batched);
                 if (has_dfly_) {
                     for (int d = 0; d < kDflyLayers; ++d) {
                         if (kDflyTargetKv[d] == il) {
@@ -1131,8 +1158,8 @@ public:
                 hy41_mla_attn_fp8_split_wmma<<<dim3(16, (NH + 15) / 16, T), 128, 0, st>>>(
                     rk.q_abs.data(), rk.q.data(), L.kv_cache.data(), L.kv_scales.data(),
                     rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
-                    NH, rk.d_pos.data(), L.cache_cap, L.is_swa, kSwaWindow,
-                    L.is_swa ? nullptr : rk.idx_top_g.data(), false, d_kv_base);
+                    NH, pos_p, L.cache_cap, L.is_swa, kSwaWindow,
+                    L.is_swa ? nullptr : rk.idx_top_g.data(), false, d_kv_base, batched);
                 hy41_mla_attn_combine<<<dim3(NH, T), 256, 0, st>>>(
                     rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
                     L.sinks.data(), rk.lat_out.data(), NH, 16);
@@ -1386,6 +1413,24 @@ public:
         }
     }
 
+    uint32_t batch_bar_steps_[kDflyBlock + 1] = {};
+
+    void ensure_batch_graph(int T_tot) {
+        if (ranks_[0].batch_exec[T_tot]) return;
+        ensure_ver_eng_io();
+        for (int r = 0; r < 3; ++r) {
+            hip_check(hipSetDevice(r));
+            hip_check(hipStreamSynchronize(ranks_[r].stream));
+            hipGraph_t rv = nullptr;
+            hip_check(hipStreamBeginCapture(ranks_[r].stream, hipStreamCaptureModeThreadLocal), "BeginCaptureBatch");
+            uint32_t kv = emit_target_graph_rank(r, T_tot, true);
+            hip_check(hipStreamEndCapture(ranks_[r].stream, &rv), "EndCaptureBatch");
+            hip_check(hipGraphInstantiate(&ranks_[r].batch_exec[T_tot], rv, nullptr, nullptr, 0), "GraphInstantiateBatch");
+            hip_check(hipGraphDestroy(rv), "GraphDestroyBatch");
+            if (r == 0) batch_bar_steps_[T_tot] = kv;
+        }
+    }
+
     void ensure_spec_graphs(int K_draft) {
         ensure_verify_graph(K_draft + 1);
         if (ranks_[0].dfly_exec && spec_k_ == K_draft) return;
@@ -1459,8 +1504,10 @@ public:
         for (int r = 0; r < 3; ++r) {
             (void)hipSetDevice(r);
             if (ranks_[r].decode_exec) (void)hipGraphExecDestroy(ranks_[r].decode_exec);
-            for (int t = 0; t <= kDflyBlock; ++t)
+            for (int t = 0; t <= kDflyBlock; ++t) {
                 if (ranks_[r].verify_exec[t]) (void)hipGraphExecDestroy(ranks_[r].verify_exec[t]);
+                if (ranks_[r].batch_exec[t]) (void)hipGraphExecDestroy(ranks_[r].batch_exec[t]);
+            }
             if (ranks_[r].dfly_exec) (void)hipGraphExecDestroy(ranks_[r].dfly_exec);
             for (int e = 0; e < Rank::kArEvents; ++e)
                 if (ranks_[r].ar_done[e]) (void)hipEventDestroy(ranks_[r].ar_done[e]);
@@ -1543,6 +1590,10 @@ public:
     int vram_slots() const { return vram_slots_; }
     int slice_cap() const { return slice_cap_; }
     int active_vram_slot() const { return active_vram_slot_; }
+    int slot_pos(int s) const {
+        if (s < 0 || s >= vram_slots_) return pos_;
+        return (s == active_vram_slot_) ? pos_ : vram_meta_[s].pos;
+    }
 
     // 0.01 ms VRAM slot switch: saves/restores tiny host scalars + 22 KB D2D DFly state + 16 B slot bases!
     void select_vram_slot(int s) {
@@ -2329,6 +2380,273 @@ public:
         spec_emitted_ += (n_acc + 1);
         spec_verified_toks_ += B_ver;
         return bonus;
+    }
+
+    struct BatchSlotReq {
+        int vram_slot = 0;
+        int32_t anchor_tok = 0;
+        int eff_k = 0; // 0 = non-speculative (1 token), >0 = DFly speculative
+        std::vector<int32_t> out_tokens;
+        std::vector<std::pair<int32_t, float>> logprobs;
+        int32_t next_tok = 0;
+    };
+
+    // True batched multi-slot decode & speculative verify (S=2..4 resident VRAM slices, T_tot <= 8, 0 MiB extra VRAM)!
+    // Amortizes the full 42-layer weight read (~5.6 GB/GPU) across all S active slots in ONE HIP-graphed target pass!
+    void batched_step(std::vector<BatchSlotReq> &reqs, float conf_thresh = 0.50f) {
+        const int S = int(reqs.size());
+        detail::require(S >= 2 && S <= 4, "batched_step requires 2..4 slots");
+        auto *io = ensure_step_io();
+        int32_t chains[4][kDflyBlock] = {};
+        float confs[4][kDflyK] = {};
+        int k_want[4] = {};
+        int pos_a[4] = {};
+        int rdelta[4] = {};
+        bool slot_greedy[4] = {};
+        bool all_greedy = true;
+
+        // Phase A: DFly draft (for speculative slots) + anchor Engram fetch per slot
+        for (int si = 0; si < S; ++si) {
+            auto &req = reqs[si];
+            req.out_tokens.clear();
+            req.logprobs.clear();
+            select_vram_slot(req.vram_slot);
+            pos_a[si] = pos_;
+            rdelta[si] = rope_delta_;
+            slot_greedy[si] = sampling_.is_greedy_nopenalty();
+            if (!slot_greedy[si]) all_greedy = false;
+            chains[si][0] = req.anchor_tok;
+
+            if (req.eff_k > 0 && has_dfly_ && pos_ + 2 <= slice_cap_) {
+                const int K_draft = std::max(4, std::min(kDflyK, req.eff_k));
+                ensure_spec_graphs(K_draft);
+                const auto td0 = std::chrono::steady_clock::now();
+                io->h_bids[0] = req.anchor_tok;
+                for (int i = 1; i < K_draft; ++i) io->h_bids[i] = kDflyMaskId;
+                io->anchor_tok = req.anchor_tok;
+                io->pos_a = pos_a[si];
+                io->d_base = bar_seq_;
+                bar_seq_ += dfly_bar_steps_;
+                for (int r = 0; r < 3; ++r) {
+                    auto &rk = ranks_[r];
+                    hip_check(hipSetDevice(r));
+                    if (r == 0) hip_check(hipMemcpyAsync(rk.dfly_bids.data(), io->h_bids, size_t(K_draft) * 4, hipMemcpyHostToDevice, rk.stream));
+                    hip_check(hipMemcpyAsync(rk.dfly_chain.data(), &io->anchor_tok, 4, hipMemcpyHostToDevice, rk.stream));
+                    hip_check(hipMemcpyAsync(rk.d_pos.data(), &io->pos_a, 4, hipMemcpyHostToDevice, rk.stream));
+                    hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &io->d_base, 4, hipMemcpyHostToDevice, rk.stream));
+                }
+                for (int r = 0; r < 3; ++r) {
+                    hip_check(hipSetDevice(r));
+                    hip_check(hipGraphLaunch(ranks_[r].dfly_exec, ranks_[r].stream));
+                }
+                history_.push_back(req.anchor_tok);
+                engram_host_.fetch_all4_decode(history_.data(), pos_a[si], io->h_eng_anchor_s[si], io->h_eng_anchor_val_s[si]);
+                hip_check(hipSetDevice(0));
+                hip_check(hipMemcpyAsync(io->chain, ranks_[0].dfly_chain.data(), size_t(K_draft + 1) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
+                hip_check(hipMemcpyAsync(io->conf, ranks_[0].dfly_conf.data(), size_t(K_draft) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
+                hip_check(hipStreamSynchronize(ranks_[0].stream), "dfly_batch_sync");
+                draft_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+
+                for (int i = 0; i <= K_draft; ++i) chains[si][i] = io->chain[i];
+                for (int i = 0; i < K_draft; ++i) confs[si][i] = io->conf[i];
+                int ku = K_draft;
+                if (conf_thresh > 0.0f) {
+                    ku = 0;
+                    while (ku < K_draft && confs[si][ku] >= conf_thresh) ++ku;
+                    if (ku < 1) ku = 1;
+                }
+                k_want[si] = std::min(ku, slice_cap_ - pos_a[si] - 1);
+            } else {
+                history_.push_back(req.anchor_tok);
+                engram_host_.fetch_all4_decode(history_.data(), pos_a[si], io->h_eng_anchor_s[si], io->h_eng_anchor_val_s[si]);
+                k_want[si] = 0;
+            }
+        }
+
+        // Fairly distribute T_tot <= kDflyBlock (8) across all S slots!
+        int k_use[4] = {};
+        int T_tot = S;
+        while (T_tot < kDflyBlock) {
+            bool added = false;
+            for (int si = 0; si < S && T_tot < kDflyBlock; ++si) {
+                if (k_use[si] < k_want[si]) {
+                    ++k_use[si];
+                    ++T_tot;
+                    added = true;
+                }
+            }
+            if (!added) break;
+        }
+        int B_ver[4] = {};
+        int slot_off[4] = {};
+        int off = 0;
+        for (int si = 0; si < 4; ++si) {
+            if (si < S) {
+                B_ver[si] = k_use[si] + 1;
+                slot_off[si] = off;
+                io->bt_slot_off[si] = off;
+                io->bt_slot_cnt[si] = B_ver[si];
+                off += B_ver[si];
+            } else {
+                io->bt_slot_off[si] = 0;
+                io->bt_slot_cnt[si] = 0;
+            }
+        }
+
+        // Phase B: Single 42-layer batched target pass across all T_tot tokens with overlapped tail Engram!
+        ensure_batch_graph(T_tot);
+        const auto tv0 = std::chrono::steady_clock::now();
+        const int32_t *hist_ptr[4] = {};
+        for (int si = 0; si < S; ++si) {
+            const int vs = reqs[si].vram_slot;
+            auto &hvec = (vs == active_vram_slot_) ? history_ : vram_meta_[vs].history;
+            for (int j = 1; j < B_ver[si]; ++j) hvec.push_back(chains[si][j]);
+            hist_ptr[si] = hvec.data();
+            const int mb = vs * slice_cap_;
+            const int sb = vs * kSwaCacheCap;
+            for (int j = 0; j < B_ver[si]; ++j) {
+                const int t = slot_off[si] + j;
+                io->bt_tok_ids[t] = chains[si][j];
+                io->bt_pos[t] = pos_a[si] + j;
+                io->bt_mla_base[t] = mb;
+                io->bt_swa_base[t] = sb;
+                io->bt_slot_idx[t] = vs;
+                io->bt_rope_delta[t] = rdelta[si];
+            }
+        }
+
+        auto *ve = h_ver_eng_.host();
+        for (int mod = 0; mod < 4; ++mod) {
+            for (int si = 0; si < S; ++si) {
+                std::memcpy(ve->raw + (size_t(mod) * T_tot + slot_off[si]) * 16 * 96,
+                            io->h_eng_anchor_s[si] + size_t(mod) * 16 * 96, 16 * 96 * 2);
+                ve->val[mod * T_tot + slot_off[si]] = io->h_eng_anchor_val_s[si][mod];
+            }
+            __atomic_store_n(&ve->ready[mod], 0u, __ATOMIC_RELAXED);
+        }
+        struct EngramReleaseGuard {
+            uint32_t *ready;
+            ~EngramReleaseGuard() {
+                for (int m = 0; m < 4; ++m) __atomic_store_n(&ready[m], 1u, __ATOMIC_RELEASE);
+            }
+        } eng_guard{ve->ready};
+
+        io->v_base = bar_seq_;
+        bar_seq_ += batch_bar_steps_[T_tot];
+        for (int r = 0; r < 3; ++r) {
+            auto &rk = ranks_[r];
+            hip_check(hipSetDevice(r));
+            hip_check(hipMemcpyAsync(rk.d_tok_ids.data(), io->bt_tok_ids, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
+            hip_check(hipMemcpyAsync(rk.d_bt_pos.data(), io->bt_pos, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
+            hip_check(hipMemcpyAsync(rk.d_bt_mla_base.data(), io->bt_mla_base, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
+            hip_check(hipMemcpyAsync(rk.d_bt_swa_base.data(), io->bt_swa_base, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
+            hip_check(hipMemcpyAsync(rk.d_bt_slot_idx.data(), io->bt_slot_idx, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
+            hip_check(hipMemcpyAsync(rk.d_bt_rope_delta.data(), io->bt_rope_delta, size_t(T_tot) * 4, hipMemcpyHostToDevice, rk.stream));
+            hip_check(hipMemcpyAsync(rk.d_bt_slot_off.data(), io->bt_slot_off, 4 * 4, hipMemcpyHostToDevice, rk.stream));
+            hip_check(hipMemcpyAsync(rk.d_bt_slot_cnt.data(), io->bt_slot_cnt, 4 * 4, hipMemcpyHostToDevice, rk.stream));
+            hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &io->v_base, 4, hipMemcpyHostToDevice, rk.stream));
+        }
+        for (int r = 0; r < 3; ++r) {
+            hip_check(hipSetDevice(r));
+            hip_check(hipGraphLaunch(ranks_[r].batch_exec[T_tot], ranks_[r].stream));
+        }
+        const auto te0 = std::chrono::steady_clock::now();
+        for (int mod = 0; mod < 4; ++mod) {
+            for (int si = 0; si < S; ++si) {
+                if (B_ver[si] > 1) {
+                    engram_host_.fetch_mod_batch_range(
+                        mod, hist_ptr[si], pos_a[si], 1, B_ver[si], T_tot,
+                        ve->raw + size_t(slot_off[si]) * 16 * 96, ve->val + slot_off[si]);
+                }
+            }
+            __atomic_store_n(&ve->ready[mod], 1u, __ATOMIC_RELEASE);
+        }
+        engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+
+        // Phase C: Readback, verify/sample, and commit each slot's KV/SWA/DFly state
+        hip_check(hipSetDevice(0));
+        hip_check(hipMemcpyAsync(io->ver_best, ranks_[0].ver_best_id.data(), size_t(T_tot) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
+        if (all_greedy) {
+            hip_check(hipStreamSynchronize(ranks_[0].stream), "batch_verify_sync");
+        } else {
+            copy_logits_to_host(T_tot);
+        }
+        verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+
+        int n_acc[4] = {};
+        for (int si = 0; si < S; ++si) {
+            auto &req = reqs[si];
+            const int toff = slot_off[si];
+            select_vram_slot(req.vram_slot);
+            if (slot_greedy[si]) {
+                int na = 0;
+                while (na < k_use[si] && io->ver_best[toff + na] == chains[si][na + 1]) {
+                    req.out_tokens.push_back(chains[si][na + 1]);
+                    ++spec_slot_acc_[na];
+                    ++na;
+                }
+                req.next_tok = io->ver_best[toff + na];
+                req.out_tokens.push_back(req.next_tok);
+                n_acc[si] = na;
+            } else if (k_use[si] == 0) {
+                req.next_tok = sample_row(h_logits_.host() + size_t(toff) * kVocab);
+                req.out_tokens.push_back(req.next_tok);
+                if (sampling_.n_logprobs > 0) req.logprobs = last_logprobs_;
+                n_acc[si] = 0;
+            } else {
+                std::vector<std::pair<int32_t, float>> cands;
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                int na = 0;
+                bool rejected = false;
+                for (int j = 0; j < k_use[si]; ++j) {
+                    float *row = h_logits_.host() + size_t(toff + j) * kVocab;
+                    build_dist(row, cands);
+                    const int32_t draft_tok = chains[si][j + 1];
+                    float p_draft = 0.0f;
+                    for (const auto &c : cands) { if (c.first == draft_tok) { p_draft = c.second; break; } }
+                    if (p_draft >= 1.0f || u01(rng_) < double(p_draft)) {
+                        req.out_tokens.push_back(draft_tok);
+                        ++gen_counts_[draft_tok];
+                        ++spec_slot_acc_[j];
+                        ++na;
+                    } else {
+                        req.next_tok = sample_from_dist(cands, draft_tok);
+                        ++gen_counts_[req.next_tok];
+                        req.out_tokens.push_back(req.next_tok);
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!rejected) {
+                    req.next_tok = sample_row(h_logits_.host() + size_t(toff + k_use[si]) * kVocab);
+                    req.out_tokens.push_back(req.next_tok);
+                }
+                n_acc[si] = na;
+            }
+
+            pos_ = pos_a[si] + n_acc[si] + 1;
+            swa_valid_from_ = std::max(swa_valid_from_, (pos_a[si] + B_ver[si]) - kSwaCacheCap);
+            history_.resize(size_t(pos_));
+            if ((pos_a[si] / kSwaCkptStep) < (pos_ / kSwaCkptStep)) {
+                const int ck_p = (pos_ / kSwaCkptStep) * kSwaCkptStep;
+                if (ck_p - kSwaWindow >= swa_valid_from_) capture_swa_checkpoint(ck_p);
+            }
+            if (has_dfly_) {
+                const bool copy_tg = ((pos_a[si] + n_acc[si]) >= 2048);
+                for (int r = 0; r < 3; ++r) {
+                    if (!copy_tg && r != 0) continue;
+                    hip_check(hipSetDevice(r));
+                    hy41_spec_commit_state<<<(r == 0 ? kDflyLayers + 1 : kDflyLayers), 256, 0, ranks_[r].stream>>>(
+                        ranks_[r].cur.data(), ranks_[r].h_prev.data(),
+                        ranks_[r].dfly_top_g_ver.data(), ranks_[r].dfly_top_g.data(),
+                        toff + n_acc[si], kDflyLayers, kDflyBlock, r == 0, copy_tg);
+                }
+            }
+            ++spec_steps_;
+            spec_accepted_ += n_acc[si];
+            spec_emitted_ += (n_acc[si] + 1);
+            spec_verified_toks_ += B_ver[si];
+        }
     }
 
     // Fast 1-shot HIP-graphed decode for T=1 with overlapped per-module Engram NVMe fetch!
@@ -3234,6 +3552,13 @@ private:
         rk.d_mla_base   = rk.arena.alloc<int32_t>(1);
         rk.d_swa_base   = rk.arena.alloc<int32_t>(1);
         rk.d_slot_idx   = rk.arena.alloc<int32_t>(1);
+        rk.d_bt_pos        = rk.arena.alloc<int32_t>(kDflyBlock);
+        rk.d_bt_mla_base   = rk.arena.alloc<int32_t>(kDflyBlock);
+        rk.d_bt_swa_base   = rk.arena.alloc<int32_t>(kDflyBlock);
+        rk.d_bt_slot_idx   = rk.arena.alloc<int32_t>(kDflyBlock);
+        rk.d_bt_rope_delta = rk.arena.alloc<int32_t>(kDflyBlock);
+        rk.d_bt_slot_off   = rk.arena.alloc<int32_t>(4);
+        rk.d_bt_slot_cnt   = rk.arena.alloc<int32_t>(4);
         rk.d_pos3       = rk.arena.alloc<int32_t>(size_t(3) * kMaxTile);
         hip_check(hipMemsetAsync(rk.d_rope_delta.data(), 0, 4, st));
         hip_check(hipMemsetAsync(rk.d_mla_base.data(), 0, 4, st));
