@@ -93,11 +93,11 @@ Run `python3 -B -m src.serve <family> <model> [flags]`.
 | `--port INT` | All | TCP listen port. Default is `8000`. |
 | `--warm` | Production | Pre-loads GPU weights on startup so `/ready` returns HTTP 200 automatically. |
 | `--queue-size INT` | All | Maximum queued requests beyond active slots. Default is `0`. |
-| `--max-concurrent INT` | Glimmer (TP=2), HY4.1 | Maximum concurrent active requests (`1` to `4`, default `1`). Enables multi-slot KV pool, batched multi-slot decode + draft on Glimmer TP=2, and round-robin `SlotKvState` concurrency on HY4.1. |
+| `--max-concurrent INT` | Glimmer (TP=2), HY4.1 | Maximum concurrent active requests (`1` to `4`, default `1`). Enables multi-slot KV pool and batched multi-slot decode + draft on Glimmer TP=2, and paged 262K MLA KV pool (`256 × 1024`-tok blocks) + batched multi-slot verify + chunked prefill interleaving on HY4.1. |
 | `--max-output-tokens INT` | Production | Ceiling for generated tokens per request. Default is `16384`. |
 | `--checkpoint-step INT` | Glimmer, NemoChonk | Prompt checkpoint interval in tokens (`4096` or `8192`). Default is `0` (last anchor only). |
 | `--cache-slots INT` | Glimmer, NemoChonk | Number of cached conversation slots including the active slot. Default is `1`. |
-| `--cache-ram-gb INT` | NemoChonk | Host-RAM LRU cache pool budget in GiB (`0` to `64`). Overrides `--cache-slots`. |
+| `--cache-ram-gb INT` | NemoChonk, Glimmer, HY4.1 | Host-RAM LRU prefix-cache pool budget in GiB (`0` to `64`). Overrides `--cache-slots`. |
 | `--cache-generated` | Glimmer, NemoChonk | Retains generated-token state for reuse on the next turn. |
 | `--no-auth` | All | Disables bearer token authentication on loopback. |
 | `--any-model` | All | Accepts omitted or arbitrary `model` values and lenient client fields. |
