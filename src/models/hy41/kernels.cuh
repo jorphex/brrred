@@ -2972,33 +2972,50 @@ static __global__ void hy41_idx_top511(
     const float *sc = scores + size_t(t) * max_pools;
     int32_t *out = top_g + size_t(t) * 511;
 
-    __shared__ int hist[256];
+    __shared__ int hist[4][256]; // 4-bank replicated histogram -> 4x less LDS atomic contention at 64K-262K ctx
     __shared__ uint32_t prefix_s;
     __shared__ int need_s;
     __shared__ uint32_t thr_s;
+    const int hbank = (tid >> 5) & 3;
     if (tid == 0) { prefix_s = 0; need_s = 511; }
     __syncthreads();
 
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - pass * 8;
         const uint32_t mask = (pass == 0) ? 0u : (0xFFFFFFFFu << (shift + 8));
-        hist[tid] = 0;
+        hist[0][tid] = 0; hist[1][tid] = 0; hist[2][tid] = 0; hist[3][tid] = 0;
         __syncthreads();
         const uint32_t pref = prefix_s;
-        for (int g = tid; g < grp; g += 256) {
-            uint32_t k = idx_f2key(sc[g]);
-            if ((k & mask) == pref) atomicAdd(&hist[(k >> shift) & 255u], 1);
+        if (pass == 0) {
+            const int grp4 = grp >> 2;
+            const float4 *sc4 = reinterpret_cast<const float4 *>(sc);
+            for (int g4 = tid; g4 < grp4; g4 += 256) {
+                const float4 v = sc4[g4];
+                atomicAdd(&hist[hbank][(idx_f2key(v.x) >> 24) & 255u], 1);
+                atomicAdd(&hist[hbank][(idx_f2key(v.y) >> 24) & 255u], 1);
+                atomicAdd(&hist[hbank][(idx_f2key(v.z) >> 24) & 255u], 1);
+                atomicAdd(&hist[hbank][(idx_f2key(v.w) >> 24) & 255u], 1);
+            }
+            const int tail = (grp4 << 2) + tid;
+            if (tail < grp) atomicAdd(&hist[hbank][(idx_f2key(sc[tail]) >> 24) & 255u], 1);
+        } else {
+            for (int g = tid; g < grp; g += 256) {
+                uint32_t k = idx_f2key(sc[g]);
+                if ((k & mask) == pref) atomicAdd(&hist[hbank][(k >> shift) & 255u], 1);
+            }
         }
+        __syncthreads();
+        hist[0][tid] += hist[1][tid] + hist[2][tid] + hist[3][tid];
         __syncthreads();
         if (tid == 0) {
             int rem = need_s;
             for (int b = 255; b >= 0; --b) {
-                if (hist[b] >= rem) {
+                if (hist[0][b] >= rem) {
                     prefix_s = pref | (uint32_t(b) << shift);
                     need_s = rem;
                     break;
                 }
-                rem -= hist[b];
+                rem -= hist[0][b];
             }
         }
         __syncthreads();
