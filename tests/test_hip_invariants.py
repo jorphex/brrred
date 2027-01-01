@@ -316,6 +316,83 @@ class HipDeterminismInvariantsTest(unittest.TestCase):
             "vit_flash_attn_bf16_wmma must use typed uint4/Bf16_8 regs, not stack uint16_t[]",
         )
 
+    def test_hy41_audit_regression_invariants(self) -> None:
+        """Guard audit-fixed P2P atomics, DMA staging, KV/DSA state, and decode barrier ordering."""
+        hy_kernels = (ROOT / "src/models/hy41/kernels.cuh").read_text(encoding="utf-8")
+        tp = (ROOT / "src/models/hy41/tp_engine.hpp").read_text(encoding="utf-8")
+        target = (ROOT / "benchmarks/hy41-target.hip").read_text(encoding="utf-8")
+
+        # 1. P2P barrier must use system-scope HIP atomics, never plain volatile loads/stores.
+        bar_body = _extract_function_body(hy_kernels, "hy41_p2p_barrier")
+        self.assertIn("__hip_atomic_store", bar_body)
+        self.assertIn("__hip_atomic_load", bar_body)
+        self.assertIn("__HIP_MEMORY_SCOPE_SYSTEM", bar_body)
+        self.assertNotIn("volatile", _strip_cpp_comments_and_strings(bar_body))
+
+        # 2. PinnedUploader::acquire() must not be called twice back-to-back without an intervening DMA.
+        clean_tp = _strip_cpp_comments_and_strings(tp)
+        acq_matches = list(re.finditer(r"\bup\.acquire\(", clean_tp))
+        self.assertGreater(len(acq_matches), 0)
+        for a, b in zip(acq_matches, acq_matches[1:]):
+            between = clean_tp[a.end() : b.start()]
+            # Only check pairs within the same brace block (no '}' closing the scope between them).
+            if "}" not in between:
+                self.assertIn(
+                    "hipMemcpyAsync",
+                    between,
+                    "Back-to-back up.acquire() without hipMemcpyAsync risks overwriting active DMA staging",
+                )
+
+        # 3. decode_exec must commit DFly state BEFORE the final P2P barrier so ranks 1 & 2 finish
+        #    reading coherent ver_pos before rank 0 wakes the host.
+        emit_body = _extract_function_body(tp, "uint32_t emit_target_graph_rank")
+        commit_pos = emit_body.find("hy41_spec_commit_state")
+        final_bar_pos = emit_body.rfind("hy41_p2p_barrier")
+        self.assertNotEqual(commit_pos, -1)
+        self.assertLess(
+            commit_pos,
+            final_bar_pos,
+            "decode_exec hy41_spec_commit_state must precede final hy41_p2p_barrier",
+        )
+
+        # 4. KV/DSA/img_sig state hygiene: reuse_prefix tracks idx_ring_valid_from, reset/invalidate
+        #    reset dfly_top_g, and prefill_with_images records img_sig_ before prefill.
+        hy_eng = tp[tp.find("class Hy41Engine") :]
+        reuse_body = _extract_function_body(hy_eng, "int reuse_prefix")
+        self.assertIn("idx_ring_valid_from", reuse_body)
+        for fn in ("void reset", "void invalidate_vram_slot"):
+            self.assertIn("reset_slot_dfly_top_g(", _extract_function_body(hy_eng, fn))
+        pwi_body = _extract_function_body(hy_eng, "int32_t prefill_with_images")
+        sig_pos = pwi_body.find("img_sig_ = img_sig")
+        fwd_pos = pwi_body.find("forward_tile_with_engram(")
+        self.assertNotEqual(sig_pos, -1)
+        self.assertLess(sig_pos, fwd_pos, "prefill_with_images must set img_sig_ before prefill")
+
+        # 5. IPC stdout purity: serve_mode must never emit non-protocol output to stdout.
+        serve_start = target.find("if (serve_mode)")
+        self.assertNotEqual(serve_start, -1)
+        clean_target = _strip_cpp_comments_and_strings(target)
+        brace = clean_target.find("{", serve_start)
+        depth, serve_end = 0, brace
+        for j in range(brace, len(clean_target)):
+            if clean_target[j] == "{":
+                depth += 1
+            elif clean_target[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    serve_end = j + 1
+                    break
+        serve_body = target[brace:serve_end]
+        self.assertNotIn("std::cout", serve_body)
+        self.assertNotIn("std::puts", serve_body)
+        for m in re.finditer(r'std::printf\(\s*"([^"]+)"', serve_body):
+            fmt = m.group(1)
+            self.assertRegex(
+                fmt,
+                r"^(?:(?:READY|TOK|DONE|ERR|OK)\b| |\\n|%s%d:%.6f$)",
+                f"Non-protocol stdout printf in hy41-target.hip serve_mode: {fmt!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
