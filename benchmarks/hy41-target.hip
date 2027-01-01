@@ -173,6 +173,10 @@ int main(int argc, char **argv) try {
                 double pp_tps = 0.0;
                 Clock::time_point t_tg0;
                 bool cancelled = false;
+                bool prefilling = false;
+                std::vector<int32_t> prompt_ids;
+                int pp_off = 0;
+                Clock::time_point t_pp0;
                 int vram_slot = -1; // >=0: resident in VRAM slice (0 ms swap); -1: host-spilled (long_mode)
                 engine::hy41::Hy41Engine::SlotKvState kv;
             };
@@ -373,6 +377,25 @@ int main(int argc, char **argv) try {
                         eng.set_sampling(qr.sp);
                         if (qr.imgs.empty()) {
                             cached = eng.reuse_prefix(qr.ids.data(), n_p);
+                            if (!long_mode && assigned_vs >= 0 && !active.empty() &&
+                                (n_p - cached) > engine::hy41::Hy41Engine::kMaxTile) {
+                                ActiveSlot slot{};
+                                slot.id = qr.id;
+                                slot.n_p = n_p;
+                                slot.cached = cached;
+                                slot.emitted = 0;
+                                slot.limit = std::min(qr.req_max, max_ctx - n_p);
+                                slot.eff_k = (qr.sp.n_logprobs > 0) ? 0 : qr.req_k;
+                                slot.req_n_lp = qr.sp.n_logprobs;
+                                slot.prefilling = true;
+                                slot.prompt_ids = std::move(qr.ids);
+                                slot.pp_off = cached;
+                                slot.t_pp0 = t_pp0;
+                                slot.vram_slot = assigned_vs;
+                                active.push_back(std::move(slot));
+                                resident_id = qr.id;
+                                continue;
+                            }
                             first_tok = eng.prefill(qr.ids.data() + cached, n_p - cached, true);
                         } else {
                             std::vector<std::vector<uint8_t>> rgbs(qr.imgs.size());
@@ -434,58 +457,80 @@ int main(int argc, char **argv) try {
                 }
                 if (active.empty()) { maybe_exit_long_mode(); continue; }
 
-                // True batched multi-slot decode/verify (2..4 resident VRAM slices in ONE 42-layer target pass!)
-                if (active.size() >= 2 && !long_mode) {
-                    // First clear any already-cancelled slots before batching
+                // Sweep any cancelled slots (both decoding and mid-prefill) before scheduling
+                {
                     bool removed_any = false;
                     for (int i = int(active.size()) - 1; i >= 0; --i) {
                         if (active[i].cancelled) {
                             const auto &s = active[i];
-                            const double tg_s = std::chrono::duration<double>(Clock::now() - s.t_tg0).count();
-                            const double tg_tps = (tg_s > 0.0 && s.emitted > 1) ? double(s.emitted - 1) / tg_s : 0.0;
-                            std::printf("DONE %lld %d %d %d cancel %.1f %.1f\n",
-                                        (long long)s.id, s.n_p, s.cached, s.emitted, s.pp_tps, tg_tps);
+                            if (s.prefilling) {
+                                if (s.vram_slot >= 0) eng.invalidate_vram_slot(s.vram_slot);
+                                std::printf("DONE %lld %d %d 0 cancel 0.0 0.0\n",
+                                            (long long)s.id, s.n_p, s.cached);
+                            } else {
+                                const double tg_s = std::chrono::duration<double>(Clock::now() - s.t_tg0).count();
+                                const double tg_tps = (tg_s > 0.0 && s.emitted > 1) ? double(s.emitted - 1) / tg_s : 0.0;
+                                std::printf("DONE %lld %d %d %d cancel %.1f %.1f\n",
+                                            (long long)s.id, s.n_p, s.cached, s.emitted, s.pp_tps, tg_tps);
+                            }
                             std::fflush(stdout);
                             if (resident_id == s.id) resident_id = -1;
                             active.erase(active.begin() + i);
                             removed_any = true;
                         }
                     }
-                    if (removed_any) { maybe_exit_long_mode(); continue; }
+                    if (removed_any) {
+                        if (active.empty()) { maybe_exit_long_mode(); continue; }
+                    }
+                }
 
+                std::vector<size_t> decoding_idxs;
+                bool has_prefilling = false;
+                for (size_t i = 0; i < active.size(); ++i) {
+                    if (active[i].prefilling) has_prefilling = true;
+                    else decoding_idxs.push_back(i);
+                }
+
+                // Phase 1: Advance decoding slots (batched multi-slot verify or single-slot decode)
+                bool ran_batched = false;
+                if (decoding_idxs.size() >= 2 && !long_mode) {
                     bool can_batch = true;
-                    for (const auto &s : active) {
+                    for (size_t idx : decoding_idxs) {
+                        const auto &s = active[idx];
                         if (s.vram_slot < 0 || eng.slot_pos(s.vram_slot) + std::max(2, s.eff_k + 1) > eng.slice_cap()) {
                             can_batch = false;
                             break;
                         }
                     }
                     if (can_batch) {
-                        std::vector<engine::hy41::Hy41Engine::BatchSlotReq> breqs(active.size());
-                        for (size_t i = 0; i < active.size(); ++i) {
-                            breqs[i].vram_slot = active[i].vram_slot;
-                            breqs[i].anchor_tok = active[i].cur_tok;
-                            breqs[i].eff_k = active[i].eff_k;
+                        ran_batched = true;
+                        std::vector<engine::hy41::Hy41Engine::BatchSlotReq> breqs(decoding_idxs.size());
+                        for (size_t bi = 0; bi < decoding_idxs.size(); ++bi) {
+                            const auto &s = active[decoding_idxs[bi]];
+                            breqs[bi].vram_slot = s.vram_slot;
+                            breqs[bi].anchor_tok = s.cur_tok;
+                            breqs[bi].eff_k = s.eff_k;
                         }
                         try {
                             eng.batched_step(breqs, conf_thresh);
                         } catch (const std::exception &e) {
                             std::fprintf(stderr, "hy41 batched_step error: %s\n", e.what());
-                            for (const auto &s : active) {
+                            for (int bi = int(decoding_idxs.size()) - 1; bi >= 0; --bi) {
+                                const auto &s = active[decoding_idxs[bi]];
                                 std::printf("ERR %lld %s\n", (long long)s.id, e.what());
                                 if (s.vram_slot >= 0) eng.invalidate_vram_slot(s.vram_slot);
+                                active.erase(active.begin() + ptrdiff_t(decoding_idxs[bi]));
                             }
                             std::fflush(stdout);
                             if (std::strstr(e.what(), "illegal memory access") || std::strstr(e.what(), "launch failure")) std::_Exit(1);
-                            active.clear();
                             resident_id = -1;
                             maybe_exit_long_mode();
                             continue;
                         }
                         std::vector<bool> done_flags(active.size(), false);
-                        for (size_t i = 0; i < active.size(); ++i) {
-                            auto &s = active[i];
-                            const auto &br = breqs[i];
+                        for (size_t bi = 0; bi < decoding_idxs.size(); ++bi) {
+                            auto &s = active[decoding_idxs[bi]];
+                            const auto &br = breqs[bi];
                             bool hit_stop = false;
                             s.cur_tok = br.next_tok;
                             for (int32_t t : br.out_tokens) {
@@ -516,7 +561,7 @@ int main(int argc, char **argv) try {
                                 const char *why = hit_stop ? "stop" : "length";
                                 std::printf("DONE %lld %d %d %d %s %.1f %.1f\n",
                                             (long long)s.id, s.n_p, s.cached, s.emitted, why, s.pp_tps, tg_tps);
-                                done_flags[i] = true;
+                                done_flags[decoding_idxs[bi]] = true;
                             }
                         }
                         std::fflush(stdout);
@@ -528,106 +573,157 @@ int main(int argc, char **argv) try {
                             if (s.vram_slot == eng.active_vram_slot()) { resident_id = s.id; break; }
                         }
                         maybe_exit_long_mode();
-                        continue;
+                        if (!has_prefilling) continue;
                     }
                 }
 
-                // Keep running the just-admitted resident slot first instead of immediately swapping it out!
-                if (!incoming.empty() && resident_id >= 0) {
-                    for (size_t i = 0; i < active.size(); ++i) {
-                        if (active[i].id == resident_id) { rr_idx = i; break; }
-                    }
-                }
-                rr_idx %= active.size();
-                auto &slot = active[rr_idx];
-                if (slot.cancelled) {
-                    const double tg_s = std::chrono::duration<double>(Clock::now() - slot.t_tg0).count();
-                    const double tg_tps = (tg_s > 0.0 && slot.emitted > 1) ? double(slot.emitted - 1) / tg_s : 0.0;
-                    std::printf("DONE %lld %d %d %d cancel %.1f %.1f\n",
-                                (long long)slot.id, slot.n_p, slot.cached, slot.emitted, slot.pp_tps, tg_tps);
-                    std::fflush(stdout);
-                    if (resident_id == slot.id) resident_id = -1;
-                    active.erase(active.begin() + ptrdiff_t(rr_idx));
-                    maybe_exit_long_mode();
-                    continue;
-                }
-                bool hit_stop = false;
-                try {
-                    if (slot.vram_slot >= 0) {
-                        eng.select_vram_slot(slot.vram_slot);
-                        resident_id = slot.id;
-                        if (!long_mode && eng.pos() + std::max(1, slot.eff_k + 1) > eng.slice_cap()) {
-                            enter_long_mode(slot.id);
+                if (!ran_batched && !decoding_idxs.empty()) {
+                    if (!incoming.empty() && resident_id >= 0) {
+                        for (size_t di = 0; di < decoding_idxs.size(); ++di) {
+                            if (active[decoding_idxs[di]].id == resident_id) { rr_idx = di; break; }
                         }
-                    } else if (resident_id != slot.id) {
-                        save_resident_if_any();
-                        eng.select_vram_slot(0);
-                        eng.restore_slot_state(slot.kv);
-                        resident_id = slot.id;
                     }
+                    rr_idx %= decoding_idxs.size();
+                    const size_t slot_idx = decoding_idxs[rr_idx];
+                    auto &slot = active[slot_idx];
+                    bool hit_stop = false;
+                    bool decode_err = false;
+                    try {
+                        if (slot.vram_slot >= 0) {
+                            eng.select_vram_slot(slot.vram_slot);
+                            resident_id = slot.id;
+                            if (!long_mode && eng.pos() + std::max(1, slot.eff_k + 1) > eng.slice_cap()) {
+                                enter_long_mode(slot.id);
+                            }
+                        } else if (resident_id != slot.id) {
+                            save_resident_if_any();
+                            eng.select_vram_slot(0);
+                            eng.restore_slot_state(slot.kv);
+                            resident_id = slot.id;
+                        }
 
-                    // Resident VRAM slice or single slot: quantum=1 (0.01 ms swap, zero jitter!).
-                    // Host-spilled long_mode fallback: adaptive quantum (8/12/16) vs ctx len.
-                    const int pos_cur = eng.pos();
-                    const int quantum = (active.size() == 1 || slot.vram_slot >= 0) ? 1
-                        : (slot.eff_k > 0 ? (pos_cur >= 24576 ? 16 : (pos_cur >= 8192 ? 12 : 8)) : 24);
-                    for (int q = 0; q < quantum && !hit_stop && !slot.cancelled && slot.emitted < slot.limit; ++q) {
-                        if (slot.eff_k > 0 && eng.has_dfly() && eng.pos() + slot.eff_k + 1 <= max_ctx) {
-                            std::vector<int32_t> step_toks;
-                            slot.cur_tok = eng.speculative_step(slot.cur_tok, step_toks, slot.eff_k, conf_thresh);
-                            for (int32_t t : step_toks) {
-                                emit_tok_id(slot.id, slot.req_n_lp, t);
+                        const int pos_cur = eng.pos();
+                        const int quantum = (active.size() == 1 || slot.vram_slot >= 0 || has_prefilling) ? 1
+                            : (slot.eff_k > 0 ? (pos_cur >= 24576 ? 16 : (pos_cur >= 8192 ? 12 : 8)) : 24);
+                        for (int q = 0; q < quantum && !hit_stop && !slot.cancelled && slot.emitted < slot.limit; ++q) {
+                            if (slot.eff_k > 0 && eng.has_dfly() && eng.pos() + slot.eff_k + 1 <= max_ctx) {
+                                std::vector<int32_t> step_toks;
+                                slot.cur_tok = eng.speculative_step(slot.cur_tok, step_toks, slot.eff_k, conf_thresh);
+                                for (int32_t t : step_toks) {
+                                    emit_tok_id(slot.id, slot.req_n_lp, t);
+                                    ++slot.emitted;
+                                    if (t == 120025) { hit_stop = true; break; }
+                                    if (slot.emitted >= slot.limit) break;
+                                }
+                                std::fflush(stdout);
+                            } else {
+                                slot.cur_tok = eng.forward_tile(&slot.cur_tok, 1, true);
+                                emit_tok_id(slot.id, slot.req_n_lp, slot.cur_tok);
+                                std::fflush(stdout);
                                 ++slot.emitted;
-                                if (t == 120025) { hit_stop = true; break; }
-                                if (slot.emitted >= slot.limit) break;
+                                if (slot.cur_tok == 120025) hit_stop = true;
                             }
-                            std::fflush(stdout);
-                        } else {
-                            slot.cur_tok = eng.forward_tile(&slot.cur_tok, 1, true);
-                            emit_tok_id(slot.id, slot.req_n_lp, slot.cur_tok);
-                            std::fflush(stdout);
-                            ++slot.emitted;
-                            if (slot.cur_tok == 120025) hit_stop = true;
+                            {
+                                std::lock_guard<std::mutex> lk(mu);
+                                if (cancel_set.count(slot.id)) {
+                                    slot.cancelled = true;
+                                    cancel_set.erase(slot.id);
+                                }
+                            }
                         }
-                        // Check for mid-quantum cancel
-                        {
-                            std::lock_guard<std::mutex> lk(mu);
-                            if (cancel_set.count(slot.id)) {
-                                slot.cancelled = true;
-                                cancel_set.erase(slot.id);
+                    } catch (const std::exception &e) {
+                        std::fprintf(stderr, "hy41 decode error (req %lld): %s\n", (long long)slot.id, e.what());
+                        std::printf("ERR %lld %s\n", (long long)slot.id, e.what());
+                        std::fflush(stdout);
+                        if (std::strstr(e.what(), "illegal memory access") || std::strstr(e.what(), "launch failure")) std::_Exit(1);
+                        if (resident_id == slot.id) resident_id = -1;
+                        if (slot.vram_slot >= 0) eng.invalidate_vram_slot(slot.vram_slot);
+                        active.erase(active.begin() + ptrdiff_t(slot_idx));
+                        maybe_exit_long_mode();
+                        decode_err = true;
+                    }
+
+                    if (!decode_err) {
+                        if (hit_stop || slot.cancelled || slot.emitted >= slot.limit) {
+                            const double tg_s = std::chrono::duration<double>(Clock::now() - slot.t_tg0).count();
+                            const double tg_tps = (tg_s > 0.0 && slot.emitted > 1) ? double(slot.emitted - 1) / tg_s : 0.0;
+                            if (!slot.cancelled) {
+                                try { eng.save_kv_snapshot(slot.img_sig); } catch (const std::exception &e) {
+                                    std::fprintf(stderr, "hy41 snapshot error (req %lld): %s\n", (long long)slot.id, e.what());
+                                }
                             }
+                            const char *why = hit_stop ? "stop" : (slot.cancelled ? "cancel" : "length");
+                            std::printf("DONE %lld %d %d %d %s %.1f %.1f\n",
+                                        (long long)slot.id, slot.n_p, slot.cached, slot.emitted, why, slot.pp_tps, tg_tps);
+                            std::fflush(stdout);
+                            resident_id = -1;
+                            active.erase(active.begin() + ptrdiff_t(slot_idx));
+                            maybe_exit_long_mode();
+                        } else if (decoding_idxs.size() > 1) {
+                            rr_idx = (rr_idx + 1) % decoding_idxs.size();
                         }
                     }
-                } catch (const std::exception &e) {
-                    std::fprintf(stderr, "hy41 decode error (req %lld): %s\n", (long long)slot.id, e.what());
-                    std::printf("ERR %lld %s\n", (long long)slot.id, e.what());
-                    std::fflush(stdout);
-                    if (std::strstr(e.what(), "illegal memory access") || std::strstr(e.what(), "launch failure")) std::_Exit(1);
-                    if (resident_id == slot.id) resident_id = -1;
-                    if (slot.vram_slot >= 0) eng.invalidate_vram_slot(slot.vram_slot);
-                    active.erase(active.begin() + ptrdiff_t(rr_idx));
-                    maybe_exit_long_mode();
-                    continue;
                 }
 
-                if (hit_stop || slot.cancelled || slot.emitted >= slot.limit) {
-                    const double tg_s = std::chrono::duration<double>(Clock::now() - slot.t_tg0).count();
-                    const double tg_tps = (tg_s > 0.0 && slot.emitted > 1) ? double(slot.emitted - 1) / tg_s : 0.0;
-                    if (!slot.cancelled) {
-                        try { eng.save_kv_snapshot(slot.img_sig); } catch (const std::exception &e) {
-                            std::fprintf(stderr, "hy41 snapshot error (req %lld): %s\n", (long long)slot.id, e.what());
-                        }
+                // Phase 2: Advance 1 prefill chunk (<= 1024 tokens) for the first prefilling slot
+                if (has_prefilling) {
+                    int pp_idx = -1;
+                    for (size_t i = 0; i < active.size(); ++i) {
+                        if (active[i].prefilling) { pp_idx = int(i); break; }
                     }
-                    const char *why = hit_stop ? "stop" : (slot.cancelled ? "cancel" : "length");
-                    std::printf("DONE %lld %d %d %d %s %.1f %.1f\n",
-                                (long long)slot.id, slot.n_p, slot.cached, slot.emitted, why, slot.pp_tps, tg_tps);
-                    std::fflush(stdout);
-                    resident_id = -1;
-                    active.erase(active.begin() + ptrdiff_t(rr_idx));
-                    maybe_exit_long_mode();
-                } else {
-                    if (active.size() > 1) {
-                        rr_idx = (rr_idx + 1) % active.size();
+                    if (pp_idx >= 0) {
+                        auto &ps = active[pp_idx];
+                        try {
+                            if (ps.vram_slot >= 0) {
+                                eng.select_vram_slot(ps.vram_slot);
+                                resident_id = ps.id;
+                            } else if (resident_id != ps.id) {
+                                save_resident_if_any();
+                                eng.select_vram_slot(0);
+                                eng.restore_slot_state(ps.kv);
+                                resident_id = ps.id;
+                            }
+                            const int rem = ps.n_p - ps.pp_off;
+                            int t = std::min((ps.pp_off == ps.cached) ? 64 : engine::hy41::Hy41Engine::kMaxTile, rem);
+                            const int next_ck = ((ps.pp_off / engine::hy41::Hy41Engine::kSwaCkptStep) + 1) * engine::hy41::Hy41Engine::kSwaCkptStep;
+                            if (ps.pp_off + t > next_ck) t = next_ck - ps.pp_off;
+                            const bool is_final = (ps.pp_off + t == ps.n_p);
+                            const int32_t tok = eng.prefill_chunk(ps.prompt_ids.data() + ps.pp_off, t, is_final);
+                            ps.pp_off += t;
+                            if (is_final) {
+                                const double pp_s = std::chrono::duration<double>(Clock::now() - ps.t_pp0).count();
+                                ps.pp_tps = (pp_s > 0.0) ? double(ps.n_p - ps.cached) / pp_s : 0.0;
+                                ps.prefilling = false;
+                                ps.prompt_ids.clear();
+                                ps.prompt_ids.shrink_to_fit();
+                                emit_tok_id(ps.id, ps.req_n_lp, tok);
+                                std::fflush(stdout);
+                                ps.cur_tok = tok;
+                                ps.emitted = 1;
+                                ps.t_tg0 = Clock::now();
+                                if (tok == 120025 || ps.limit <= 1) {
+                                    try { eng.save_kv_snapshot(ps.img_sig); } catch (const std::exception &e) {
+                                        std::fprintf(stderr, "hy41 snapshot error (req %lld): %s\n", (long long)ps.id, e.what());
+                                    }
+                                    const char *why = (tok == 120025) ? "stop" : "length";
+                                    std::printf("DONE %lld %d %d 1 %s %.1f 0.0\n",
+                                                (long long)ps.id, ps.n_p, ps.cached, why, ps.pp_tps);
+                                    std::fflush(stdout);
+                                    resident_id = -1;
+                                    active.erase(active.begin() + pp_idx);
+                                    maybe_exit_long_mode();
+                                }
+                            }
+                        } catch (const std::exception &e) {
+                            std::fprintf(stderr, "hy41 prefill chunk error (req %lld): %s\n", (long long)ps.id, e.what());
+                            std::printf("ERR %lld %s\n", (long long)ps.id, e.what());
+                            std::fflush(stdout);
+                            if (std::strstr(e.what(), "illegal memory access") || std::strstr(e.what(), "launch failure")) std::_Exit(1);
+                            if (resident_id == ps.id) resident_id = -1;
+                            if (ps.vram_slot >= 0) eng.invalidate_vram_slot(ps.vram_slot);
+                            active.erase(active.begin() + pp_idx);
+                            maybe_exit_long_mode();
+                        }
                     }
                 }
             }

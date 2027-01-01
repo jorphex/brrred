@@ -2781,6 +2781,43 @@ public:
         return next_tok;
     }
 
+    // Single-tile overlapped prefill chunk (T <= kMaxTile) for interleaved multi-slot scheduling.
+    int32_t prefill_chunk(const int32_t *tok_ids, int T, bool want_next_token) {
+        if (T == 1 && want_next_token) return decode_step(tok_ids[0]);
+        detail::require(T >= 1 && T <= kMaxTile, "chunk tile size out of bounds");
+        detail::require(pos_ + T <= max_ctx_, "context window exceeded");
+        const int base_pos = pos_;
+        std::vector<int32_t> full_hist = history_;
+        full_hist.insert(full_hist.end(), tok_ids, tok_ids + T);
+        std::array<std::vector<uint16_t>, 4> raw;
+        std::array<std::vector<uint8_t>, 4> val;
+        std::array<std::promise<void>, 4> ready_prom;
+        std::array<std::future<void>, 4> ready_fut;
+        for (int m = 0; m < 4; ++m) ready_fut[m] = ready_prom[m].get_future();
+        std::thread producer([&]() {
+            int m = 0;
+            try {
+                for (; m < 4; ++m) {
+                    raw[m].resize(size_t(T) * 16 * 96);
+                    val[m].resize(T);
+                    engram_host_.fetch(m, full_hist.data(), base_pos, T, raw[m].data(), val[m].data());
+                    ready_prom[m].set_value();
+                }
+            } catch (...) {
+                auto ep = std::current_exception();
+                for (; m < 4; ++m) ready_prom[m].set_exception(ep);
+            }
+        });
+        struct JoinGuard {
+            std::thread &t;
+            ~JoinGuard() { if (t.joinable()) t.join(); }
+        } producer_guard{producer};
+        int32_t next_tok = forward_tile_with_engram(tok_ids, T, want_next_token, raw, val, &ready_fut);
+        producer.join();
+        if (pos_ >= kSwaCkptStep && (pos_ % kSwaCkptStep) == 0) capture_swa_checkpoint(pos_);
+        return next_tok;
+    }
+
     int32_t forward_tile(const int32_t *tok_ids, int T, bool want_next_token) {
         if (T == 1 && want_next_token) return decode_step(tok_ids[0]);
         detail::require(T >= 1 && T <= kMaxTile, "tile size out of bounds");
