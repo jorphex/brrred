@@ -3237,11 +3237,17 @@ public:
                 }
                 if (L.attn_bf16) {
                     launch_bf16(rk.stream, rk.attn_out.data(), L.o_bf16.data(), nullptr, rk.o_part.data(), T, kHidden, QD, false);
+                    hy41_f32_to_q8<<<(((T * kHidden) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
+                        rk.o_part.data(), rk.p2p_q8[0].data(), rk.p2p_sc[0].data(), T * kHidden);
+                } else if (T > 16) {
+                    hy41_gemm_mxfp8_wmma<true><<<dim3(kHidden / 128, (T + 63) / 64), 128, 0, rk.stream>>>(
+                        rk.attn_out.data(), L.o_w.data(), L.o_s.data(), nullptr, T, kHidden, QD, false,
+                        rk.p2p_q8[0].data(), rk.p2p_sc[0].data());
                 } else {
                     launch_mxfp8(rk.stream, rk.attn_out.data(), L.o_w.data(), L.o_s.data(), rk.o_part.data(), T, kHidden, QD, false);
+                    hy41_f32_to_q8<<<(((T * kHidden) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
+                        rk.o_part.data(), rk.p2p_q8[0].data(), rk.p2p_sc[0].data(), T * kHidden);
                 }
-                hy41_f32_to_q8<<<(((T * kHidden) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
-                    rk.o_part.data(), rk.p2p_q8[0].data(), rk.p2p_sc[0].data(), T * kHidden);
             }
             p2p_sync(0, T * kHidden, [&](int r, int /*b*/, int /*n*/, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
                 auto &rk = ranks_[r];
@@ -3309,11 +3315,10 @@ public:
                     hy41_moe_mxfp4_down_grouped<<<dim3(1536 / 64, 256), 128, 0, rk.stream>>>(
                         rk.h_mid.data(), rk.top_w.data(), rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(),
                         L.exp_dn_p.data(), L.exp_dn_s.data(), rk.mlp_g.data());
-                    hy41_moe_reduce_slots<<<dim3(1536 / 256, T), 256, 0, rk.stream>>>(
-                        rk.mlp_g.data(), rk.top_idx.data(), kExpBegin[r], kExpEnd[r], rk.zout_part.data());
                     // Publish MoE Q8 partials BEFORE local replicated shared expert to hide inter-rank MoE skew!
-                    hy41_f32_to_q8<<<(((T * 1536) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
-                        rk.zout_part.data(), rk.p2p_q8[1].data(), rk.p2p_sc[1].data(), T * 1536);
+                    hy41_moe_reduce_slots_q8<<<dim3(1536 / 256, T), 256, 0, rk.stream>>>(
+                        rk.mlp_g.data(), rk.top_idx.data(), kExpBegin[r], kExpEnd[r],
+                        rk.p2p_q8[1].data(), rk.p2p_sc[1].data());
                     hip_check(hipEventRecord(rk.ar_done[ev_moe], rk.stream));
                     if (T > 16) {
                         hy41_gemm_mxfp8_wmma_swiglu<<<dim3(1536 / 64, (T + 63) / 64), 128, 0, rk.stream>>>(

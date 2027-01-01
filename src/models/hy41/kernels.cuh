@@ -1752,13 +1752,17 @@ static __global__ void hy41_gemm_mxfp8_wmma_swiglu(
 }
 
 // LDS-coalesced RDNA4 WMMA MXFP8 GEMM: 128 output rows x 64 tokens per block, K_tile=32 (13.5 KB LDS, 2x X reuse!).
+// When EmitQ8=true (o_proj, N multiple of 128), quantizes each 32-col wave block directly to Q8_0 (0 HBM round-trip).
 // Grid: (ceil(N/128), ceil(M/64)), block: 128 threads (4 waves x 2 N-tiles x 4 M-tiles).
+template <bool EmitQ8 = false>
 static __global__ void hy41_gemm_mxfp8_wmma(
     const float *__restrict__ X,
     const uint8_t *__restrict__ W,
     const uint8_t *__restrict__ S,
     float *__restrict__ Y,
-    int M, int N, int K, bool add_out) {
+    int M, int N, int K, bool add_out,
+    int8_t *__restrict__ dst_q = nullptr,
+    _Float16 *__restrict__ dst_sc = nullptr) {
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -1840,6 +1844,39 @@ static __global__ void hy41_gemm_mxfp8_wmma(
     const int n1 = n0 + 16;
     const Float8 as[4] = {a0, a1, a2, a3};
     const Float8 bs[4] = {b0, b1, b2, b3};
+    if constexpr (EmitQ8) {
+        auto pack_q8 = [](const Float8 &v, float sc) -> uint2 {
+            const uint32_t q0 = uint8_t(static_cast<int8_t>(__float2int_rn(v[0] / sc)));
+            const uint32_t q1 = uint8_t(static_cast<int8_t>(__float2int_rn(v[1] / sc)));
+            const uint32_t q2 = uint8_t(static_cast<int8_t>(__float2int_rn(v[2] / sc)));
+            const uint32_t q3 = uint8_t(static_cast<int8_t>(__float2int_rn(v[3] / sc)));
+            const uint32_t q4 = uint8_t(static_cast<int8_t>(__float2int_rn(v[4] / sc)));
+            const uint32_t q5 = uint8_t(static_cast<int8_t>(__float2int_rn(v[5] / sc)));
+            const uint32_t q6 = uint8_t(static_cast<int8_t>(__float2int_rn(v[6] / sc)));
+            const uint32_t q7 = uint8_t(static_cast<int8_t>(__float2int_rn(v[7] / sc)));
+            return make_uint2(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24),
+                              q4 | (q5 << 8) | (q6 << 16) | (q7 << 24));
+        };
+        const int n_blks = N >> 5;
+        const int blk_col = n0 >> 5;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int gm = bm + t * 16 + r;
+            float am = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) am = fmaxf(am, fmaxf(fabsf(as[t][i]), fabsf(bs[t][i])));
+            am = fmaxf(am, __shfl_xor(am, 16, 32));
+            if (gm < M) {
+                const float sc = am > 0.0f ? (am / 127.0f) : 1.0f;
+                const uint2 q0 = pack_q8(as[t], sc);
+                const uint2 q1 = pack_q8(bs[t], sc);
+                *reinterpret_cast<uint2 *>(dst_q + size_t(gm) * N + n0 + half) = q0;
+                *reinterpret_cast<uint2 *>(dst_q + size_t(gm) * N + n1 + half) = q1;
+                if (half == 0) dst_sc[size_t(gm) * n_blks + blk_col] = _Float16(sc);
+            }
+        }
+        return;
+    }
     const bool full_n = (n1 + half + 7 < N);
     if (full_n) {
         if (add_out) {
@@ -4077,6 +4114,32 @@ static __global__ void hy41_moe_reduce_slots(
         if (e >= e_begin && e < e_end) sum += slot_out[size_t(t * 16 + s) * 1536 + d];
     }
     zout[size_t(t) * 1536 + d] = sum;
+}
+
+// Fused deterministic MoE slot reduction + Q8_0 pack for prefill (eliminates zout_part HBM round-trip + 41 launches).
+// Grid: (1536/256, T), block: 256 threads (8 waves x 32 lanes = 8 exact Q8 blocks).
+static __global__ void hy41_moe_reduce_slots_q8(
+    const float *__restrict__ slot_out,
+    const int32_t *__restrict__ top_idx,
+    int e_begin, int e_end,
+    int8_t *__restrict__ dst_q,
+    _Float16 *__restrict__ dst_sc) {
+    const int t = blockIdx.y;
+    const int d = blockIdx.x * 256 + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int blk = t * 48 + blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int32_t *ti = top_idx + size_t(t) * 16;
+    float sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < 16; ++s) {
+        const int e = ti[s];
+        if (e >= e_begin && e < e_end) sum += slot_out[size_t(t * 16 + s) * 1536 + d];
+    }
+    float am = fabsf(sum);
+    for (int off = 16; off; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
+    const float sc = am > 0.0f ? (am / 127.0f) : 1.0f;
+    dst_q[size_t(blk) * 32 + lane] = static_cast<int8_t>(__float2int_rn(sum / sc));
+    if (lane == 0) dst_sc[blk] = _Float16(sc);
 }
 
 // Grouped-expert MXFP4 gate_up for T=2..8 speculative verify: 16-lane half-waves (3x16=48 blocks, 0 idle lanes!)
