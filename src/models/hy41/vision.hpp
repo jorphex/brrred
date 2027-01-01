@@ -135,7 +135,7 @@ static __global__ void vit_layernorm_bf16(
 //   1 = add to out_f32 (residual)
 //   2 = GELU_erf -> store BF16 to out_bf16
 //   3 = store BF16 to out_bf16
-// Grid: (ceil(N/64), ceil(M/32)), Block: 128 (4 waves = 2x2 tiles of 16x16, 2x2 output per wave -> 32x64 tile).
+// Grid: (ceil(N/64), ceil(M/64)), Block: 128 (4 waves = 2x2 warps, each wave 32x32 = 2x2 tiles -> 64x64 tile).
 template <int EPI>
 static __global__ void vit_gemm_bf16_wmma(
     const uint16_t *__restrict__ A,    // [M, K] BF16
@@ -145,24 +145,27 @@ static __global__ void vit_gemm_bf16_wmma(
     uint16_t *__restrict__ out_bf16,   // [M, N] BF16 (EPI 2, 3)
     int M, int N, int K) {
     const int n0 = blockIdx.x * 64;
-    const int m0 = blockIdx.y * 32;
+    const int m0 = blockIdx.y * 64;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int wm = (wave >> 1) * 16; // 0 or 16
+    const int wm = (wave >> 1) * 32; // 0 or 32
     const int wn = (wave & 1) * 32;  // 0 or 32
 
-    __shared__ uint16_t sA[32][40]; // 32 rows x 32 K (+8 pad, bank-free)
-    __shared__ uint16_t sB[64][40]; // 64 cols x 32 K (+8 pad, bank-free)
+    __shared__ uint16_t sA[64][40]; // 64 rows x 32 K (+8 pad, bank-free, 5.12 KB)
+    __shared__ uint16_t sB[64][40]; // 64 cols x 32 K (+8 pad, bank-free, 5.12 KB)
 
-    Float8 c0 = {0, 0, 0, 0, 0, 0, 0, 0};
-    Float8 c1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    Float8 c00 = {0, 0, 0, 0, 0, 0, 0, 0};
+    Float8 c01 = {0, 0, 0, 0, 0, 0, 0, 0};
+    Float8 c10 = {0, 0, 0, 0, 0, 0, 0, 0};
+    Float8 c11 = {0, 0, 0, 0, 0, 0, 0, 0};
 
     for (int k0 = 0; k0 < K; k0 += 32) {
-        // Load sA [32, 32] (1024 bf16 = 128 threads x 8 bf16)
-        {
-            const int r = tid >> 2;        // 0..31
-            const int kc = (tid & 3) * 8;  // 0, 8, 16, 24
+        // Load sA [64, 32] (2048 bf16 = 128 threads x 16 bf16, 2 passes)
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int r = p * 32 + (tid >> 2);
+            const int kc = (tid & 3) * 8;
             const int gm = m0 + r;
             if (gm < M && k0 + kc + 7 < K) {
                 *reinterpret_cast<uint4 *>(&sA[r][kc]) = *reinterpret_cast<const uint4 *>(A + size_t(gm) * K + k0 + kc);
@@ -191,55 +194,123 @@ static __global__ void vit_gemm_bf16_wmma(
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
             const int k_off = kk + half_id * 8;
-            Bf16_8 va, vb0, vb1;
-            const uint16_t *pa = &sA[wm + idx][k_off];
+            Bf16_8 va0, va1, vb0, vb1;
+            const uint16_t *pa0 = &sA[wm + idx][k_off];
+            const uint16_t *pa1 = &sA[wm + 16 + idx][k_off];
             const uint16_t *pb0 = &sB[wn + idx][k_off];
             const uint16_t *pb1 = &sB[wn + 16 + idx][k_off];
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                va[j]  = static_cast<short>(pa[j]);
+                va0[j] = static_cast<short>(pa0[j]);
+                va1[j] = static_cast<short>(pa1[j]);
                 vb0[j] = static_cast<short>(pb0[j]);
                 vb1[j] = static_cast<short>(pb1[j]);
             }
-            c0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb0, va, c0);
-            c1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb1, va, c1);
+            c00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb0, va0, c00);
+            c01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb1, va0, c01);
+            c10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb0, va1, c10);
+            c11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vb1, va1, c11);
         }
         __syncthreads();
     }
 
-    const int gm = m0 + wm + (lane & 15);
     const int n_base = (lane >> 4) * 8;
-    if (gm < M) {
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int gn0 = n0 + wn + n_base + j;
-            const int gn1 = gn0 + 16;
-            if (gn0 < N) {
-                const float v = c0[j] + (bias ? bf16_to_f32(bias[gn0]) : 0.0f);
-                if constexpr (EPI == 0) out_f32[size_t(gm) * N + gn0] = v;
-                else if constexpr (EPI == 1) out_f32[size_t(gm) * N + gn0] += v;
-                else if constexpr (EPI == 2) out_bf16[size_t(gm) * N + gn0] = f32_to_bf16(vit_gelu_erf(v));
-                else out_bf16[size_t(gm) * N + gn0] = f32_to_bf16(v);
+    const int gn0 = n0 + wn + n_base;
+    const int gn1 = gn0 + 16;
+    const bool full_n = (gn1 + 7 < N);
+
+    float b0[8], b1[8];
+    if (bias) {
+        if (full_n) {
+            uint16_t tb0[8], tb1[8];
+            __builtin_memcpy(tb0, bias + gn0, 16);
+            __builtin_memcpy(tb1, bias + gn1, 16);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                b0[j] = bf16_to_f32(tb0[j]);
+                b1[j] = bf16_to_f32(tb1[j]);
             }
-            if (gn1 < N) {
-                const float v = c1[j] + (bias ? bf16_to_f32(bias[gn1]) : 0.0f);
-                if constexpr (EPI == 0) out_f32[size_t(gm) * N + gn1] = v;
-                else if constexpr (EPI == 1) out_f32[size_t(gm) * N + gn1] += v;
-                else if constexpr (EPI == 2) out_bf16[size_t(gm) * N + gn1] = f32_to_bf16(vit_gelu_erf(v));
-                else out_bf16[size_t(gm) * N + gn1] = f32_to_bf16(v);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                b0[j] = (gn0 + j < N) ? bf16_to_f32(bias[gn0 + j]) : 0.0f;
+                b1[j] = (gn1 + j < N) ? bf16_to_f32(bias[gn1 + j]) : 0.0f;
             }
         }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) { b0[j] = 0.0f; b1[j] = 0.0f; }
     }
+
+    auto store_row = [&](int gm, const Float8 &r0, const Float8 &r1) {
+        if (gm >= M) return;
+        if (full_n) {
+            if constexpr (EPI == 0) {
+                Float8 v0, v1;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) { v0[j] = r0[j] + b0[j]; v1[j] = r1[j] + b1[j]; }
+                __builtin_memcpy(out_f32 + size_t(gm) * N + gn0, &v0, 32);
+                __builtin_memcpy(out_f32 + size_t(gm) * N + gn1, &v1, 32);
+            } else if constexpr (EPI == 1) {
+                Float8 d0, d1;
+                __builtin_memcpy(&d0, out_f32 + size_t(gm) * N + gn0, 32);
+                __builtin_memcpy(&d1, out_f32 + size_t(gm) * N + gn1, 32);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) { d0[j] += r0[j] + b0[j]; d1[j] += r1[j] + b1[j]; }
+                __builtin_memcpy(out_f32 + size_t(gm) * N + gn0, &d0, 32);
+                __builtin_memcpy(out_f32 + size_t(gm) * N + gn1, &d1, 32);
+            } else if constexpr (EPI == 2) {
+                uint16_t o0[8], o1[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    o0[j] = f32_to_bf16(vit_gelu_erf(r0[j] + b0[j]));
+                    o1[j] = f32_to_bf16(vit_gelu_erf(r1[j] + b1[j]));
+                }
+                __builtin_memcpy(out_bf16 + size_t(gm) * N + gn0, o0, 16);
+                __builtin_memcpy(out_bf16 + size_t(gm) * N + gn1, o1, 16);
+            } else {
+                uint16_t o0[8], o1[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    o0[j] = f32_to_bf16(r0[j] + b0[j]);
+                    o1[j] = f32_to_bf16(r1[j] + b1[j]);
+                }
+                __builtin_memcpy(out_bf16 + size_t(gm) * N + gn0, o0, 16);
+                __builtin_memcpy(out_bf16 + size_t(gm) * N + gn1, o1, 16);
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (gn0 + j < N) {
+                    const float v = r0[j] + b0[j];
+                    if constexpr (EPI == 0) out_f32[size_t(gm) * N + gn0 + j] = v;
+                    else if constexpr (EPI == 1) out_f32[size_t(gm) * N + gn0 + j] += v;
+                    else if constexpr (EPI == 2) out_bf16[size_t(gm) * N + gn0 + j] = f32_to_bf16(vit_gelu_erf(v));
+                    else out_bf16[size_t(gm) * N + gn0 + j] = f32_to_bf16(v);
+                }
+                if (gn1 + j < N) {
+                    const float v = r1[j] + b1[j];
+                    if constexpr (EPI == 0) out_f32[size_t(gm) * N + gn1 + j] = v;
+                    else if constexpr (EPI == 1) out_f32[size_t(gm) * N + gn1 + j] += v;
+                    else if constexpr (EPI == 2) out_bf16[size_t(gm) * N + gn1 + j] = f32_to_bf16(vit_gelu_erf(v));
+                    else out_bf16[size_t(gm) * N + gn1 + j] = f32_to_bf16(v);
+                }
+            }
+        }
+    };
+
+    const int gm0 = m0 + wm + (lane & 15);
+    store_row(gm0, c00, c01);
+    store_row(gm0 + 16, c10, c11);
 }
 
-// Bidirectional BF16 WMMA FlashAttention for ViT: Q, K, V [N, 16, 72] BF16 -> Out [N, 16, 72] BF16
+// Bidirectional BF16 WMMA FlashAttention for ViT: packed QKV [N, 3, 16, 72] BF16 -> Out [N, 16, 72] BF16
 // Grid: (ceil(N/64), 16), Block: 128 (4 waves x 16 queries = 64 queries/block, D=72 padded to 80).
 // Q and O stay in wave registers; sK[16][80] + sVt[80][24] = 6.4 KB LDS -> max CU occupancy.
+// Every head row (72 BF16 = 144 B) and QKV stride (3456 BF16 = 6912 B) is 16-byte aligned -> uint4 loads/stores.
 static __global__ void vit_flash_attn_bf16_wmma(
-    const uint16_t *__restrict__ Q, // [N, 1152] BF16
-    const uint16_t *__restrict__ K, // [N, 1152] BF16
-    const uint16_t *__restrict__ V, // [N, 1152] BF16
-    uint16_t *__restrict__ O,       // [N, 1152] BF16
+    const uint16_t *__restrict__ QKV, // [N, 3456] BF16 (Q: 0..1151, K: 1152..2303, V: 2304..3455)
+    uint16_t *__restrict__ O,         // [N, 1152] BF16
     int N) {
     const int tid = threadIdx.x;
     const int wave = tid >> 5;  // 0..3
@@ -255,14 +326,19 @@ static __global__ void vit_flash_attn_bf16_wmma(
 
     Bf16_8 q_reg[5] = {};
     if (qi < N) {
-        const uint16_t *qp = Q + size_t(qi) * 1152 + h * 72;
+        const uint16_t *qp = QKV + size_t(qi) * 3456 + h * 72;
+        auto load_bf16_8 = [](const uint16_t *p) -> Bf16_8 {
+            const uint4 v = *reinterpret_cast<const uint4 *>(p);
+            Bf16_8 r;
+            r[0] = static_cast<short>(v.x & 0xffffu); r[1] = static_cast<short>(v.x >> 16);
+            r[2] = static_cast<short>(v.y & 0xffffu); r[3] = static_cast<short>(v.y >> 16);
+            r[4] = static_cast<short>(v.z & 0xffffu); r[5] = static_cast<short>(v.z >> 16);
+            r[6] = static_cast<short>(v.w & 0xffffu); r[7] = static_cast<short>(v.w >> 16);
+            return r;
+        };
         #pragma unroll
-        for (int c = 0; c < 5; ++c) {
-            const int col = c * 16 + half;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j)
-                q_reg[c][j] = (col + j < 72) ? static_cast<short>(qp[col + j]) : short(0);
-        }
+        for (int c = 0; c < 4; ++c) q_reg[c] = load_bf16_8(qp + c * 16 + half);
+        if (half == 0) q_reg[4] = load_bf16_8(qp + 64);
     }
 
     Float8 o_reg[5] = {};
@@ -270,18 +346,35 @@ static __global__ void vit_flash_attn_bf16_wmma(
     float l_sum = 0.0f;
 
     const int k_row = tid >> 3; // 0..15
-    const int k_t = tid & 7;    // 0..7
+    const int k_t = tid & 7;    // 0..7 (chunk of 8 BF16 = 16 B)
     for (int k0 = 0; k0 < N; k0 += 16) {
         const int ki = k0 + k_row;
         const bool k_ok = ki < N;
-        const uint16_t *kp = k_ok ? (K + size_t(ki) * 1152 + h * 72) : nullptr;
-        const uint16_t *vp = k_ok ? (V + size_t(ki) * 1152 + h * 72) : nullptr;
-        #pragma unroll
-        for (int step = 0; step < 10; ++step) {
-            const int col = step * 8 + k_t; // 0..79
-            const bool c_ok = k_ok && (col < 72);
-            sK[k_row][col] = c_ok ? kp[col] : 0;
-            sVt[col][k_row] = c_ok ? vp[col] : 0;
+        const uint16_t *kp = k_ok ? (QKV + size_t(ki) * 3456 + 1152 + h * 72) : nullptr;
+        const uint16_t *vp = k_ok ? (QKV + size_t(ki) * 3456 + 2304 + h * 72) : nullptr;
+        auto store_vt8 = [&](int col, uint4 vv) {
+            sVt[col + 0][k_row] = uint16_t(vv.x & 0xffffu); sVt[col + 1][k_row] = uint16_t(vv.x >> 16);
+            sVt[col + 2][k_row] = uint16_t(vv.y & 0xffffu); sVt[col + 3][k_row] = uint16_t(vv.y >> 16);
+            sVt[col + 4][k_row] = uint16_t(vv.z & 0xffffu); sVt[col + 5][k_row] = uint16_t(vv.z >> 16);
+            sVt[col + 6][k_row] = uint16_t(vv.w & 0xffffu); sVt[col + 7][k_row] = uint16_t(vv.w >> 16);
+        };
+        // Chunks 0..7 (cols 0..63): 1 uint4 load each for K and V
+        {
+            const int col = k_t * 8;
+            const uint4 kv = k_ok ? *reinterpret_cast<const uint4 *>(kp + col) : make_uint4(0, 0, 0, 0);
+            const uint4 vv = k_ok ? *reinterpret_cast<const uint4 *>(vp + col) : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&sK[k_row][col]) = kv;
+            store_vt8(col, vv);
+        }
+        // Chunk 8 (cols 64..71) handled by k_t == 0; zero-pad cols 72..79 by k_t == 1
+        if (k_t == 0) {
+            const uint4 kv = k_ok ? *reinterpret_cast<const uint4 *>(kp + 64) : make_uint4(0, 0, 0, 0);
+            const uint4 vv = k_ok ? *reinterpret_cast<const uint4 *>(vp + 64) : make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4 *>(&sK[k_row][64]) = kv;
+            store_vt8(64, vv);
+        } else if (k_t == 1) {
+            *reinterpret_cast<uint4 *>(&sK[k_row][72]) = make_uint4(0, 0, 0, 0);
+            store_vt8(72, make_uint4(0, 0, 0, 0));
         }
         __syncthreads();
 
@@ -337,14 +430,16 @@ static __global__ void vit_flash_attn_bf16_wmma(
     if (qi < N) {
         const float inv = 1.0f / l_sum;
         uint16_t *op = O + size_t(qi) * 1152 + h * 72;
+        auto pack_o = [&](const Float8 &v) -> uint4 {
+            return make_uint4(
+                uint32_t(f32_to_bf16(v[0] * inv)) | (uint32_t(f32_to_bf16(v[1] * inv)) << 16),
+                uint32_t(f32_to_bf16(v[2] * inv)) | (uint32_t(f32_to_bf16(v[3] * inv)) << 16),
+                uint32_t(f32_to_bf16(v[4] * inv)) | (uint32_t(f32_to_bf16(v[5] * inv)) << 16),
+                uint32_t(f32_to_bf16(v[6] * inv)) | (uint32_t(f32_to_bf16(v[7] * inv)) << 16));
+        };
         #pragma unroll
-        for (int c = 0; c < 5; ++c) {
-            const int col = c * 16 + half;
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                if (col + j < 72) op[col + j] = f32_to_bf16(o_reg[c][j] * inv);
-            }
-        }
+        for (int c = 0; c < 4; ++c) *reinterpret_cast<uint4 *>(op + c * 16 + half) = pack_o(o_reg[c]);
+        if (half == 0) *reinterpret_cast<uint4 *>(op + 64) = pack_o(o_reg[4]);
     }
 }
 
@@ -395,6 +490,12 @@ public:
 
     explicit Hy41VisionEncoder(const std::string &model_dir) : model_dir_(model_dir) {}
     ~Hy41VisionEncoder() {
+        for (int s = 0; s < 2; ++s) {
+            if (slot_ready_[s]) (void)hipEventDestroy(slot_ready_[s]);
+            if (slot_done_[s]) (void)hipEventDestroy(slot_done_[s]);
+        }
+        if (compute_st_) (void)hipStreamDestroy(compute_st_);
+        if (copy_st_) (void)hipStreamDestroy(copy_st_);
         if (pinned_slab_) (void)hipHostFree(pinned_slab_);
     }
     Hy41VisionEncoder(const Hy41VisionEncoder &) = delete;
@@ -409,7 +510,7 @@ public:
     }
 
     // Encode uint8 RGB image [gh*16, gw*16, 3] into [(gh/2)*(gw/2 + 1), 3072] F32 embeddings.
-    // Allocates temporary GPU 0 buffers and frees them before returning (0 permanent VRAM cost).
+    // Uses a single temporary GPU 0 arena + double-buffered copy_stream H2D/compute overlap (0 permanent VRAM).
     std::vector<float> encode(const uint8_t *rgb, int gh, int gw) {
         ensure_loaded();
         detail::require(gh > 0 && gw > 0 && (gh & 1) == 0 && (gw & 1) == 0,
@@ -419,118 +520,191 @@ public:
         const int M = oh * ow;
 
         hip_check(hipSetDevice(0));
-        hipStream_t st = nullptr;
-        hip_check(hipStreamCreate(&st));
 
-        try {
-            // Temporary GPU 0 buffers (freed on exit)
-            DevBuf<float>    d_x(0, size_t(N) * kDim);
-            DevBuf<uint16_t> d_w_big(0, size_t(4608) * 4608); // largest single weight (42.5 MiB)
-            DevBuf<uint16_t> d_w_sq(0, size_t(kDim) * kDim);
-            DevBuf<uint16_t> d_b1(0, 4608);
-            DevBuf<uint16_t> d_b2(0, kDim);
+        // Single temporary GPU 0 arena with disjoint-stage aliasing (0 permanent VRAM, 1 hipMalloc/hipFree).
+        constexpr size_t kAlign = 256;
+        auto align_up = [](size_t v) { return (v + kAlign - 1) & ~(kAlign - 1); };
+        const size_t w_slot_bytes = align_up(size_t(4608) * 4608 * sizeof(uint16_t));
+        const size_t b_slot_bytes = align_up(size_t(4608) * sizeof(uint16_t));
+        const size_t norms_bytes  = align_up(norms_slab_.count * sizeof(uint16_t));
+        const size_t x_bytes      = align_up(size_t(N) * kDim * sizeof(float));
+        const size_t h_bytes      = align_up(size_t(N) * kDim * sizeof(uint16_t));
+        // Stage-aliased work buffer:
+        //   Stage 1 (patch):    d_rgb [N*768 B] + d_pat [N*768*2 B]
+        //   Stage 2 (attn):     d_qkv [N*3456*2 B] + d_o [N*1152*2 B]
+        //   Stage 2 (mlp):      d_ff  [N*4304*2 B]
+        //   Stage 3 (perceive): d_merged [M*4608*2 B] + d_mid [M*4608*2 B] + d_out [M*3072*4 B]
+        const size_t s1_bytes = align_up(size_t(N) * 768) + align_up(size_t(N) * 768 * sizeof(uint16_t));
+        const size_t s2a_bytes = align_up(size_t(N) * 3 * kDim * sizeof(uint16_t))
+                               + align_up(size_t(N) * kDim * sizeof(uint16_t));
+        const size_t s2m_bytes = align_up(size_t(N) * kFFN * sizeof(uint16_t));
+        const size_t s3_bytes  = align_up(size_t(M) * 4608 * sizeof(uint16_t)) * 2
+                               + align_up(size_t(M) * kOutDim * sizeof(float));
+        const size_t work_bytes = std::max({s1_bytes, s2a_bytes, s2m_bytes, s3_bytes});
+        const size_t total_bytes = 2 * (w_slot_bytes + b_slot_bytes) + norms_bytes + x_bytes + h_bytes + work_bytes;
 
-            auto up = [&](void *dst, HostSpan src) {
-                hip_check(hipMemcpyAsync(dst, src.ptr, src.count * 2, hipMemcpyHostToDevice, st));
-            };
-            auto gemm_epi = [&](int epi, const uint16_t *A, const uint16_t *W, const uint16_t *bias,
-                                float *yf, uint16_t *yb, int m, int n, int k) {
-                dim3 grid((n + 63) / 64, (m + 31) / 32);
-                if (epi == 0) vit_gemm_bf16_wmma<0><<<grid, 128, 0, st>>>(A, W, bias, yf, yb, m, n, k);
-                else if (epi == 1) vit_gemm_bf16_wmma<1><<<grid, 128, 0, st>>>(A, W, bias, yf, yb, m, n, k);
-                else if (epi == 2) vit_gemm_bf16_wmma<2><<<grid, 128, 0, st>>>(A, W, bias, yf, yb, m, n, k);
-                else vit_gemm_bf16_wmma<3><<<grid, 128, 0, st>>>(A, W, bias, yf, yb, m, n, k);
-            };
-
-            // 1. Patch embedding + bilinear position embedding
-            {
-                DevBuf<uint8_t>  d_rgb(0, size_t(N) * 16 * 16 * 3);
-                DevBuf<uint16_t> d_pat(0, size_t(N) * 768);
-                hip_check(hipMemcpyAsync(d_rgb.data(), rgb, size_t(N) * 768, hipMemcpyHostToDevice, st));
-                vit_rgb_to_patches_bf16<<<N, 256, 0, st>>>(d_rgb.data(), d_pat.data(), gw);
-                up(d_w_sq.data(), patch_w_);
-                up(d_b2.data(), patch_b_);
-                gemm_epi(0, d_pat.data(), d_w_sq.data(), d_b2.data(), d_x.data(), nullptr, N, kDim, 768);
-                up(d_w_big.data(), pos_w_); // 128*128*1152 = 18.87M bf16 <= 21.23M bf16 in d_w_big!
-                vit_add_pos_embed<<<N, 256, 0, st>>>(d_x.data(), d_w_big.data(), gh, gw);
-                hip_check(hipStreamSynchronize(st));
-            }
-
-            // 2. 27 Transformer layers (stream weights from host RAM; freed before projector)
-            {
-                DevBuf<uint16_t> d_h(0, size_t(N) * kDim);
-                DevBuf<uint16_t> d_q(0, size_t(N) * kDim);
-                DevBuf<uint16_t> d_k(0, size_t(N) * kDim);
-                DevBuf<uint16_t> d_v(0, size_t(N) * kDim);
-                DevBuf<uint16_t> d_o(0, size_t(N) * kDim);
-                DevBuf<uint16_t> d_ff(0, size_t(N) * kFFN);
-                for (int il = 0; il < kLayers; ++il) {
-                    const auto &L = layers_[il];
-                    up(d_b1.data(), L.ln1_w);
-                    up(d_b2.data(), L.ln1_b);
-                    vit_layernorm_bf16<<<N, 256, 0, st>>>(d_x.data(), d_b1.data(), d_b2.data(), d_h.data(), kDim, kEps);
-
-                    up(d_w_sq.data(), L.q_w); up(d_b2.data(), L.q_b);
-                    gemm_epi(3, d_h.data(), d_w_sq.data(), d_b2.data(), nullptr, d_q.data(), N, kDim, kDim);
-
-                    up(d_w_sq.data(), L.k_w); up(d_b2.data(), L.k_b);
-                    gemm_epi(3, d_h.data(), d_w_sq.data(), d_b2.data(), nullptr, d_k.data(), N, kDim, kDim);
-
-                    up(d_w_sq.data(), L.v_w); up(d_b2.data(), L.v_b);
-                    gemm_epi(3, d_h.data(), d_w_sq.data(), d_b2.data(), nullptr, d_v.data(), N, kDim, kDim);
-
-                    vit_flash_attn_bf16_wmma<<<dim3((N + 63) / 64, 16), 128, 0, st>>>(d_q.data(), d_k.data(), d_v.data(), d_o.data(), N);
-
-                    up(d_w_sq.data(), L.o_w); up(d_b2.data(), L.o_b);
-                    gemm_epi(1, d_o.data(), d_w_sq.data(), d_b2.data(), d_x.data(), nullptr, N, kDim, kDim);
-
-                    up(d_b1.data(), L.ln2_w);
-                    up(d_b2.data(), L.ln2_b);
-                    vit_layernorm_bf16<<<N, 256, 0, st>>>(d_x.data(), d_b1.data(), d_b2.data(), d_h.data(), kDim, kEps);
-
-                    up(d_w_big.data(), L.fc1_w); up(d_b1.data(), L.fc1_b);
-                    gemm_epi(2, d_h.data(), d_w_big.data(), d_b1.data(), nullptr, d_ff.data(), N, kFFN, kDim);
-
-                    up(d_w_big.data(), L.fc2_w); up(d_b2.data(), L.fc2_b);
-                    gemm_epi(1, d_ff.data(), d_w_big.data(), d_b2.data(), d_x.data(), nullptr, N, kDim, kFFN);
+        DevBuf<uint8_t> arena(0, total_bytes);
+        struct StreamGuard {
+            hipStream_t a, b;
+            bool done = false;
+            ~StreamGuard() {
+                if (!done) {
+                    (void)hipStreamSynchronize(a);
+                    (void)hipStreamSynchronize(b);
                 }
-                hip_check(hipStreamSynchronize(st));
             }
+        } guard{compute_st_, copy_st_};
+        uint8_t *base = arena.data();
+        size_t off = 0;
+        auto take = [&](size_t bytes) -> uint8_t * {
+            uint8_t *p = base + off;
+            off += align_up(bytes);
+            return p;
+        };
+        uint16_t *w_slot[2] = {
+            reinterpret_cast<uint16_t *>(take(w_slot_bytes)),
+            reinterpret_cast<uint16_t *>(take(w_slot_bytes)),
+        };
+        uint16_t *b_slot[2] = {
+            reinterpret_cast<uint16_t *>(take(b_slot_bytes)),
+            reinterpret_cast<uint16_t *>(take(b_slot_bytes)),
+        };
+        uint16_t *d_norms = reinterpret_cast<uint16_t *>(take(norms_bytes));
+        float    *d_x     = reinterpret_cast<float *>(take(x_bytes));
+        uint16_t *d_h     = reinterpret_cast<uint16_t *>(take(h_bytes));
+        uint8_t  *d_work  = take(work_bytes);
 
-            // 3. rmsnorm_mlp_adapter: RMSNorm + 2x2 merge -> proj.0 (GELU_erf) -> proj.2 -> append image_newline
-            DevBuf<uint16_t> d_merged(0, size_t(M) * 4608);
-            DevBuf<uint16_t> d_mid(0, size_t(M) * 4608);
-            DevBuf<float>    d_out(0, size_t(M) * kOutDim);
+        // Aliased views inside d_work
+        uint8_t  *d_rgb    = d_work;
+        uint16_t *d_pat    = reinterpret_cast<uint16_t *>(d_work + align_up(size_t(N) * 768));
+        uint16_t *d_qkv    = reinterpret_cast<uint16_t *>(d_work);
+        uint16_t *d_o      = reinterpret_cast<uint16_t *>(d_work + align_up(size_t(N) * 3 * kDim * sizeof(uint16_t)));
+        uint16_t *d_ff     = reinterpret_cast<uint16_t *>(d_work);
+        uint16_t *d_merged = reinterpret_cast<uint16_t *>(d_work);
+        uint16_t *d_mid    = reinterpret_cast<uint16_t *>(d_work + align_up(size_t(M) * 4608 * sizeof(uint16_t)));
+        float    *d_out    = reinterpret_cast<float *>(d_work + 2 * align_up(size_t(M) * 4608 * sizeof(uint16_t)));
 
-            up(d_b2.data(), perc_norm_w_);
-            vit_rmsnorm_merge_bf16<<<N, 256, 0, st>>>(d_x.data(), d_b2.data(), d_merged.data(), gw, kEps);
+        bool slot_used[2] = {false, false};
+        auto enqueue_copy = [&](int s, HostSpan w, HostSpan b) {
+            if (slot_used[s]) hip_check(hipStreamWaitEvent(copy_st_, slot_done_[s], 0));
+            if (w.count) hip_check(hipMemcpyAsync(w_slot[s], w.ptr, w.count * 2, hipMemcpyHostToDevice, copy_st_));
+            if (b.count) hip_check(hipMemcpyAsync(b_slot[s], b.ptr, b.count * 2, hipMemcpyHostToDevice, copy_st_));
+            hip_check(hipEventRecord(slot_ready_[s], copy_st_));
+            slot_used[s] = true;
+        };
+        auto wait_slot = [&](int s) {
+            hip_check(hipStreamWaitEvent(compute_st_, slot_ready_[s], 0));
+        };
+        auto release_slot = [&](int s) {
+            hip_check(hipEventRecord(slot_done_[s], compute_st_));
+        };
+        auto gemm_epi = [&](int epi, const uint16_t *A, const uint16_t *W, const uint16_t *bias,
+                            float *yf, uint16_t *yb, int m, int n, int k) {
+            dim3 grid((n + 63) / 64, (m + 63) / 64);
+            if (epi == 0) vit_gemm_bf16_wmma<0><<<grid, 128, 0, compute_st_>>>(A, W, bias, yf, yb, m, n, k);
+            else if (epi == 1) vit_gemm_bf16_wmma<1><<<grid, 128, 0, compute_st_>>>(A, W, bias, yf, yb, m, n, k);
+            else if (epi == 2) vit_gemm_bf16_wmma<2><<<grid, 128, 0, compute_st_>>>(A, W, bias, yf, yb, m, n, k);
+            else vit_gemm_bf16_wmma<3><<<grid, 128, 0, compute_st_>>>(A, W, bias, yf, yb, m, n, k);
+        };
 
-            up(d_w_big.data(), perc_p0_w_); up(d_b1.data(), perc_p0_b_);
-            gemm_epi(2, d_merged.data(), d_w_big.data(), d_b1.data(), nullptr, d_mid.data(), M, 4608, 4608);
+        // Upload all 27 layers' LN weights + perc_norm_w in one 245 KiB transfer + input RGB
+        hip_check(hipMemcpyAsync(d_norms, norms_slab_.ptr, norms_slab_.count * 2, hipMemcpyHostToDevice, compute_st_));
+        hip_check(hipMemcpyAsync(d_rgb, rgb, size_t(N) * 768, hipMemcpyHostToDevice, compute_st_));
+        vit_rgb_to_patches_bf16<<<N, 256, 0, compute_st_>>>(d_rgb, d_pat, gw);
 
-            up(d_w_big.data(), perc_p2_w_); up(d_b1.data(), perc_p2_b_);
-            gemm_epi(0, d_mid.data(), d_w_big.data(), d_b1.data(), d_out.data(), nullptr, M, kOutDim, 4608);
+        // 1. Patch embedding + bilinear position embedding (overlapped with layer 0 QKV prefetch)
+        enqueue_copy(0, patch_w_, patch_b_);
+        enqueue_copy(1, pos_w_, HostSpan{});
 
-            std::vector<float> h_proj(size_t(M) * kOutDim);
-            hip_check(hipMemcpyAsync(h_proj.data(), d_out.data(), h_proj.size() * 4, hipMemcpyDeviceToHost, st));
-            hip_check(hipStreamSynchronize(st));
-            hip_check(hipStreamDestroy(st));
+        wait_slot(0);
+        gemm_epi(0, d_pat, w_slot[0], b_slot[0], d_x, nullptr, N, kDim, 768);
+        release_slot(0);
 
-            // Append image_newline at end of every merged row -> [oh * (ow + 1), 3072]
-            std::vector<float> out(size_t(oh) * (ow + 1) * kOutDim);
-            for (int r = 0; r < oh; ++r) {
-                std::memcpy(out.data() + size_t(r) * (ow + 1) * kOutDim,
-                            h_proj.data() + size_t(r) * ow * kOutDim,
-                            size_t(ow) * kOutDim * sizeof(float));
-                std::memcpy(out.data() + (size_t(r) * (ow + 1) + ow) * kOutDim,
-                            image_newline_.data(),
-                            size_t(kOutDim) * sizeof(float));
+        // Prefetch layer 0 QKV into slot 0 while pos_embed runs
+        enqueue_copy(0, layers_[0].qkv_w, layers_[0].qkv_b);
+
+        wait_slot(1);
+        vit_add_pos_embed<<<N, 256, 0, compute_st_>>>(d_x, w_slot[1], gh, gw);
+        release_slot(1);
+
+        // 2. 27 Transformer layers with double-buffered copy_st_ / compute_st_ overlap
+        int cur = 0; // slot 0 holds layers_[0].qkv
+        for (int il = 0; il < kLayers; ++il) {
+            const auto &L = layers_[il];
+            const uint16_t *ln1_w = d_norms + size_t(il * 4 + 0) * kDim;
+            const uint16_t *ln1_b = d_norms + size_t(il * 4 + 1) * kDim;
+            const uint16_t *ln2_w = d_norms + size_t(il * 4 + 2) * kDim;
+            const uint16_t *ln2_b = d_norms + size_t(il * 4 + 3) * kDim;
+
+            // LN1 -> fused QKV GEMM (while o_w prefetches into 1 - cur)
+            vit_layernorm_bf16<<<N, 256, 0, compute_st_>>>(d_x, ln1_w, ln1_b, d_h, kDim, kEps);
+            enqueue_copy(1 - cur, L.o_w, L.o_b);
+            wait_slot(cur);
+            gemm_epi(3, d_h, w_slot[cur], b_slot[cur], nullptr, d_qkv, N, 3 * kDim, kDim);
+            release_slot(cur);
+            cur ^= 1;
+
+            // FlashAttn (zero weight reads!) overlaps with o_w finishing + fc1_w prefetching into 1 - cur
+            enqueue_copy(1 - cur, L.fc1_w, L.fc1_b);
+            vit_flash_attn_bf16_wmma<<<dim3((N + 63) / 64, 16), 128, 0, compute_st_>>>(d_qkv, d_o, N);
+
+            // O proj residual -> LN2
+            wait_slot(cur);
+            gemm_epi(1, d_o, w_slot[cur], b_slot[cur], d_x, nullptr, N, kDim, kDim);
+            release_slot(cur);
+            cur ^= 1;
+
+            // Prefetch fc2_w into 1 - cur while LN2 + FC1 run
+            enqueue_copy(1 - cur, L.fc2_w, L.fc2_b);
+            vit_layernorm_bf16<<<N, 256, 0, compute_st_>>>(d_x, ln2_w, ln2_b, d_h, kDim, kEps);
+            wait_slot(cur);
+            gemm_epi(2, d_h, w_slot[cur], b_slot[cur], nullptr, d_ff, N, kFFN, kDim);
+            release_slot(cur);
+            cur ^= 1;
+
+            // Prefetch next layer's QKV (or perc_p0_w on last layer) into 1 - cur while FC2 runs
+            if (il + 1 < kLayers) {
+                enqueue_copy(1 - cur, layers_[il + 1].qkv_w, layers_[il + 1].qkv_b);
+            } else {
+                enqueue_copy(1 - cur, perc_p0_w_, perc_p0_b_);
             }
-            return out;
-        } catch (...) {
-            (void)hipStreamDestroy(st);
-            throw;
+            wait_slot(cur);
+            gemm_epi(1, d_ff, w_slot[cur], b_slot[cur], d_x, nullptr, N, kDim, kFFN);
+            release_slot(cur);
+            cur ^= 1;
         }
+
+        // 3. rmsnorm_mlp_adapter: RMSNorm + 2x2 merge -> proj.0 (GELU_erf) -> proj.2 -> append image_newline
+        // cur currently holds perc_p0_w_
+        enqueue_copy(1 - cur, perc_p2_w_, perc_p2_b_);
+        const uint16_t *perc_nw = d_norms + size_t(kLayers * 4) * kDim;
+        vit_rmsnorm_merge_bf16<<<N, 256, 0, compute_st_>>>(d_x, perc_nw, d_merged, gw, kEps);
+        wait_slot(cur);
+        gemm_epi(2, d_merged, w_slot[cur], b_slot[cur], nullptr, d_mid, M, 4608, 4608);
+        release_slot(cur);
+        cur ^= 1;
+
+        wait_slot(cur);
+        gemm_epi(0, d_mid, w_slot[cur], b_slot[cur], d_out, nullptr, M, kOutDim, 4608);
+        release_slot(cur);
+
+        std::vector<float> h_proj(size_t(M) * kOutDim);
+        hip_check(hipMemcpyAsync(h_proj.data(), d_out, h_proj.size() * 4, hipMemcpyDeviceToHost, compute_st_));
+        hip_check(hipStreamSynchronize(compute_st_));
+        hip_check(hipStreamSynchronize(copy_st_));
+        guard.done = true;
+
+        // Append image_newline at end of every merged row -> [oh * (ow + 1), 3072]
+        std::vector<float> out(size_t(oh) * (ow + 1) * kOutDim);
+        for (int r = 0; r < oh; ++r) {
+            std::memcpy(out.data() + size_t(r) * (ow + 1) * kOutDim,
+                        h_proj.data() + size_t(r) * ow * kOutDim,
+                        size_t(ow) * kOutDim * sizeof(float));
+            std::memcpy(out.data() + (size_t(r) * (ow + 1) + ow) * kOutDim,
+                        image_newline_.data(),
+                        size_t(kOutDim) * sizeof(float));
+        }
+        return out;
     }
 
 private:
@@ -539,8 +713,8 @@ private:
         size_t count = 0;
     };
     struct HostLayer {
-        HostSpan ln1_w, ln1_b, ln2_w, ln2_b;
-        HostSpan q_w, q_b, k_w, k_b, v_w, v_b, o_w, o_b;
+        HostSpan qkv_w, qkv_b;
+        HostSpan o_w, o_b;
         HostSpan fc1_w, fc1_b, fc2_w, fc2_b;
     };
 
@@ -556,6 +730,15 @@ private:
         if (!pinned_slab_) {
             hip_check(hipHostMalloc(reinterpret_cast<void **>(&pinned_slab_), total_elems * sizeof(uint16_t)));
         }
+        if (!compute_st_) {
+            hip_check(hipSetDevice(0));
+            hip_check(hipStreamCreateWithFlags(&compute_st_, hipStreamNonBlocking));
+            hip_check(hipStreamCreateWithFlags(&copy_st_, hipStreamNonBlocking));
+            for (int s = 0; s < 2; ++s) {
+                hip_check(hipEventCreateWithFlags(&slot_ready_[s], hipEventDisableTiming));
+                hip_check(hipEventCreateWithFlags(&slot_done_[s], hipEventDisableTiming));
+            }
+        }
         size_t cursor = 0;
         auto load_bf16 = [&](const std::string &name, size_t n) -> HostSpan {
             detail::require(cursor + n <= total_elems, "ViT pinned slab overflow");
@@ -564,6 +747,18 @@ private:
             sf.read_all(name, dst, n * 2);
             return HostSpan{dst, n};
         };
+        // Pack all 27 layers' LN weights/biases + perc_norm_w contiguously for 1 single 245 KiB H2D
+        const size_t norms_start = cursor;
+        for (int il = 0; il < kLayers; ++il) {
+            const std::string p = "vit.layers." + std::to_string(il) + ".";
+            (void)load_bf16(p + "input_layernorm.weight", kDim);
+            (void)load_bf16(p + "input_layernorm.bias", kDim);
+            (void)load_bf16(p + "post_attention_layernorm.weight", kDim);
+            (void)load_bf16(p + "post_attention_layernorm.bias", kDim);
+        }
+        (void)load_bf16("vit.perceive.norm.weight", kDim);
+        norms_slab_ = HostSpan{pinned_slab_ + norms_start, cursor - norms_start};
+
         patch_w_ = load_bf16("vit.embeddings.patch_embedding.weight", size_t(kDim) * 768);
         patch_b_ = load_bf16("vit.embeddings.patch_embedding.bias", kDim);
         // Skip row 0 (CLS slot), keep 128*128 rows
@@ -580,16 +775,17 @@ private:
         for (int il = 0; il < kLayers; ++il) {
             const std::string p = "vit.layers." + std::to_string(il) + ".";
             auto &L = layers_[il];
-            L.ln1_w = load_bf16(p + "input_layernorm.weight", kDim);
-            L.ln1_b = load_bf16(p + "input_layernorm.bias", kDim);
-            L.ln2_w = load_bf16(p + "post_attention_layernorm.weight", kDim);
-            L.ln2_b = load_bf16(p + "post_attention_layernorm.bias", kDim);
-            L.q_w   = load_bf16(p + "self_attn.q_proj.weight", size_t(kDim) * kDim);
-            L.q_b   = load_bf16(p + "self_attn.q_proj.bias", kDim);
-            L.k_w   = load_bf16(p + "self_attn.k_proj.weight", size_t(kDim) * kDim);
-            L.k_b   = load_bf16(p + "self_attn.k_proj.bias", kDim);
-            L.v_w   = load_bf16(p + "self_attn.v_proj.weight", size_t(kDim) * kDim);
-            L.v_b   = load_bf16(p + "self_attn.v_proj.bias", kDim);
+            // Contiguous QKV weight [3*kDim, kDim] and bias [3*kDim] for single H2D + fused QKV GEMM
+            const size_t qkv_w_off = cursor;
+            (void)load_bf16(p + "self_attn.q_proj.weight", size_t(kDim) * kDim);
+            (void)load_bf16(p + "self_attn.k_proj.weight", size_t(kDim) * kDim);
+            (void)load_bf16(p + "self_attn.v_proj.weight", size_t(kDim) * kDim);
+            L.qkv_w = HostSpan{pinned_slab_ + qkv_w_off, size_t(3) * kDim * kDim};
+            const size_t qkv_b_off = cursor;
+            (void)load_bf16(p + "self_attn.q_proj.bias", kDim);
+            (void)load_bf16(p + "self_attn.k_proj.bias", kDim);
+            (void)load_bf16(p + "self_attn.v_proj.bias", kDim);
+            L.qkv_b = HostSpan{pinned_slab_ + qkv_b_off, size_t(3) * kDim};
             L.o_w   = load_bf16(p + "self_attn.o_proj.weight", size_t(kDim) * kDim);
             L.o_b   = load_bf16(p + "self_attn.o_proj.bias", kDim);
             L.fc1_w = load_bf16(p + "mlp.dense_h_to_4h.weight", size_t(kFFN) * kDim);
@@ -597,7 +793,6 @@ private:
             L.fc2_w = load_bf16(p + "mlp.dense_4h_to_h.weight", size_t(kDim) * kFFN);
             L.fc2_b = load_bf16(p + "mlp.dense_4h_to_h.bias", kDim);
         }
-        perc_norm_w_ = load_bf16("vit.perceive.norm.weight", kDim);
         perc_p0_w_   = load_bf16("vit.perceive.proj.0.weight", size_t(4608) * 4608);
         perc_p0_b_   = load_bf16("vit.perceive.proj.0.bias", 4608);
         perc_p2_w_   = load_bf16("vit.perceive.proj.2.weight", size_t(kOutDim) * 4608);
@@ -621,10 +816,15 @@ private:
     mutable bool has_vit_ = false;
     bool loaded_ = false;
 
+    hipStream_t compute_st_ = nullptr;
+    hipStream_t copy_st_ = nullptr;
+    hipEvent_t slot_ready_[2] = {nullptr, nullptr};
+    hipEvent_t slot_done_[2] = {nullptr, nullptr};
+
     uint16_t *pinned_slab_ = nullptr;
-    HostSpan patch_w_, patch_b_, pos_w_;
+    HostSpan norms_slab_, patch_w_, patch_b_, pos_w_;
     std::vector<HostLayer> layers_;
-    HostSpan perc_norm_w_, perc_p0_w_, perc_p0_b_, perc_p2_w_, perc_p2_b_;
+    HostSpan perc_p0_w_, perc_p0_b_, perc_p2_w_, perc_p2_b_;
     std::vector<float> image_newline_;
 };
 
