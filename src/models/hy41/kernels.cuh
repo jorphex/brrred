@@ -2107,7 +2107,17 @@ static __global__ void hy41_inject_vis_hc(
 
 // ---------------------------------------------------------------------------
 // Attention: Fast LUT RoPE, FP8 E4M3 KV, Coalesced Transposed W_UK, Split-KV
+// Paged MLA KV pool: 1024 tokens (256 DSA pools) per physical block, 0 MiB extra VRAM.
 // ---------------------------------------------------------------------------
+static constexpr int kHy41KvBlkShift = 10;
+static constexpr int kHy41KvPoolBlkShift = 8;
+static __device__ __forceinline__ int hy41_phys_tok(const int32_t *__restrict__ bt, int p) {
+    return bt ? ((bt[p >> kHy41KvBlkShift] << kHy41KvBlkShift) | (p & 1023)) : p;
+}
+static __device__ __forceinline__ int hy41_phys_pool(const int32_t *__restrict__ bt, int g) {
+    return bt ? ((bt[g >> kHy41KvPoolBlkShift] << kHy41KvPoolBlkShift) | (g & 255)) : g;
+}
+
 static __global__ void hy41_kv_split_norm_rope_fp8(
     const float *__restrict__ kva,
     const uint16_t *__restrict__ nw,
@@ -2119,16 +2129,21 @@ static __global__ void hy41_kv_split_norm_rope_fp8(
     const int32_t *__restrict__ d_pos3 = nullptr,
     int T_pos3 = 0,
     const int32_t *__restrict__ d_kv_base = nullptr,
-    bool per_tok = false) {
+    bool per_tok = false,
+    const int32_t *__restrict__ blk_tbl = nullptr) {
     const int t = blockIdx.x, tid = threadIdx.x;
-    if (d_kv_base) {
+    const int32_t *bt = nullptr;
+    if (!is_swa && blk_tbl) {
+        const int off = d_kv_base ? (per_tok ? d_kv_base[t] : *d_kv_base) : 0;
+        bt = blk_tbl + off;
+    } else if (d_kv_base) {
         const size_t kb = size_t(per_tok ? d_kv_base[t] : *d_kv_base);
         kv_cache += kb * 576;
         kv_scales += kb * 2;
     }
     const float *src = kva + size_t(t) * 576;
     const int pos = per_tok ? d_pos[t] : ((*d_pos) + t);
-    const int slot = is_swa ? (pos % cache_cap) : pos;
+    const int slot = is_swa ? (pos % cache_cap) : hy41_phys_tok(bt, pos);
     uint8_t *dst = kv_cache + size_t(slot) * 576;
     __shared__ float smem[8];
     __shared__ float s_buf[512];
@@ -2249,7 +2264,8 @@ static __global__ void hy41_mla_attn_fp8_wmma(
     const float *__restrict__ kv_scales,
     const float *__restrict__ sinks,
     float *__restrict__ lat_out,
-    int T, int local_NH, const int32_t *__restrict__ d_pos, int cache_cap, bool is_swa, int window) {
+    int T, int local_NH, const int32_t *__restrict__ d_pos, int cache_cap, bool is_swa, int window,
+    const int32_t *__restrict__ blk_tbl = nullptr) {
     const int q0 = blockIdx.x * 16;
     const int h = blockIdx.y;
     if (h >= local_NH || q0 >= T) return;
@@ -2313,7 +2329,7 @@ static __global__ void hy41_mla_attn_fp8_wmma(
             const int kj = k0 + kr;
             _Float16 *dst = &sK[kr][kc];
             if (kj < j_max) {
-                const int slot = is_swa ? (kj % cache_cap) : kj;
+                const int slot = is_swa ? (kj % cache_cap) : hy41_phys_tok(blk_tbl, kj);
                 const _Float16 sc_h = _Float16(kv_scales[size_t(slot) * 2 + 0]);
                 const Half2 hsc = {sc_h, sc_h};
                 uint4 kv4;
@@ -2339,7 +2355,7 @@ static __global__ void hy41_mla_attn_fp8_wmma(
             const int kj = k0 + kr;
             _Float16 *dst = &sKr[kr][krc];
             if (kj < j_max) {
-                const int slot = is_swa ? (kj % cache_cap) : kj;
+                const int slot = is_swa ? (kj % cache_cap) : hy41_phys_tok(blk_tbl, kj);
                 const float sc_k = kv_scales[size_t(slot) * 2 + 1];
                 uint4 kv4;
                 __builtin_memcpy(&kv4, kv + size_t(slot) * 576 + 512 + krc, 16);
@@ -2444,7 +2460,8 @@ static __global__ void hy41_mla_attn_fp8(
     const float *__restrict__ kv_scales,
     const float *__restrict__ sinks,
     float *__restrict__ lat_out,
-    int local_NH, const int32_t *__restrict__ d_pos, int cache_cap, bool is_swa, int window) {
+    int local_NH, const int32_t *__restrict__ d_pos, int cache_cap, bool is_swa, int window,
+    const int32_t *__restrict__ blk_tbl = nullptr) {
     const int t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
     if (h >= local_NH) return;
     const int pos = (*d_pos) + t;
@@ -2462,7 +2479,7 @@ static __global__ void hy41_mla_attn_fp8(
     float a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0,a8=0,a9=0,a10=0,a11=0,a12=0,a13=0,a14=0,a15=0;
 
     for (int j = j_start; j < j_end; ++j) {
-        const int slot = is_swa ? (j % cache_cap) : j;
+        const int slot = is_swa ? (j % cache_cap) : hy41_phys_tok(blk_tbl, j);
         const uint8_t *kj = kv + size_t(slot) * 576;
         const float sc_c = kv_scales[size_t(slot) * 2 + 0];
         const float sc_k = kv_scales[size_t(slot) * 2 + 1];
@@ -2583,8 +2600,10 @@ static __global__ void hy41_idx_prefill_pools(
     const float *__restrict__ ape,
     const float *__restrict__ kn_w,
     _Float16 *__restrict__ pool_k,
-    int pos0, int g_start, float rms_eps) {
+    int pos0, int g_start, float rms_eps,
+    const int32_t *__restrict__ blk_tbl = nullptr) {
     const int g = g_start + blockIdx.x;
+    const int pg = hy41_phys_pool(blk_tbl, g);
     const int d = threadIdx.x;
     __shared__ float s_pool[128], smem[4];
     float l[4], v[4];
@@ -2613,15 +2632,15 @@ static __global__ void hy41_idx_prefill_pools(
     s_pool[d] = pv * smem[0] * kn_w[d];
     __syncthreads();
     if (d < 64) {
-        pool_k[size_t(g) * 128 + d] = _Float16(s_pool[d]);
+        pool_k[size_t(pg) * 128 + d] = _Float16(s_pool[d]);
     } else if (d < 96) {
         const int i = d - 64;
         const float a = float(g * 4) * kRopeInvMla[i];
         float s, c;
         __sincosf(a, &s, &c);
         const float x0 = s_pool[64 + 2 * i], x1 = s_pool[64 + 2 * i + 1];
-        pool_k[size_t(g) * 128 + 64 + 2 * i]     = _Float16(x0 * c - x1 * s);
-        pool_k[size_t(g) * 128 + 64 + 2 * i + 1] = _Float16(x0 * s + x1 * c);
+        pool_k[size_t(pg) * 128 + 64 + 2 * i]     = _Float16(x0 * c - x1 * s);
+        pool_k[size_t(pg) * 128 + 64 + 2 * i + 1] = _Float16(x0 * s + x1 * c);
     }
 }
 
@@ -2641,14 +2660,16 @@ static __global__ void hy41_idx_update_pools(
     int T, float rms_eps,
     const int32_t *__restrict__ d_mla_base = nullptr,
     const int32_t *__restrict__ d_slot_idx = nullptr,
-    bool per_tok = false) {
+    bool per_tok = false,
+    const int32_t *__restrict__ blk_tbl = nullptr) {
     const int d = threadIdx.x; // 0..127
     __shared__ float s_ik[128];
     __shared__ float s_pool[128];
     __shared__ float smem[4];
     const int pos0 = per_tok ? 0 : *d_pos;
+    const int32_t *bt0 = (!per_tok && blk_tbl) ? (blk_tbl + (d_mla_base ? *d_mla_base : 0)) : nullptr;
     if (!per_tok) {
-        if (d_mla_base) pool_k += size_t((*d_mla_base) >> 2) * 128;
+        if (!blk_tbl && d_mla_base) pool_k += size_t((*d_mla_base) >> 2) * 128;
         if (d_slot_idx) {
             const size_t roff = size_t(*d_slot_idx) * 16 * 128;
             iv_ring += roff;
@@ -2661,8 +2682,10 @@ static __global__ void hy41_idx_update_pools(
         float *iv_r = iv_ring;
         float *ig_r = ig_ring;
         _Float16 *pk_r = pool_k;
+        const int32_t *bt = bt0;
         if (per_tok) {
-            if (d_mla_base) pk_r += size_t(d_mla_base[t] >> 2) * 128;
+            if (blk_tbl) bt = blk_tbl + (d_mla_base ? d_mla_base[t] : 0);
+            else if (d_mla_base) pk_r += size_t(d_mla_base[t] >> 2) * 128;
             if (d_slot_idx) {
                 const size_t roff = size_t(d_slot_idx[t]) * 16 * 128;
                 iv_r += roff;
@@ -2716,16 +2739,17 @@ static __global__ void hy41_idx_update_pools(
             __syncthreads();
             s_pool[d] = pv * smem[0] * kn_w[d];
             __syncthreads();
+            const int pg = hy41_phys_pool(bt, g);
             if (d < 64) {
-                pk_r[size_t(g) * 128 + d] = _Float16(s_pool[d]);
+                pk_r[size_t(pg) * 128 + d] = _Float16(s_pool[d]);
             } else if (d < 96) {
                 const int i = d - 64;
                 const float a = float(g * 4) * kRopeInvMla[i];
                 float s, c;
                 __sincosf(a, &s, &c);
                 const float x0 = s_pool[64 + 2 * i], x1 = s_pool[64 + 2 * i + 1];
-                pk_r[size_t(g) * 128 + 64 + 2 * i]     = _Float16(x0 * c - x1 * s);
-                pk_r[size_t(g) * 128 + 64 + 2 * i + 1] = _Float16(x0 * s + x1 * c);
+                pk_r[size_t(pg) * 128 + 64 + 2 * i]     = _Float16(x0 * c - x1 * s);
+                pk_r[size_t(pg) * 128 + 64 + 2 * i + 1] = _Float16(x0 * s + x1 * c);
             }
             __syncthreads();
         }
@@ -2741,8 +2765,10 @@ static __global__ void hy41_idx_score_pools(
     float *__restrict__ scores,        // [T, max_pools]
     int max_pools, const int32_t *__restrict__ d_pos, int T,
     const int32_t *__restrict__ d_mla_base = nullptr,
-    int pos_off = 0) {
-    if (d_mla_base) pk += size_t((*d_mla_base) >> 2) * 128;
+    int pos_off = 0,
+    const int32_t *__restrict__ blk_tbl = nullptr) {
+    const int32_t *bt = blk_tbl ? (blk_tbl + (d_mla_base ? *d_mla_base : 0)) : nullptr;
+    if (!blk_tbl && d_mla_base) pk += size_t((*d_mla_base) >> 2) * 128;
     const int pos0 = *d_pos + pos_off;
     const int max_grp = (pos0 + T - 1) >> 2;
     if (max_grp <= 511) return; // dense exact below 2048!
@@ -2752,7 +2778,8 @@ static __global__ void hy41_idx_score_pools(
     const int stride = gridDim.x * 4;
 
     for (int g = blockIdx.x * 4 + wave; g < max_grp; g += stride) {
-        const _Float16 *pkr = pk + size_t(g) * 128 + lane * 4;
+        const int pg = hy41_phys_pool(bt, g);
+        const _Float16 *pkr = pk + size_t(pg) * 128 + lane * 4;
         const float k0 = float(pkr[0]), k1 = float(pkr[1]), k2 = float(pkr[2]), k3 = float(pkr[3]);
         for (int t = 0; t < T; ++t) {
             const int grp = (pos0 + t) >> 2;
@@ -2782,7 +2809,8 @@ static __global__ void hy41_idx_score_pools_wmma(
     const int32_t *__restrict__ d_mla_base = nullptr,
     const int32_t *__restrict__ d_slot_off = nullptr,
     const int32_t *__restrict__ d_slot_cnt = nullptr,
-    int pos_off = 0) {
+    int pos_off = 0,
+    const int32_t *__restrict__ blk_tbl = nullptr) {
     if (d_slot_off) {
         const int si = blockIdx.z;
         const int s_off = d_slot_off[si];
@@ -2795,7 +2823,8 @@ static __global__ void hy41_idx_score_pools_wmma(
         d_pos += s_off;
         if (d_mla_base) d_mla_base += s_off;
     }
-    if (d_mla_base) pk += size_t((*d_mla_base) >> 2) * 128;
+    const int32_t *bt = blk_tbl ? (blk_tbl + (d_mla_base ? *d_mla_base : 0)) : nullptr;
+    if (!blk_tbl && d_mla_base) pk += size_t((*d_mla_base) >> 2) * 128;
     const int t0 = blockIdx.y * 16;
     if (t0 >= cc) return;
     const int pos0 = *d_pos + pos_off;
@@ -2841,7 +2870,8 @@ static __global__ void hy41_idx_score_pools_wmma(
                 const int g = g_blk + w * 16 + gr;
                 Half8 kh{};
                 if (g < active_pools) {
-                    __builtin_memcpy(&kh, pk + size_t(g) * 128 + gc, 16);
+                    const int pg = hy41_phys_pool(bt, g);
+                    __builtin_memcpy(&kh, pk + size_t(pg) * 128 + gc, 16);
                 }
                 __builtin_memcpy(&sK[w][gr][gc], &kh, 16);
             }
@@ -3001,7 +3031,8 @@ static __global__ void hy41_mla_attn_fp8_sparse_wmma(
     const float *__restrict__ sinks,
     const int32_t *__restrict__ top_g, // [T, 511]
     float *__restrict__ lat_out,
-    int local_NH, const int32_t *__restrict__ d_pos) {
+    int local_NH, const int32_t *__restrict__ d_pos,
+    const int32_t *__restrict__ blk_tbl = nullptr) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -3063,7 +3094,8 @@ static __global__ void hy41_mla_attn_fp8_sparse_wmma(
             const int idx = k0 + kr;
             _Float16 *dst = &sK[kr][kc];
             if (idx < n_keys) {
-                const int slot = sparse ? ((idx < 2044) ? (tg[idx >> 2] * 4 + (idx & 3)) : (grp * 4 + (idx - 2044))) : idx;
+                const int lslot = sparse ? ((idx < 2044) ? (tg[idx >> 2] * 4 + (idx & 3)) : (grp * 4 + (idx - 2044))) : idx;
+                const int slot = hy41_phys_tok(blk_tbl, lslot);
                 const _Float16 sc_h = _Float16(kv_scales[size_t(slot) * 2 + 0]);
                 const Half2 hsc = {sc_h, sc_h};
                 uint4 kv4;
@@ -3088,7 +3120,8 @@ static __global__ void hy41_mla_attn_fp8_sparse_wmma(
             const int idx = k0 + kr;
             _Float16 *dst = &sKr[kr][krc];
             if (idx < n_keys) {
-                const int slot = sparse ? ((idx < 2044) ? (tg[idx >> 2] * 4 + (idx & 3)) : (grp * 4 + (idx - 2044))) : idx;
+                const int lslot = sparse ? ((idx < 2044) ? (tg[idx >> 2] * 4 + (idx & 3)) : (grp * 4 + (idx - 2044))) : idx;
+                const int slot = hy41_phys_tok(blk_tbl, lslot);
                 const float sc_k = kv_scales[size_t(slot) * 2 + 1];
                 uint4 kv4;
                 __builtin_memcpy(&kv4, kv + size_t(slot) * 576 + 512 + krc, 16);
@@ -3197,11 +3230,16 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
     const int32_t *__restrict__ top_g = nullptr,
     bool shared_top_g = false,
     const int32_t *__restrict__ d_kv_base = nullptr,
-    bool per_tok = false) {
+    bool per_tok = false,
+    const int32_t *__restrict__ blk_tbl = nullptr) {
     const int sp = blockIdx.x;
     const int h_base = blockIdx.y * 16;
     const int t = blockIdx.z;
-    if (d_kv_base) {
+    const int32_t *bt = nullptr;
+    if (!is_swa && blk_tbl) {
+        const int off = d_kv_base ? (per_tok ? d_kv_base[t] : *d_kv_base) : 0;
+        bt = blk_tbl + off;
+    } else if (d_kv_base) {
         const size_t kb = size_t(per_tok ? d_kv_base[t] : *d_kv_base);
         kv += kb * 576;
         kv_scales += kb * 2;
@@ -3287,8 +3325,9 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
             const int j = k0 + row;
             Half2 *dst2 = reinterpret_cast<Half2 *>(&sK[row][col]);
             if (j < b) {
-                const int slot = sparse ? ((j < 2044) ? (tg[j >> 2] * 4 + (j & 3)) : (tail_start + (j - 2044)))
-                                        : (is_swa ? (j % cache_cap) : j);
+                const int lslot = sparse ? ((j < 2044) ? (tg[j >> 2] * 4 + (j & 3)) : (tail_start + (j - 2044)))
+                                         : (is_swa ? (j % cache_cap) : j);
+                const int slot = is_swa ? lslot : hy41_phys_tok(bt, lslot);
                 const _Float16 sc_c = _Float16(kv_scales[size_t(slot) * 2 + 0]);
                 const Half2 hsc = {sc_c, sc_c};
                 uint4 kv4;
@@ -3313,8 +3352,9 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
             const int j = k0 + row;
             Half2 *dst2 = reinterpret_cast<Half2 *>(&sKr[row][col]);
             if (j < b) {
-                const int slot = sparse ? ((j < 2044) ? (tg[j >> 2] * 4 + (j & 3)) : (tail_start + (j - 2044)))
-                                        : (is_swa ? (j % cache_cap) : j);
+                const int lslot = sparse ? ((j < 2044) ? (tg[j >> 2] * 4 + (j & 3)) : (tail_start + (j - 2044)))
+                                         : (is_swa ? (j % cache_cap) : j);
+                const int slot = is_swa ? lslot : hy41_phys_tok(bt, lslot);
                 const _Float16 sc_k = _Float16(kv_scales[size_t(slot) * 2 + 1]);
                 const Half2 hsc = {sc_k, sc_k};
                 uint2 kp2;
@@ -3419,8 +3459,12 @@ static __global__ void hy41_mla_attn_fp8_split(
     int local_NH, const int32_t *__restrict__ d_pos, int cache_cap, bool is_swa, int window,
     const int32_t *__restrict__ top_g = nullptr,
     bool shared_top_g = false,
-    const int32_t *__restrict__ d_kv_base = nullptr) {
-    if (d_kv_base) {
+    const int32_t *__restrict__ d_kv_base = nullptr,
+    const int32_t *__restrict__ blk_tbl = nullptr) {
+    const int32_t *bt = nullptr;
+    if (!is_swa && blk_tbl) {
+        bt = blk_tbl + (d_kv_base ? *d_kv_base : 0);
+    } else if (d_kv_base) {
         const size_t kb = size_t(*d_kv_base);
         kv += kb * 576;
         kv_scales += kb * 2;
@@ -3451,8 +3495,9 @@ static __global__ void hy41_mla_attn_fp8_split(
         const float qr0 = qr[2 * lane], qr1 = qr[2 * lane + 1];
 
         for (int j = a; j < b; ++j) {
-            const int slot = sparse ? ((j < 2044) ? (tg[j >> 2] * 4 + (j & 3)) : (tail_start + (j - 2044)))
-                                    : (is_swa ? (j % cache_cap) : j);
+            const int lslot = sparse ? ((j < 2044) ? (tg[j >> 2] * 4 + (j & 3)) : (tail_start + (j - 2044)))
+                                     : (is_swa ? (j % cache_cap) : j);
+            const int slot = is_swa ? lslot : hy41_phys_tok(bt, lslot);
             const uint8_t *kj = kv + size_t(slot) * 576;
             const float sc_c = kv_scales[size_t(slot) * 2 + 0];
             const float sc_k = kv_scales[size_t(slot) * 2 + 1];

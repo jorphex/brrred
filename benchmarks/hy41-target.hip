@@ -264,6 +264,13 @@ int main(int argc, char **argv) try {
             size_t rr_idx = 0;
             bool long_mode = false;
 
+            auto active_vram_mask = [&]() -> uint8_t {
+                uint8_t mask = 0;
+                for (const auto &s : active)
+                    if (s.vram_slot >= 0) mask |= uint8_t(1u << s.vram_slot);
+                return mask;
+            };
+
             auto pick_free_vram_slot = [&]() -> int {
                 for (int vs = 0; vs < eng.vram_slots(); ++vs) {
                     bool used = false;
@@ -361,22 +368,30 @@ int main(int argc, char **argv) try {
                     uint64_t sig = 0;
                     int assigned_vs = -1;
                     try {
-                        if (n_p + 1 > eng.slice_cap() && !long_mode) enter_long_mode(-1);
+                        const uint8_t amask = active_vram_mask();
                         if (!long_mode) {
                             assigned_vs = pick_free_vram_slot();
-                            if (assigned_vs >= 0) {
-                                eng.select_vram_slot(assigned_vs);
-                            } else {
-                                save_resident_if_any();
-                                eng.select_vram_slot(0);
+                            if (assigned_vs < 0 || !eng.can_fit_vram_slot(assigned_vs, n_p + 1, amask)) {
+                                enter_long_mode(-1);
+                                assigned_vs = -1;
                             }
+                        }
+                        if (!long_mode && assigned_vs >= 0) {
+                            eng.select_vram_slot(assigned_vs);
                         } else {
                             save_resident_if_any();
                             eng.select_vram_slot(0);
                         }
                         eng.set_sampling(qr.sp);
+                        const uint8_t reuse_mask = (!long_mode && assigned_vs >= 0) ? uint8_t(amask | (1u << assigned_vs)) : 0u;
                         if (qr.imgs.empty()) {
-                            cached = eng.reuse_prefix(qr.ids.data(), n_p);
+                            cached = eng.reuse_prefix(qr.ids.data(), n_p, 0, reuse_mask);
+                            if (!long_mode && assigned_vs >= 0 &&
+                                !eng.ensure_slot_blocks(assigned_vs, n_p + 1, reuse_mask)) {
+                                enter_long_mode(-1);
+                                assigned_vs = -1;
+                                cached = eng.reuse_prefix(qr.ids.data(), n_p);
+                            }
                             if (!long_mode && assigned_vs >= 0 && !active.empty() &&
                                 (n_p - cached) > engine::hy41::Hy41Engine::kMaxTile) {
                                 ActiveSlot slot{};
@@ -401,7 +416,13 @@ int main(int argc, char **argv) try {
                             std::vector<std::vector<uint8_t>> rgbs(qr.imgs.size());
                             for (size_t i = 0; i < qr.imgs.size(); ++i)
                                 sig ^= read_rgb_hash(qr.imgs[i].path, qr.imgs[i].gh, qr.imgs[i].gw, rgbs[i]) + 0x9e3779b97f4a7c15ULL + (sig << 6) + (sig >> 2);
-                            cached = eng.reuse_prefix(qr.ids.data(), n_p, sig);
+                            cached = eng.reuse_prefix(qr.ids.data(), n_p, sig, reuse_mask);
+                            if (!long_mode && assigned_vs >= 0 &&
+                                !eng.ensure_slot_blocks(assigned_vs, n_p + 1, reuse_mask)) {
+                                enter_long_mode(-1);
+                                assigned_vs = -1;
+                                cached = eng.reuse_prefix(qr.ids.data(), n_p, sig);
+                            }
                             std::vector<engine::hy41::ImageInput> enc_imgs;
                             enc_imgs.reserve(qr.imgs.size());
                             for (size_t i = 0; i < qr.imgs.size(); ++i) {
@@ -494,10 +515,12 @@ int main(int argc, char **argv) try {
                 // Phase 1: Advance decoding slots (batched multi-slot verify or single-slot decode)
                 bool ran_batched = false;
                 if (decoding_idxs.size() >= 2 && !long_mode) {
+                    const uint8_t amask = active_vram_mask();
                     bool can_batch = true;
                     for (size_t idx : decoding_idxs) {
                         const auto &s = active[idx];
-                        if (s.vram_slot < 0 || eng.slot_pos(s.vram_slot) + std::max(2, s.eff_k + 1) > eng.slice_cap()) {
+                        const int need_toks = std::min(max_ctx, eng.slot_pos(s.vram_slot) + std::max(1, s.eff_k + 1));
+                        if (s.vram_slot < 0 || !eng.ensure_slot_blocks(s.vram_slot, need_toks, amask)) {
                             can_batch = false;
                             break;
                         }
@@ -592,7 +615,8 @@ int main(int argc, char **argv) try {
                         if (slot.vram_slot >= 0) {
                             eng.select_vram_slot(slot.vram_slot);
                             resident_id = slot.id;
-                            if (!long_mode && eng.pos() + std::max(1, slot.eff_k + 1) > eng.slice_cap()) {
+                            const int need_toks = std::min(max_ctx, eng.pos() + std::max(1, slot.eff_k + 1));
+                            if (!long_mode && !eng.ensure_slot_blocks(slot.vram_slot, need_toks, active_vram_mask())) {
                                 enter_long_mode(slot.id);
                             }
                         } else if (resident_id != slot.id) {
