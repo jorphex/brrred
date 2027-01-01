@@ -742,7 +742,8 @@ static __global__ void hy41_engram_gate_add(
     const uint16_t *__restrict__ pre_gamma,
     const uint8_t *__restrict__ valid,
     uint16_t *__restrict__ base_v_out = nullptr,
-    float *__restrict__ gates_out = nullptr) {
+    float *__restrict__ gates_out = nullptr,
+    float *__restrict__ base_v_f32_out = nullptr) {
     const int t = blockIdx.x, tid = threadIdx.x;
     if (!valid[t]) {
         if (gates_out && tid == 0) gates_out[size_t(t) * 4] = -1.0f;
@@ -769,6 +770,10 @@ static __global__ void hy41_engram_gate_add(
         uint16_t *bv_dst = base_v_out + size_t(t) * 3072;
         for (int d = tid; d < 3072; d += 256)
             bv_dst[d] = f32_to_bf16(val[d] * vinv * bf16_to_f32(pre_gamma[d]));
+    } else if (base_v_f32_out) {
+        float *bv_dst = base_v_f32_out + size_t(t) * 3072;
+        for (int d = tid; d < 3072; d += 256)
+            bv_dst[d] = val[d] * vinv * bf16_to_f32(pre_gamma[d]);
     }
 
     for (int j = 0; j < 4; ++j) {
@@ -844,6 +849,26 @@ static __global__ void hy41_engram_apply_remote(
     xt[9216 + d] += bv * (gates[size_t(t) * 4 + 3]   + bf16_to_f32(hc_scales[9216 + d]));
 }
 
+// Bit-exact FP32 remote Engram apply for decode/verify (4x less BAR traffic than copying 12288-float x!).
+static __global__ void hy41_engram_apply_remote_f32(
+    float *__restrict__ x,
+    const float *__restrict__ base_v_f32,
+    const float *__restrict__ gates,
+    const uint16_t *__restrict__ hc_scales,
+    int T) {
+    const int t = blockIdx.x;
+    const int d = blockIdx.y * 256 + threadIdx.x;
+    if (t >= T || d >= 3072) return;
+    const float g0 = gates[size_t(t) * 4];
+    if (g0 < 0.0f) return;
+    const float bv = base_v_f32[size_t(t) * 3072 + d];
+    float *xt = x + size_t(t) * 12288;
+    xt[d]        += bv * (g0                         + bf16_to_f32(hc_scales[d]));
+    xt[3072 + d] += bv * (gates[size_t(t) * 4 + 1]   + bf16_to_f32(hc_scales[3072 + d]));
+    xt[6144 + d] += bv * (gates[size_t(t) * 4 + 2]   + bf16_to_f32(hc_scales[6144 + d]));
+    xt[9216 + d] += bv * (gates[size_t(t) * 4 + 3]   + bf16_to_f32(hc_scales[9216 + d]));
+}
+
 // ---------------------------------------------------------------------------
 // Fast BF16 GEMV (M=1) + RDNA4 WMMA BF16 Prefill GEMM (M>=16)
 // ---------------------------------------------------------------------------
@@ -852,7 +877,10 @@ static __global__ void hy41_gemv_bf16(
     const uint16_t *__restrict__ W,
     const uint16_t *__restrict__ bias,
     float *__restrict__ Y,
-    int N, int K, bool add_out) {
+    int N, int K, bool add_out,
+    const int32_t *__restrict__ d_pos_gate = nullptr,
+    int min_pos = 0) {
+    if (d_pos_gate && ((*d_pos_gate) + 1 <= min_pos)) return;
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
@@ -891,7 +919,10 @@ static __global__ void hy41_gemv_bf16_m(
     const uint16_t *__restrict__ W,
     const uint16_t *__restrict__ bias,
     float *__restrict__ Y,
-    int N, int K, bool add_out) {
+    int N, int K, bool add_out,
+    const int32_t *__restrict__ d_pos_gate = nullptr,
+    int min_pos = 0) {
+    if (d_pos_gate && ((*d_pos_gate) + M <= min_pos)) return;
     const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * 4 + wave;
@@ -1251,6 +1282,85 @@ static __global__ void hy41_gemv_mxfp8_m(
         float a = acc[m];
         for (int off = 16; off; off >>= 1) a += __shfl_xor(a, off, 32);
         if (lane == 0) {
+            if (add_out) Y[size_t(m) * N + n] += a;
+            else Y[size_t(m) * N + n] = a;
+        }
+    }
+}
+
+// 16-lane half-wave MXFP8 GEMV specialized for K == 512 (16 blocks, 8 rows/block, 0 idle lanes!).
+static __global__ void hy41_gemv_mxfp8_k512(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ W,
+    const uint8_t *__restrict__ S,
+    float *__restrict__ Y,
+    int N, bool add_out, int K_stride = 0) {
+    const int hw = threadIdx.x >> 4;
+    const int hl = threadIdx.x & 15;
+    const int n = blockIdx.x * 8 + hw;
+    if (n >= N) return;
+    const int ks = K_stride ? K_stride : 512;
+    const uint4 *w16 = reinterpret_cast<const uint4 *>(W + size_t(n) * ks);
+    const uint8_t *sr = S + size_t(n) * (ks >> 5);
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    const int xb = hl << 3;
+    const uint4 wa = w16[2 * hl];
+    const uint4 wb = w16[2 * hl + 1];
+    float s = dot_fp8_u32_f4(wa.x, x4[xb + 0])
+            + dot_fp8_u32_f4(wa.y, x4[xb + 1])
+            + dot_fp8_u32_f4(wa.z, x4[xb + 2])
+            + dot_fp8_u32_f4(wa.w, x4[xb + 3])
+            + dot_fp8_u32_f4(wb.x, x4[xb + 4])
+            + dot_fp8_u32_f4(wb.y, x4[xb + 5])
+            + dot_fp8_u32_f4(wb.z, x4[xb + 6])
+            + dot_fp8_u32_f4(wb.w, x4[xb + 7]);
+    float acc = e8m0_to_f32(sr[hl]) * s;
+    for (int off = 8; off; off >>= 1) acc += __shfl_xor(acc, off, 16);
+    if (hl == 0) {
+        if (add_out) Y[n] += acc;
+        else Y[n] = acc;
+    }
+}
+
+template <int M>
+static __global__ void hy41_gemv_mxfp8_m_k512(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ W,
+    const uint8_t *__restrict__ S,
+    float *__restrict__ Y,
+    int N, bool add_out, int K_stride = 0) {
+    const int hw = threadIdx.x >> 4;
+    const int hl = threadIdx.x & 15;
+    const int n = blockIdx.x * 8 + hw;
+    if (n >= N) return;
+    const int ks = K_stride ? K_stride : 512;
+    const uint4 *w16 = reinterpret_cast<const uint4 *>(W + size_t(n) * ks);
+    const uint8_t *sr = S + size_t(n) * (ks >> 5);
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    const float sc = e8m0_to_f32(sr[hl]);
+    const uint4 wa = w16[2 * hl];
+    const uint4 wb = w16[2 * hl + 1];
+    const uint32_t words[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+    const int xb = hl << 3;
+    float s[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) s[m] = 0.0f;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        const uint32_t w = words[g];
+        const float f0 = kFp8Lut[w & 0xFFu], f1 = kFp8Lut[(w >> 8) & 0xFFu],
+                    f2 = kFp8Lut[(w >> 16) & 0xFFu], f3 = kFp8Lut[(w >> 24) & 0xFFu];
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float4 xv = x4[size_t(m) * 128 + xb + g];
+            s[m] = fmaf(f0, xv.x, fmaf(f1, xv.y, fmaf(f2, xv.z, fmaf(f3, xv.w, s[m]))));
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float a = sc * s[m];
+        for (int off = 8; off; off >>= 1) a += __shfl_xor(a, off, 16);
+        if (hl == 0) {
             if (add_out) Y[size_t(m) * N + n] += a;
             else Y[size_t(m) * N + n] = a;
         }
@@ -2312,8 +2422,8 @@ static __global__ void hy41_idx_score_pools(
     }
 }
 
-// RDNA4 WMMA DSA pool scorer for Prefill (cc >= 8): 16 tokens x 64 pools/block (4 waves x 16 pools), grid-stride!
-// Grid: (min(ceil(active_pools / 64), 128), ceil(cc / 16)), block: 128 threads.
+// RDNA4 WMMA DSA pool scorer for Prefill/Verify: 16 tokens x 32 pools/block (2 waves x 16 pools, 13.75 KB LDS -> 4 WGs/CU!).
+// Grid: (min(ceil(active_pools / 32), 256), ceil(cc / 16)), block: 64 threads.
 static __global__ void hy41_idx_score_pools_wmma(
     const float *__restrict__ iq,      // [cc, 16, 128]
     const float *__restrict__ hw,      // [cc, 16]
@@ -2330,8 +2440,8 @@ static __global__ void hy41_idx_score_pools_wmma(
     if (max_grp <= 511) return;
     if (active_pools <= 0) active_pools = max_grp;
 
-    const int tid = threadIdx.x;
-    const int wave = tid >> 5;
+    const int tid = threadIdx.x; // 0..63
+    const int wave = tid >> 5;   // 0..1
     const int lane = tid & 31;
     const int r = lane & 15;
     const int half = (lane >> 4) * 8;
@@ -2340,24 +2450,25 @@ static __global__ void hy41_idx_score_pools_wmma(
     const int grp_t = (pos0 + t_idx) >> 2;
     const float hscale = 0.0220970869f;
 
-    __shared__ _Float16 sK[4][16][136]; // 17 KB (+8 pad -> 0 LDS bank conflicts)
+    __shared__ _Float16 sK[2][16][136]; // 8.5 KB (+8 pad -> 0 LDS bank conflicts)
     __shared__ _Float16 sQ[16][136];    // 4.25 KB
-    __shared__ float sHw[16][16];       // 1 KB
+    __shared__ float sHw[16][16];       // 1 KB (total 13.75 KB <= 16 KB -> 4 WGs/CU!)
 
-    // Load sHw[16][16] once (128 threads x 2 floats)
+    // Load sHw[16][16] once (64 threads x 4 floats)
     {
-        for (int p = 0; p < 2; ++p) {
-            const int idx = tid + p * 128;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int idx = tid + p * 64;
             const int tr = idx >> 4;
             const int hh = idx & 15;
             sHw[tr][hh] = (tr < t_cnt) ? (hw[size_t(t0 + tr) * 16 + hh] * hscale) : 0.0f;
         }
     }
 
-    for (int g_blk = blockIdx.x * 64; g_blk < active_pools; g_blk += gridDim.x * 64) {
-        // Load 64 pools x 128 FP16 into sK[4][16][128] (128 threads x 8 Half8)
+    for (int g_blk = blockIdx.x * 32; g_blk < active_pools; g_blk += gridDim.x * 32) {
+        // Load 32 pools x 128 FP16 into sK[2][16][128] (64 threads x 8 Half8)
         {
-            const int w = tid >> 5;
+            const int w = tid >> 5;          // 0..1
             const int gr0 = (tid & 31) >> 4; // 0..1
             const int gc = (tid & 15) * 8;
 #pragma unroll
@@ -2373,12 +2484,12 @@ static __global__ void hy41_idx_score_pools_wmma(
         }
         Float8 tot_acc{};
         for (int h = 0; h < 16; ++h) {
-            // Load sQ[16][128] for head h (128 threads x 2 Half8)
+            // Load sQ[16][128] for head h (64 threads x 4 Half8)
             const int qc = (tid & 15) * 8;
-            const int qr0 = tid >> 4; // 0..7
+            const int qr0 = tid >> 4; // 0..3
 #pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                const int qr = qr0 + p * 8;
+            for (int p = 0; p < 4; ++p) {
+                const int qr = qr0 + p * 4;
                 Half8 qh{};
                 if (qr < t_cnt) {
                     Float8 qf;
@@ -4166,6 +4277,57 @@ static __global__ void hy41_p2p_sum3_q8(
         };
     }
     __builtin_memcpy(dst + size_t(i) * 16, out, 64);
+}
+
+// Fused prefill Q8 P2P all-reduce + RMSNorm + HC-post for hidden=3072 (eliminates rk.sub write/read & 43 launches/tile!).
+// Grid: T, Block: 256 threads (8 waves; each wave reads 1 coalesced 32B Q8 block per k=0..11!).
+static __global__ void hy41_p2p_sum3_q8_rms_hc_post(
+    const int8_t *__restrict__ qa, const _Float16 *__restrict__ sa,
+    const int8_t *__restrict__ qb, const _Float16 *__restrict__ sb,
+    const int8_t *__restrict__ qc, const _Float16 *__restrict__ sc,
+    float *__restrict__ x,
+    const uint16_t *__restrict__ nw,
+    const float *__restrict__ post,
+    float rms_eps) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const float *p = post + size_t(t) * 4;
+    const float p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
+    float *xt = x + size_t(t) * 12288;
+    __shared__ float smem[8];
+    float reg[12], cs = 0.0f;
+    const size_t blk_base = size_t(t) * 96 + wave;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const size_t blk = blk_base + k * 8;
+        const float fa = float(sa[blk]);
+        const float fb = float(sb[blk]);
+        const float fc = float(sc[blk]);
+        const size_t off = blk * 32 + lane;
+        const float v = qa[off] * fa + qb[off] * fb + qc[off] * fc;
+        reg[k] = v;
+        cs += v * v;
+    }
+    for (int off = 16; off; off >>= 1) cs += __shfl_xor(cs, off, 32);
+    if (lane == 0) smem[wave] = cs;
+    __syncthreads();
+    if (tid < 8) {
+        float v = smem[tid];
+        for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[0] = rsqrtf(v / 3072.0f + rms_eps);
+    }
+    __syncthreads();
+    const float inv_c = smem[0];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        const float s = reg[k] * inv_c * bf16_to_f32(nw[d]);
+        xt[d]        += s * p0;
+        xt[3072 + d] += s * p1;
+        xt[6144 + d] += s * p2;
+        xt[9216 + d] += s * p3;
+    }
 }
 
 // Generic MXFP4 GEMV (M=1) for DFly 2.1 logit_correction.{gate,up,down,out}_proj!

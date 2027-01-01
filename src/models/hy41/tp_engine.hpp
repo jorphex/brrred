@@ -954,23 +954,24 @@ public:
     }
 
     static void launch_bf16(hipStream_t st, const float *X, const uint16_t *W, const uint16_t *bias,
-                            float *Y, int M, int N, int K, bool add_out) {
+                            float *Y, int M, int N, int K, bool add_out,
+                            const int32_t *d_pos_gate = nullptr, int min_pos = 0) {
         if (M == 1) {
-            hy41_gemv_bf16<<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
+            hy41_gemv_bf16<<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out, d_pos_gate, min_pos);
         } else if (M == 2) {
-            hy41_gemv_bf16_m<2><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
+            hy41_gemv_bf16_m<2><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out, d_pos_gate, min_pos);
         } else if (M == 3) {
-            hy41_gemv_bf16_m<3><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
+            hy41_gemv_bf16_m<3><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out, d_pos_gate, min_pos);
         } else if (M == 4) {
-            hy41_gemv_bf16_m<4><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
+            hy41_gemv_bf16_m<4><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out, d_pos_gate, min_pos);
         } else if (M == 5) {
-            hy41_gemv_bf16_m<5><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
+            hy41_gemv_bf16_m<5><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out, d_pos_gate, min_pos);
         } else if (M == 6) {
-            hy41_gemv_bf16_m<6><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
+            hy41_gemv_bf16_m<6><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out, d_pos_gate, min_pos);
         } else if (M == 7) {
-            hy41_gemv_bf16_m<7><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
+            hy41_gemv_bf16_m<7><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out, d_pos_gate, min_pos);
         } else if (M == 8) {
-            hy41_gemv_bf16_m<8><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out);
+            hy41_gemv_bf16_m<8><<<(N + 3) / 4, 128, 0, st>>>(X, W, bias, Y, N, K, add_out, d_pos_gate, min_pos);
         } else if (M <= 16) {
             hy41_gemm_bf16_wmma_m16<<<(N + 63) / 64, 128, 0, st>>>(X, W, bias, Y, M, N, K, add_out);
         } else {
@@ -980,6 +981,18 @@ public:
 
     static void launch_mxfp8(hipStream_t st, const float *X, const uint8_t *W, const uint8_t *S,
                              float *Y, int M, int N, int K, bool add_out, int K_stride = 0) {
+        if (K == 512 && M <= 8) {
+            const int blks = (N + 7) / 8;
+            if (M == 1) hy41_gemv_mxfp8_k512<<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
+            else if (M == 2) hy41_gemv_mxfp8_m_k512<2><<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
+            else if (M == 3) hy41_gemv_mxfp8_m_k512<3><<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
+            else if (M == 4) hy41_gemv_mxfp8_m_k512<4><<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
+            else if (M == 5) hy41_gemv_mxfp8_m_k512<5><<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
+            else if (M == 6) hy41_gemv_mxfp8_m_k512<6><<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
+            else if (M == 7) hy41_gemv_mxfp8_m_k512<7><<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
+            else             hy41_gemv_mxfp8_m_k512<8><<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
+            return;
+        }
         if (M == 1) {
             hy41_gemv_mxfp8<<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
         } else if (M == 2) {
@@ -1024,28 +1037,25 @@ public:
             int mod = -1;
             for (int m = 0; m < 4; ++m) if (EngramHost::kLayers[m] == il) mod = m;
             if (mod >= 0) {
+                float *r0_bv = reinterpret_cast<float *>(ranks_[0].p2p_bcast.data());
+                float *r0_g = r0_bv + size_t(T) * kHidden;
                 if (r == 0) {
                     auto &eg = rk.engram[mod];
-                    const uint16_t *raw;
-                    const uint8_t *val;
-                    if (T > 1) {
-                        // Overlapped verify: wait for CPU NVMe fetch of module `mod` to finish, then read coherent host buffer.
-                        hy41_wait_host_flag<<<1, 1, 0, st>>>(&h_ver_eng_.data()->ready[mod]);
-                        raw = h_ver_eng_.data()->raw + size_t(mod) * T * 16 * 96;
-                        val = h_ver_eng_.data()->val + size_t(mod) * T;
-                    } else {
-                        raw = rk.eng_raw.data() + size_t(mod) * T * 16 * 96;
-                        val = rk.eng_val.data() + size_t(mod) * T;
-                    }
+                    // Overlapped decode/verify: wait for CPU NVMe fetch of module `mod` to finish, then read coherent host buffer.
+                    hy41_wait_host_flag<<<1, 1, 0, st>>>(&h_ver_eng_.data()->ready[mod]);
+                    const uint16_t *raw = h_ver_eng_.data()->raw + size_t(mod) * T * 16 * 96;
+                    const uint8_t *val = h_ver_eng_.data()->val + size_t(mod) * T;
                     hy41_engram_head_norm<<<dim3(T, 16), 32, 0, st>>>(raw, eg.ln_w.data(), val, rk.eng_r.data());
                     launch_bf16(st, rk.eng_r.data(), eg.kv_w.data(), eg.kv_b.data(), rk.eng_kv.data(), T, 5 * kHidden, 1536, false);
                     hy41_engram_gate_add<<<T, 256, 0, st>>>(
                         rk.x.data(), rk.eng_kv.data(), eg.norm_k.data(), eg.norm_q.data(),
-                        eg.hc_scales.data(), eg.pre_gamma.data(), val);
+                        eg.hc_scales.data(), eg.pre_gamma.data(), val, nullptr, r0_g, r0_bv);
                 }
                 hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
                 if (r != 0) {
-                    hy41_copy_f32_peer<<<((T * 12288) / 4 + 255) / 256, 256, 0, st>>>(ranks_[0].x.data(), rk.x.data(), T * 12288);
+                    // Bit-exact FP32 base_v + gates read over BAR (4x less P2P traffic than 12288-float x!).
+                    hy41_engram_apply_remote_f32<<<dim3(T, 12), 256, 0, st>>>(
+                        rk.x.data(), r0_bv, r0_g, rk.engram[mod].hc_scales.data(), T);
                 }
             }
 
@@ -1080,14 +1090,14 @@ public:
                     rk.idx_ikp.data(), L.idx_tkn_w.data(), L.idx_kv_w.data(), L.idx_kg_w.data(),
                     L.idx_ape.data(), L.idx_kn_w.data(), L.idx_iv_ring.data(), L.idx_ig_ring.data(),
                     L.idx_pool_k.data(), rk.d_pos.data(), T, kRmsEps, rk.d_mla_base.data(), rk.d_slot_idx.data());
-                launch_bf16(st, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false);
+                launch_bf16(st, rk.qr.data(), L.idx_q_w.data(), nullptr, rk.idx_iq.data(), T, 2048, 1024, false, rk.d_pos.data(), 2048);
                 hy41_idx_q_rope<<<dim3(T, 16), 32, 0, st>>>(rk.idx_iq.data(), rk.d_pos.data(), rk.d_rope_delta.data());
-                launch_bf16(st, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false);
+                launch_bf16(st, rk.cur.data(), L.idx_hw_w.data(), nullptr, rk.idx_hw.data(), T, 16, kHidden, false, rk.d_pos.data(), 2048);
                 if (T == 1) {
                     hy41_idx_score_pools<<<std::min((max_pools + 3) / 4, 256), 128, 0, st>>>(
                         rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), max_pools, rk.d_pos.data(), T, rk.d_mla_base.data());
                 } else {
-                    hy41_idx_score_pools_wmma<<<dim3(128, 1), 128, 0, st>>>(
+                    hy41_idx_score_pools_wmma<<<dim3(256, 1), 64, 0, st>>>(
                         rk.idx_iq.data(), rk.idx_hw.data(), L.idx_pool_k.data(), rk.idx_scores.data(), T, 0, max_pools, rk.d_pos.data(), rk.d_mla_base.data());
                 }
                 hy41_idx_top511<<<T, 256, 0, st>>>(rk.idx_scores.data(), rk.idx_top_g.data(), max_pools, rk.d_pos.data());
@@ -1335,8 +1345,16 @@ public:
 
     uint32_t decode_bar_steps_ = 0;
 
+    void ensure_ver_eng_io() {
+        if (!h_ver_eng_.host()) {
+            h_ver_eng_ = PinnedBuf<VerifyEngramIO>(0, 1, hipHostMallocMapped | hipHostMallocCoherent);
+            for (int m = 0; m < 4; ++m) h_ver_eng_.host()->ready[m] = 1u;
+        }
+    }
+
     void ensure_decode_graphs() {
         if (ranks_[0].decode_exec) return;
+        ensure_ver_eng_io();
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
             hip_check(hipStreamSynchronize(ranks_[r].stream));
@@ -1354,10 +1372,7 @@ public:
 
     void ensure_verify_graph(int T_ver) {
         if (ranks_[0].verify_exec[T_ver]) return;
-        if (!h_ver_eng_.host()) {
-            h_ver_eng_ = PinnedBuf<VerifyEngramIO>(0, 1, hipHostMallocMapped | hipHostMallocCoherent);
-            for (int m = 0; m < 4; ++m) h_ver_eng_.host()->ready[m] = 1u;
-        }
+        ensure_ver_eng_io();
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
             hip_check(hipStreamSynchronize(ranks_[r].stream));
@@ -2316,37 +2331,44 @@ public:
         return bonus;
     }
 
-    // Fast 1-shot HIP-graphed decode for T=1!
+    // Fast 1-shot HIP-graphed decode for T=1 with overlapped per-module Engram NVMe fetch!
     int32_t decode_step(int32_t tok_id) {
         detail::require(pos_ + 1 <= max_ctx_, "context window exceeded");
         ensure_decode_graphs();
         const int pos0 = pos_;
         history_.push_back(tok_id);
 
-        // Fetch all 4 Engram modules upfront in parallel into pinned StepHostIO (0 pageable H2D bounce!)
         auto *io = ensure_step_io();
-        const auto te0 = std::chrono::steady_clock::now();
-        engram_host_.fetch_all4_decode(history_.data(), pos0, io->h_eng_anchor, io->h_eng_anchor_val);
-        engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+        auto *ve = h_ver_eng_.host();
+        for (int mod = 0; mod < 4; ++mod) __atomic_store_n(&ve->ready[mod], 0u, __ATOMIC_RELAXED);
+        struct EngramReleaseGuard {
+            uint32_t *ready;
+            ~EngramReleaseGuard() {
+                for (int m = 0; m < 4; ++m) __atomic_store_n(&ready[m], 1u, __ATOMIC_RELEASE);
+            }
+        } eng_guard{ve->ready};
 
         io->anchor_tok = tok_id;
         io->pos_a = pos0;
         io->d_base = bar_seq_;
         bar_seq_ += decode_bar_steps_;
 
-        // Upload small per-step inputs + launch all 3 GPU graphs
+        // Upload small per-step inputs + launch all 3 GPU graphs immediately
         for (int r = 0; r < 3; ++r) {
             auto &rk = ranks_[r];
             hip_check(hipSetDevice(r));
             hip_check(hipMemcpyAsync(rk.d_tok_ids.data(), &io->anchor_tok, 4, hipMemcpyHostToDevice, rk.stream));
-            if (r == 0) {
-                hip_check(hipMemcpyAsync(rk.eng_raw.data(), io->h_eng_anchor, sizeof(io->h_eng_anchor), hipMemcpyHostToDevice, rk.stream));
-                hip_check(hipMemcpyAsync(rk.eng_val.data(), io->h_eng_anchor_val, 4, hipMemcpyHostToDevice, rk.stream));
-            }
             hip_check(hipMemcpyAsync(rk.d_pos.data(), &io->pos_a, 4, hipMemcpyHostToDevice, rk.stream));
             hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &io->d_base, 4, hipMemcpyHostToDevice, rk.stream));
             hip_check(hipGraphLaunch(rk.decode_exec, rk.stream));
         }
+        // Overlap all 4 Engram NVMe fetches behind Layers 0, 1..10, 11..20, 21..30!
+        const auto te0 = std::chrono::steady_clock::now();
+        for (int mod = 0; mod < 4; ++mod) {
+            engram_host_.fetch_mod_batch_range(mod, history_.data(), pos0, 0, 1, 1, ve->raw, ve->val);
+            __atomic_store_n(&ve->ready[mod], 1u, __ATOMIC_RELEASE);
+        }
+        engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
 
         int32_t best_id = 0;
         if (sampling_.is_greedy_nopenalty()) {
@@ -2771,7 +2793,7 @@ public:
                             const int cp = pos0 + c0;
                             if (cp + cc <= 2048) continue;
                             if (cc >= 8) {
-                                hy41_idx_score_pools_wmma<<<dim3(std::min((active_pools + 63) / 64, 128), (cc + 15) / 16), 128, 0, rk.stream>>>(
+                                hy41_idx_score_pools_wmma<<<dim3(std::min((active_pools + 31) / 32, 256), (cc + 15) / 16), 64, 0, rk.stream>>>(
                                     rk.idx_iq.data() + size_t(c0) * 2048, rk.idx_hw.data() + size_t(c0) * 16,
                                     pk_p, rk.idx_scores.data(), cc, active_pools, max_pools, rk.idx_d_pos_tmp.data() + ci);
                             } else {
@@ -2830,12 +2852,12 @@ public:
                 hy41_f32_to_q8<<<(((T * kHidden) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
                     rk.o_part.data(), rk.p2p_q8[0].data(), rk.p2p_sc[0].data(), T * kHidden);
             }
-            p2p_sync(0, T * kHidden, [&](int r, int /*b*/, int n, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
+            p2p_sync(0, T * kHidden, [&](int r, int /*b*/, int /*n*/, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
                 auto &rk = ranks_[r];
                 auto &L = rk.layers[il];
-                hy41_p2p_sum3_q8<<<((n >> 4) + 255) / 256, 256, 0, rk.stream>>>(
-                    qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2], rk.sub.data(), n);
-                hy41_rms_norm_bf16_hc_post<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), L.post_proj_ln.data(), rk.post.data(), kRmsEps);
+                hy41_p2p_sum3_q8_rms_hc_post<<<T, 256, 0, rk.stream>>>(
+                    qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2],
+                    rk.x.data(), L.post_proj_ln.data(), rk.post.data(), kRmsEps);
             });
 
             // MLP
@@ -2861,12 +2883,12 @@ public:
                     hy41_f32_to_q8<<<(((T * kHidden) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
                         rk.o_part.data(), rk.p2p_q8[1].data(), rk.p2p_sc[1].data(), T * kHidden);
                 }
-                p2p_sync(1, T * kHidden, [&](int r, int /*b*/, int n, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
+                p2p_sync(1, T * kHidden, [&](int r, int /*b*/, int /*n*/, const int8_t *qptrs[3], const _Float16 *sptrs[3]) {
                     auto &rk = ranks_[r];
                     auto &L = rk.layers[0];
-                    hy41_p2p_sum3_q8<<<((n >> 4) + 255) / 256, 256, 0, rk.stream>>>(
-                        qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2], rk.sub.data(), n);
-                    hy41_rms_norm_bf16_hc_post<<<T, 256, 0, rk.stream>>>(rk.x.data(), rk.sub.data(), L.post_fc2_ln.data(), rk.post.data(), kRmsEps);
+                    hy41_p2p_sum3_q8_rms_hc_post<<<T, 256, 0, rk.stream>>>(
+                        qptrs[0], sptrs[0], qptrs[1], sptrs[1], qptrs[2], sptrs[2],
+                        rk.x.data(), L.post_fc2_ln.data(), rk.post.data(), kRmsEps);
                 });
             } else {
                 const int ev_moe = ar_seq++;
