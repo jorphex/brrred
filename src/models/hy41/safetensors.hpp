@@ -468,6 +468,58 @@ public:
         });
     }
 
+    // Parallel fetch of a single Engram module `mod` (0..3) for token range [t_begin, t_end) into T_stride-strided buffer.
+    void fetch_mod_batch_range(int mod, const int32_t *all_tokens, int start, int t_begin, int t_end, int T_stride,
+                               uint16_t *out_bf16, uint8_t *out_valid) const {
+        const int n_tok = t_end - t_begin;
+        if (n_tok <= 0) return;
+        auto cid = [&](int idx) -> int64_t {
+            if (idx < 0) return -1;
+            int32_t tok = all_tokens[idx];
+            return (tok < 0 || tok >= kVocab) ? -1 : int64_t(token_map[tok]);
+        };
+        const int total = n_tok * kCols;
+        uint64_t row_ids[8 * kCols]; // B_ver <= 8 -> at most 128 entries (stack-allocated, zero heap alloc!)
+        std::vector<uint64_t> row_ids_dyn;
+        uint64_t *rids = row_ids;
+        if (total > 8 * kCols) {
+            row_ids_dyn.resize(total);
+            rids = row_ids_dyn.data();
+        }
+        const auto &m = mults[mod];
+        const auto &pr = primes[mod];
+        const auto &off = offsets[mod];
+        for (int ti = 0; ti < n_tok; ++ti) {
+            const int t = t_begin + ti;
+            const int pos = start + t;
+            int64_t c0 = cid(pos);
+            bool dead = c0 < 0;
+            uint64_t t0 = uint64_t(dead ? pad_cid : c0);
+            int64_t c1 = cid(pos - 1);
+            int64_t c2 = cid(pos - 2);
+            uint64_t t1 = uint64_t(c1 < 0 ? pad_cid : c1);
+            uint64_t t2 = uint64_t(c2 < 0 ? pad_cid : c2);
+            out_valid[mod * T_stride + t] = dead ? 0 : 1;
+            uint64_t r1 = (t0 * m[0]) ^ (t1 * m[1]);
+            uint64_t r2 = r1 ^ (t2 * m[2]);
+            const size_t base_i = size_t(ti) * kCols;
+            for (int h = 0; h < 8; ++h) {
+                rids[base_i + h]     = (r1 % pr[h]) + off[h];
+                rids[base_i + 8 + h] = (r2 % pr[8 + h]) + off[8 + h];
+            }
+        }
+        pool_->run([&](int tid) {
+            for (int idx = tid; idx < total; idx += kThreads) {
+                const int ti = idx / kCols;
+                const int col = idx - ti * kCols;
+                const int t = t_begin + ti;
+                const uint64_t foff = base_offs[mod] + rids[idx] * kRowDim * 2ULL;
+                uint16_t *dst = out_bf16 + ((size_t(mod) * T_stride + t) * kCols + col) * kRowDim;
+                (void)::pread(fds[mod], dst, kRowDim * 2ULL, off_t(foff));
+            }
+        });
+    }
+
     // Parallel fetch of ALL 4 modules for token range [t_begin, t_end) into a T_stride-strided batch buffer.
     void fetch_all4_batch_range(const int32_t *all_tokens, int start, int t_begin, int t_end, int T_stride,
                                 uint16_t *out_bf16, uint8_t *out_valid) const {

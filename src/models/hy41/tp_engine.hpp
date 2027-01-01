@@ -127,10 +127,11 @@ struct PinnedBuf {
     int dev = 0;
 
     PinnedBuf() = default;
-    PinnedBuf(int device, size_t n) : count(n), dev(device) {
+    PinnedBuf(int device, size_t n, unsigned flags = hipHostMallocMapped | hipHostMallocPortable)
+        : count(n), dev(device) {
         if (n > 0) {
             hip_check(hipSetDevice(dev), "PinnedBuf setDevice");
-            hip_check(hipHostMalloc(&h_ptr, n * sizeof(T), hipHostMallocMapped | hipHostMallocPortable), "PinnedBuf hipHostMalloc");
+            hip_check(hipHostMalloc(&h_ptr, n * sizeof(T), flags), "PinnedBuf hipHostMalloc");
             hip_check(hipHostGetDevicePointer(reinterpret_cast<void **>(&d_ptr), h_ptr, 0), "PinnedBuf getDevPtr");
         }
     }
@@ -537,12 +538,16 @@ public:
         int32_t ver_best[kDflyBlock];
         uint16_t h_eng_anchor[4 * 16 * 96];
         uint8_t h_eng_anchor_val[4];
-        uint16_t h_eng_raw[4 * kDflyBlock * 16 * 96];
-        uint8_t h_eng_val[4 * kDflyBlock];
         float h_top_val[3][kDflyBlock * kTopChunks * kTopMaxK];
         int32_t h_top_idx[3][kDflyBlock * kTopChunks * kTopMaxK];
     };
+    struct VerifyEngramIO {
+        uint32_t ready[4];
+        uint16_t raw[4 * kDflyBlock * 16 * 96];
+        uint8_t val[4 * kDflyBlock];
+    };
     PinnedBuf<StepHostIO> h_step_;
+    PinnedBuf<VerifyEngramIO> h_ver_eng_;
     std::vector<std::pair<int32_t, float>> last_logprobs_;
 
     // 16 MiB double-buffered pinned host staging for zero-bounce KV slot & LRU restores (0 MiB VRAM).
@@ -988,8 +993,17 @@ public:
             if (mod >= 0) {
                 if (r == 0) {
                     auto &eg = rk.engram[mod];
-                    const uint16_t *raw = rk.eng_raw.data() + size_t(mod) * T * 16 * 96;
-                    const uint8_t *val = rk.eng_val.data() + size_t(mod) * T;
+                    const uint16_t *raw;
+                    const uint8_t *val;
+                    if (T > 1) {
+                        // Overlapped verify: wait for CPU NVMe fetch of module `mod` to finish, then read coherent host buffer.
+                        hy41_wait_host_flag<<<1, 1, 0, st>>>(&h_ver_eng_.data()->ready[mod]);
+                        raw = h_ver_eng_.data()->raw + size_t(mod) * T * 16 * 96;
+                        val = h_ver_eng_.data()->val + size_t(mod) * T;
+                    } else {
+                        raw = rk.eng_raw.data() + size_t(mod) * T * 16 * 96;
+                        val = rk.eng_val.data() + size_t(mod) * T;
+                    }
                     hy41_engram_head_norm<<<dim3(T, 16), 32, 0, st>>>(raw, eg.ln_w.data(), val, rk.eng_r.data());
                     launch_bf16(st, rk.eng_r.data(), eg.kv_w.data(), eg.kv_b.data(), rk.eng_kv.data(), T, 5 * kHidden, 1536, false);
                     hy41_engram_gate_add<<<T, 256, 0, st>>>(
@@ -1306,6 +1320,10 @@ public:
 
     void ensure_verify_graph(int T_ver) {
         if (ranks_[0].verify_exec[T_ver]) return;
+        if (!h_ver_eng_.host()) {
+            h_ver_eng_ = PinnedBuf<VerifyEngramIO>(0, 1, hipHostMallocMapped | hipHostMallocCoherent);
+            for (int m = 0; m < 4; ++m) h_ver_eng_.host()->ready[m] = 1u;
+        }
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
             hip_check(hipStreamSynchronize(ranks_[r].stream));
@@ -1961,16 +1979,23 @@ public:
         const int B_ver = K_use + 1;
         ensure_verify_graph(B_ver);
 
-        // Phase B: Engram fetch for tail tokens [1..B_ver-1] + 1-shot HIP-graphed T=B_ver Target Verify
+        // Phase B: Overlapped 1-shot HIP-graphed T=B_ver Target Verify + per-module tail Engram NVMe fetch!
         const auto tv0 = std::chrono::steady_clock::now();
         for (int i = 1; i < B_ver; ++i) history_.push_back(io->chain[i]);
+        auto *ve = h_ver_eng_.host();
         for (int mod = 0; mod < 4; ++mod) {
-            std::memcpy(io->h_eng_raw + size_t(mod) * B_ver * 16 * 96, io->h_eng_anchor + size_t(mod) * 16 * 96, 16 * 96 * 2);
-            io->h_eng_val[mod * B_ver] = io->h_eng_anchor_val[mod];
+            std::memcpy(ve->raw + size_t(mod) * B_ver * 16 * 96, io->h_eng_anchor + size_t(mod) * 16 * 96, 16 * 96 * 2);
+            ve->val[mod * B_ver] = io->h_eng_anchor_val[mod];
+            __atomic_store_n(&ve->ready[mod], 0u, __ATOMIC_RELAXED);
         }
-        const auto te0 = std::chrono::steady_clock::now();
-        engram_host_.fetch_all4_batch_range(history_.data(), a, 1, B_ver, B_ver, io->h_eng_raw, io->h_eng_val);
-        engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+        // RAII guard ensures all 4 coherent ready flags are released even on exception (prevents GPU spin-hang).
+        struct EngramReleaseGuard {
+            uint32_t *ready;
+            ~EngramReleaseGuard() {
+                for (int m = 0; m < 4; ++m)
+                    __atomic_store_n(&ready[m], 1u, __ATOMIC_RELEASE);
+            }
+        } eng_guard{ve->ready};
 
         io->v_base = bar_seq_;
         bar_seq_ += verify_bar_steps_[B_ver];
@@ -1978,10 +2003,6 @@ public:
             auto &rk = ranks_[r];
             hip_check(hipSetDevice(r));
             hip_check(hipMemcpyAsync(rk.d_tok_ids.data(), io->chain, size_t(B_ver) * 4, hipMemcpyHostToDevice, rk.stream));
-            if (r == 0) {
-                hip_check(hipMemcpyAsync(rk.eng_raw.data(), io->h_eng_raw, size_t(4) * B_ver * 16 * 96 * 2, hipMemcpyHostToDevice, rk.stream));
-                hip_check(hipMemcpyAsync(rk.eng_val.data(), io->h_eng_val, size_t(4) * B_ver, hipMemcpyHostToDevice, rk.stream));
-            }
             hip_check(hipMemcpyAsync(rk.d_pos.data(), &io->pos_a, 4, hipMemcpyHostToDevice, rk.stream));
             hip_check(hipMemcpyAsync(rk.d_bar_base.data(), &io->v_base, 4, hipMemcpyHostToDevice, rk.stream));
         }
@@ -1989,6 +2010,13 @@ public:
             hip_check(hipSetDevice(r));
             hip_check(hipGraphLaunch(ranks_[r].verify_exec[B_ver], ranks_[r].stream));
         }
+        // Fetch tail Engram modules 0..3 while GPUs execute Layer 0, 1..10, 11..20, 21..30!
+        const auto te0 = std::chrono::steady_clock::now();
+        for (int mod = 0; mod < 4; ++mod) {
+            engram_host_.fetch_mod_batch_range(mod, history_.data(), a, 1, B_ver, B_ver, ve->raw, ve->val);
+            __atomic_store_n(&ve->ready[mod], 1u, __ATOMIC_RELEASE);
+        }
+        engram_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
 
         int n_acc = 0;
         int32_t bonus = 0;

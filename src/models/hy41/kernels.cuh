@@ -159,6 +159,12 @@ static __global__ void hy41_p2p_barrier(volatile uint32_t *flags, int rank,
            int32_t(flags[2] - target) < 0) {}
 }
 
+// System-coherent wait on a host-released Engram module flag (allows CPU NVMe pread to overlap verify layers).
+static __global__ void hy41_wait_host_flag(uint32_t *flag) {
+    while (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == 0u) {}
+    __threadfence_system();
+}
+
 static __global__ void hy41_copy_f32_peer(const float *__restrict__ src, float *__restrict__ dst, int n) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     const int n4 = n >> 2;
