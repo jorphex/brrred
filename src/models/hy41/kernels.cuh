@@ -481,16 +481,20 @@ static __global__ void hy41_p2p_sum3_f16_rms_hc_post(
 }
 
 // Fused DFly p2p_sum3_f16 + rms_resid (Grid: B, Block: 256) and p2p_sum3_f16 + add_inplace.
-static __global__ void hy41_p2p_sum3_f16_dfly_rms_resid(
+// Fused DFly attention post-AR: sum3_f16 -> rms_norm(post_proj_ln) -> H += resid -> rms_norm(post_attn_ln) -> cur_out!
+static __global__ void hy41_p2p_sum3_f16_dfly_rms_resid_norm(
     const _Float16 *__restrict__ a,
     const _Float16 *__restrict__ b,
     const _Float16 *__restrict__ c,
     const uint16_t *__restrict__ nw,
+    const uint16_t *__restrict__ post_ln,
     float *__restrict__ H,
+    float *__restrict__ cur_out,
     float rms_eps) {
     const int t = blockIdx.x, tid = threadIdx.x;
     const size_t base = size_t(t) * 3072;
     float *ht = H + base;
+    float *ct = cur_out + base;
     __shared__ float smem[8];
     float reg[12], cs = 0.0f;
 #pragma unroll
@@ -510,31 +514,70 @@ static __global__ void hy41_p2p_sum3_f16_dfly_rms_resid(
     }
     __syncthreads();
     const float inv_c = smem[0];
+    float hs = 0.0f;
 #pragma unroll
     for (int k = 0; k < 12; ++k) {
         const int d = k * 256 + tid;
-        ht[d] += reg[k] * inv_c * bf16_to_f32(nw[d]);
+        const float hv = ht[d] + reg[k] * inv_c * bf16_to_f32(nw[d]);
+        ht[d] = hv;
+        reg[k] = hv;
+        hs += hv * hv;
+    }
+    for (int off = 16; off; off >>= 1) hs += __shfl_xor(hs, off, 32);
+    __syncthreads();
+    if (tid % 32 == 0) smem[tid / 32] = hs;
+    __syncthreads();
+    if (tid < 8) {
+        float v = smem[tid];
+        for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[0] = rsqrtf(v / 3072.0f + rms_eps);
+    }
+    __syncthreads();
+    const float inv_h = smem[0];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        ct[d] = reg[k] * inv_h * bf16_to_f32(post_ln[d]);
     }
 }
 
-static __global__ void hy41_p2p_sum3_f16_add_inplace(
+// Fused DFly MLP post-AR: H += sum3_f16 -> rms_norm(next_ln) -> norm_out!
+static __global__ void hy41_p2p_sum3_f16_add_rms_norm(
     const _Float16 *__restrict__ a,
     const _Float16 *__restrict__ b,
     const _Float16 *__restrict__ c,
-    float *__restrict__ dst, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    const int n8 = n >> 3;
-    if (i < n8) {
-        Half8 ha, hb, hc;
-        Float8 cur;
-        __builtin_memcpy(&ha, a + i * 8, sizeof(Half8));
-        __builtin_memcpy(&hb, b + i * 8, sizeof(Half8));
-        __builtin_memcpy(&hc, c + i * 8, sizeof(Half8));
-        __builtin_memcpy(&cur, dst + i * 8, sizeof(Float8));
-        Float8 s = cur + __builtin_convertvector(ha, Float8)
-                 + __builtin_convertvector(hb, Float8)
-                 + __builtin_convertvector(hc, Float8);
-        __builtin_memcpy(dst + i * 8, &s, sizeof(Float8));
+    const uint16_t *__restrict__ next_ln,
+    float *__restrict__ H,
+    float *__restrict__ norm_out,
+    float rms_eps) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const size_t base = size_t(t) * 3072;
+    float *ht = H + base;
+    float *nt = norm_out + base;
+    __shared__ float smem[8];
+    float reg[12], hs = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        const float hv = ht[d] + (float(a[base + d]) + float(b[base + d]) + float(c[base + d]));
+        ht[d] = hv;
+        reg[k] = hv;
+        hs += hv * hv;
+    }
+    for (int off = 16; off; off >>= 1) hs += __shfl_xor(hs, off, 32);
+    if (tid % 32 == 0) smem[tid / 32] = hs;
+    __syncthreads();
+    if (tid < 8) {
+        float v = smem[tid];
+        for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
+        smem[0] = rsqrtf(v / 3072.0f + rms_eps);
+    }
+    __syncthreads();
+    const float inv_h = smem[0];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int d = k * 256 + tid;
+        nt[d] = reg[k] * inv_h * bf16_to_f32(next_ln[d]);
     }
 }
 
@@ -4552,6 +4595,46 @@ static __global__ void hy41_dfly_cat2_norm(
     for (int i = tid; i < 3072; i += 256) {
         out[i]        = a[i] * ia * bf16_to_f32(wa[i]);
         out[3072 + i] = b[i] * ib * bf16_to_f32(wb[i]);
+    }
+}
+
+// Fused embed lookup + cat2_norm for DFly LC loop (eliminates K_draft embed launches & dfly_ec round-trip!).
+static __global__ void hy41_dfly_cat2_norm_embed(
+    const float *__restrict__ a, const uint16_t *__restrict__ wa,
+    const uint16_t *__restrict__ embed_w, const int32_t *__restrict__ tok_id,
+    const uint16_t *__restrict__ wb, float *__restrict__ out, float eps) {
+    const int tid = threadIdx.x;
+    const uint16_t *erow = embed_w + size_t(*tok_id) * 3072;
+    __shared__ float smem[16];
+    float reg_b[12];
+    float sa = 0.0f, sb = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int i = k * 256 + tid;
+        const float va = a[i];
+        const float vb = bf16_to_f32(erow[i]);
+        reg_b[k] = vb;
+        sa += va * va;
+        sb += vb * vb;
+    }
+    for (int off = 16; off; off >>= 1) { sa += __shfl_xor(sa, off, 32); sb += __shfl_xor(sb, off, 32); }
+    if (tid % 32 == 0) { smem[tid / 32] = sa; smem[8 + tid / 32] = sb; }
+    __syncthreads();
+    if (tid < 8) {
+        float va = smem[tid], vb = smem[8 + tid];
+        for (int off = 4; off; off >>= 1) { va += __shfl_xor(va, off, 8); vb += __shfl_xor(vb, off, 8); }
+        if (tid == 0) {
+            smem[0] = rsqrtf(va / 3072.0f + eps);
+            smem[8] = rsqrtf(vb / 3072.0f + eps);
+        }
+    }
+    __syncthreads();
+    const float ia = smem[0], ib = smem[8];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int i = k * 256 + tid;
+        out[i]        = a[i] * ia * bf16_to_f32(wa[i]);
+        out[3072 + i] = reg_b[k] * ib * bf16_to_f32(wb[i]);
     }
 }
 

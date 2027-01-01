@@ -1284,13 +1284,13 @@ public:
         }
 
         // 2. 5 DFly 2.1 layers (TP=3 sharded MLA + dense SwiGLU MLP, reading target KV at {25,29,33,37,41}!)
+        hy41_rms_norm_bf16<<<B, 256, 0, st>>>(rk.dfly_H.data(), rk.dfly_layers[0].in_ln.data(), rk.cur.data(), kHidden, kRmsEps);
         for (int d = 0; d < kDflyLayers; ++d) {
             auto &DL = rk.dfly_layers[d];
             auto &TL = rk.layers[kDflyTargetKv[d]];
             const int NH = DL.local_NH;
             const int QD = NH * 256;
 
-            hy41_rms_norm_bf16<<<B, 256, 0, st>>>(rk.dfly_H.data(), DL.in_ln.data(), rk.cur.data(), kHidden, kRmsEps);
             launch_bf16(st, rk.cur.data(), DL.q_a_w.data(), nullptr, rk.qa.data(), B, 1024, kHidden, false);
             hy41_rms_norm_bf16<<<B, 256, 0, st>>>(rk.qa.data(), DL.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
             launch_mxfp8(st, rk.qr.data(), DL.q_b_w.data(), DL.q_b_s.data(), rk.q.data(), B, QD, 1024, false);
@@ -1315,33 +1315,33 @@ public:
 
             hy41_f32_to_f16<<<(((B * kHidden) >> 3) + 255) / 256, 256, 0, st>>>(rk.o_part.data(), rk.p2p_buf[0].data(), B * kHidden);
             hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
-            hy41_p2p_sum3_f16_dfly_rms_resid<<<B, 256, 0, st>>>(
+            hy41_p2p_sum3_f16_dfly_rms_resid_norm<<<B, 256, 0, st>>>(
                 ranks_[0].p2p_buf[0].data(), ranks_[1].p2p_buf[0].data(), ranks_[2].p2p_buf[0].data(),
-                DL.post_proj_ln.data(), rk.dfly_H.data(), kRmsEps);
+                DL.post_proj_ln.data(), DL.post_attn_ln.data(), rk.dfly_H.data(), rk.cur.data(), kRmsEps);
 
             // Dense SwiGLU MLP (3072 intermediate/GPU = 9216/3)
-            hy41_rms_norm_bf16<<<B, 256, 0, st>>>(rk.dfly_H.data(), DL.post_attn_ln.data(), rk.cur.data(), kHidden, kRmsEps);
             launch_mxfp8_swiglu(st, rk.cur.data(), DL.mlp_g_w.data(), DL.mlp_g_s.data(), DL.mlp_u_w.data(), DL.mlp_u_s.data(), rk.mlp_g.data(), B, 3072, kHidden);
             launch_mxfp8(st, rk.mlp_g.data(), DL.mlp_d_w.data(), DL.mlp_d_s.data(), rk.o_part.data(), B, kHidden, 3072, false);
 
             hy41_f32_to_f16<<<(((B * kHidden) >> 3) + 255) / 256, 256, 0, st>>>(rk.o_part.data(), rk.p2p_buf[1].data(), B * kHidden);
             hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, rk.d_bar_base.data(), ++k);
-            hy41_p2p_sum3_f16_add_inplace<<<(((B * kHidden) >> 3) + 255) / 256, 256, 0, st>>>(
+            const uint16_t *next_ln = (d + 1 < kDflyLayers) ? rk.dfly_layers[d + 1].in_ln.data() : rk.dfly_final_norm.data();
+            float *norm_dst = (d + 1 < kDflyLayers) ? rk.cur.data() : rk.dfly_Hf.data();
+            hy41_p2p_sum3_f16_add_rms_norm<<<B, 256, 0, st>>>(
                 ranks_[0].p2p_buf[1].data(), ranks_[1].p2p_buf[1].data(), ranks_[2].p2p_buf[1].data(),
-                rk.dfly_H.data(), B * kHidden);
+                next_ln, rk.dfly_H.data(), norm_dst, kRmsEps);
         }
 
-        // 3. Final norm + sharded DFly MXFP8 lm_head for all B=7 rows!
-        hy41_rms_norm_bf16<<<B, 256, 0, st>>>(rk.dfly_H.data(), rk.dfly_final_norm.data(), rk.dfly_Hf.data(), kHidden, kRmsEps);
+        // 3. Sharded DFly MXFP8 lm_head for all B=7 rows (final_norm fused into layer 4 post-AR)!
         launch_mxfp8(st, rk.dfly_Hf.data(), rk.dfly_lm_w.data(), rk.dfly_lm_s.data(), rk.dfly_base_logits.data(), B, kVocabCount[r], kHidden, false);
 
-        // 4. K_draft-slot Autoregressive Logit Correction Chain (TP=3 sharded across all 3 GPUs, fused SwiGLU + block-argmax!)
+        // 4. K_draft-slot Autoregressive Logit Correction Chain (TP=3 sharded across all 3 GPUs, fused embed+cat2_norm + SwiGLU + block-argmax!)
         const int lc_blks = (kVocabCount[r] + 31) / 32;
         for (int j = 0; j < K_draft; ++j) {
-            hy41_dfly_embed_rows<<<dim3(1, 12), 256, 0, st>>>(ranks_[0].embed_w.data(), rk.dfly_chain.data() + j, rk.dfly_ec.data(), 1);
-            hy41_dfly_cat2_norm<<<1, 256, 0, st>>>(
+            hy41_dfly_cat2_norm_embed<<<1, 256, 0, st>>>(
                 rk.dfly_Hf.data() + size_t(j) * kHidden, rk.dfly_lc_hnorm.data(),
-                rk.dfly_ec.data(), rk.dfly_lc_enorm.data(), rk.dfly_hcin.data(), kRmsEps);
+                ranks_[0].embed_w.data(), rk.dfly_chain.data() + j,
+                rk.dfly_lc_enorm.data(), rk.dfly_hcin.data(), kRmsEps);
             hy41_gemv_mxfp4_swiglu<<<(kHidden / 3) / 4, 128, 0, st>>>(
                 rk.dfly_hcin.data(), rk.dfly_lc_g_p.data(), rk.dfly_lc_g_s.data(),
                 rk.dfly_lc_u_p.data(), rk.dfly_lc_u_s.data(), rk.dfly_g.data(), kHidden / 3, 2 * kHidden);
