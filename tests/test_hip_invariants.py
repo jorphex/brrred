@@ -91,7 +91,7 @@ class HipDeterminismInvariantsTest(unittest.TestCase):
 
     def test_hy41_smem_reuse_has_syncthreads_after_smem0_reads(self) -> None:
         hy_kernels = (ROOT / "src/models/hy41/kernels.cuh").read_text(encoding="utf-8")
-        for fn in ("hy41_engram_gate_add", "hy41_hc_head_norm"):
+        for fn in ("hy41_engram_compute_gates2", "hy41_engram_compute_basev", "hy41_hc_head_norm"):
             with self.subTest(fn=fn):
                 body = _extract_function_body(hy_kernels, fn)
                 lines = body.splitlines()
