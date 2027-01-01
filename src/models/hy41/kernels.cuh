@@ -1795,8 +1795,9 @@ static __global__ void hy41_gemm_mxfp8_wmma_swiglu(
     const int half = (lane >> 4) * 8;
     const int nblk = K >> 5;
 
-    __shared__ _Float16 sW[64][36]; // 4.5 KB (+4 pad)
-    __shared__ _Float16 sX[64][36]; // 4.5 KB (+4 pad, loaded ONCE for both gate & up!)
+    __shared__ _Float16 sWg[64][36]; // 4.5 KB (+4 pad)
+    __shared__ _Float16 sWu[64][36]; // 4.5 KB (+4 pad)
+    __shared__ _Float16 sX[64][36];  // 4.5 KB (+4 pad, total 13.5 KB -> 4 blocks/CU, halves barriers!)
 
     Float8 g0{}, g1{}, g2{}, g3{};
     Float8 u0{}, u1{}, u2{}, u3{};
@@ -1822,72 +1823,51 @@ static __global__ void hy41_gemm_mxfp8_wmma_swiglu(
         for (int pass = 0; pass < 2; ++pass) {
             const int row = w_row0 + pass * 32;
             const int gn = bn + row;
-            _Float16 *dst = &sW[row][w_col];
+            _Float16 *dst_g = &sWg[row][w_col];
+            _Float16 *dst_u = &sWu[row][w_col];
             if (gn < N) {
-                const _Float16 sc_h = _Float16(e8m0_to_f32(Sg[size_t(gn) * nblk + b]));
-                const Half2 hsc = {sc_h, sc_h};
-                uint2 wv;
-                __builtin_memcpy(&wv, Wg + size_t(gn) * K + k0 + w_col, 8);
-                Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
-                dst2[0] = fp8x2_to_half2<0>(wv.x) * hsc;
-                dst2[1] = fp8x2_to_half2<1>(wv.x) * hsc;
-                dst2[2] = fp8x2_to_half2<0>(wv.y) * hsc;
-                dst2[3] = fp8x2_to_half2<1>(wv.y) * hsc;
+                const _Float16 sc_g = _Float16(e8m0_to_f32(Sg[size_t(gn) * nblk + b]));
+                const _Float16 sc_u = _Float16(e8m0_to_f32(Su[size_t(gn) * nblk + b]));
+                const Half2 hscg = {sc_g, sc_g};
+                const Half2 hscu = {sc_u, sc_u};
+                uint2 wvg, wvu;
+                __builtin_memcpy(&wvg, Wg + size_t(gn) * K + k0 + w_col, 8);
+                __builtin_memcpy(&wvu, Wu + size_t(gn) * K + k0 + w_col, 8);
+                Half2 *dg2 = reinterpret_cast<Half2 *>(dst_g);
+                Half2 *du2 = reinterpret_cast<Half2 *>(dst_u);
+                dg2[0] = fp8x2_to_half2<0>(wvg.x) * hscg;
+                dg2[1] = fp8x2_to_half2<1>(wvg.x) * hscg;
+                dg2[2] = fp8x2_to_half2<0>(wvg.y) * hscg;
+                dg2[3] = fp8x2_to_half2<1>(wvg.y) * hscg;
+                du2[0] = fp8x2_to_half2<0>(wvu.x) * hscu;
+                du2[1] = fp8x2_to_half2<1>(wvu.x) * hscu;
+                du2[2] = fp8x2_to_half2<0>(wvu.y) * hscu;
+                du2[3] = fp8x2_to_half2<1>(wvu.y) * hscu;
             } else {
                 Half8 z{};
-                __builtin_memcpy(dst, &z, 16);
+                __builtin_memcpy(dst_g, &z, 16);
+                __builtin_memcpy(dst_u, &z, 16);
             }
         }
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
             const int kc = kk + half;
-            Half8 wh, xh0, xh1, xh2, xh3;
-            __builtin_memcpy(&wh,  &sW[wr][kc], 16);
+            Half8 wg, wu, xh0, xh1, xh2, xh3;
+            __builtin_memcpy(&wg,  &sWg[wr][kc], 16);
+            __builtin_memcpy(&wu,  &sWu[wr][kc], 16);
             __builtin_memcpy(&xh0, &sX[r][kc], 16);
             __builtin_memcpy(&xh1, &sX[16 + r][kc], 16);
             __builtin_memcpy(&xh2, &sX[32 + r][kc], 16);
             __builtin_memcpy(&xh3, &sX[48 + r][kc], 16);
-            g0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh0, g0);
-            g1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh1, g1);
-            g2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh2, g2);
-            g3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh3, g3);
-        }
-        __syncthreads();
-#pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const int row = w_row0 + pass * 32;
-            const int gn = bn + row;
-            _Float16 *dst = &sW[row][w_col];
-            if (gn < N) {
-                const _Float16 sc_h = _Float16(e8m0_to_f32(Su[size_t(gn) * nblk + b]));
-                const Half2 hsc = {sc_h, sc_h};
-                uint2 wv;
-                __builtin_memcpy(&wv, Wu + size_t(gn) * K + k0 + w_col, 8);
-                Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
-                dst2[0] = fp8x2_to_half2<0>(wv.x) * hsc;
-                dst2[1] = fp8x2_to_half2<1>(wv.x) * hsc;
-                dst2[2] = fp8x2_to_half2<0>(wv.y) * hsc;
-                dst2[3] = fp8x2_to_half2<1>(wv.y) * hsc;
-            } else {
-                Half8 z{};
-                __builtin_memcpy(dst, &z, 16);
-            }
-        }
-        __syncthreads();
-#pragma unroll
-        for (int kk = 0; kk < 32; kk += 16) {
-            const int kc = kk + half;
-            Half8 wh, xh0, xh1, xh2, xh3;
-            __builtin_memcpy(&wh,  &sW[wr][kc], 16);
-            __builtin_memcpy(&xh0, &sX[r][kc], 16);
-            __builtin_memcpy(&xh1, &sX[16 + r][kc], 16);
-            __builtin_memcpy(&xh2, &sX[32 + r][kc], 16);
-            __builtin_memcpy(&xh3, &sX[48 + r][kc], 16);
-            u0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh0, u0);
-            u1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh1, u1);
-            u2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh2, u2);
-            u3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wh, xh3, u3);
+            g0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wg, xh0, g0);
+            g1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wg, xh1, g1);
+            g2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wg, xh2, g2);
+            g3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wg, xh3, g3);
+            u0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wu, xh0, u0);
+            u1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wu, xh1, u1);
+            u2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wu, xh2, u2);
+            u3 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(wu, xh3, u3);
         }
         __syncthreads();
     }
@@ -1895,14 +1875,28 @@ static __global__ void hy41_gemm_mxfp8_wmma_swiglu(
     const int n_base = bn + wave * 16 + half;
     const Float8 gv[4] = {g0, g1, g2, g3};
     const Float8 uv[4] = {u0, u1, u2, u3};
+    const bool full_n = (n_base + 7 < N);
+    if (full_n) {
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        const int gm = bm + t * 16 + r;
-        if (gm < M) {
-            float *dst = Y + size_t(gm) * N + n_base;
+        for (int t = 0; t < 4; ++t) {
+            const int gm = bm + t * 16 + r;
+            if (gm < M) {
+                Float8 ov;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (n_base + i < N) dst[i] = hy_silu(gv[t][i]) * uv[t][i];
+                for (int i = 0; i < 8; ++i) ov[i] = hy_silu(gv[t][i]) * uv[t][i];
+                __builtin_memcpy(Y + size_t(gm) * N + n_base, &ov, sizeof(Float8));
+            }
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int gm = bm + t * 16 + r;
+            if (gm < M) {
+                float *dst = Y + size_t(gm) * N + n_base;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (n_base + i < N) dst[i] = hy_silu(gv[t][i]) * uv[t][i];
+                }
             }
         }
     }
@@ -2746,9 +2740,10 @@ static __global__ void hy41_idx_score_pools(
     const _Float16 *__restrict__ pk,   // [max_ctx/4, 128]
     float *__restrict__ scores,        // [T, max_pools]
     int max_pools, const int32_t *__restrict__ d_pos, int T,
-    const int32_t *__restrict__ d_mla_base = nullptr) {
+    const int32_t *__restrict__ d_mla_base = nullptr,
+    int pos_off = 0) {
     if (d_mla_base) pk += size_t((*d_mla_base) >> 2) * 128;
-    const int pos0 = *d_pos;
+    const int pos0 = *d_pos + pos_off;
     const int max_grp = (pos0 + T - 1) >> 2;
     if (max_grp <= 511) return; // dense exact below 2048!
     const int wave = threadIdx.x >> 5;
@@ -2786,7 +2781,8 @@ static __global__ void hy41_idx_score_pools_wmma(
     int cc, int active_pools, int max_pools, const int32_t *__restrict__ d_pos,
     const int32_t *__restrict__ d_mla_base = nullptr,
     const int32_t *__restrict__ d_slot_off = nullptr,
-    const int32_t *__restrict__ d_slot_cnt = nullptr) {
+    const int32_t *__restrict__ d_slot_cnt = nullptr,
+    int pos_off = 0) {
     if (d_slot_off) {
         const int si = blockIdx.z;
         const int s_off = d_slot_off[si];
@@ -2802,7 +2798,7 @@ static __global__ void hy41_idx_score_pools_wmma(
     if (d_mla_base) pk += size_t((*d_mla_base) >> 2) * 128;
     const int t0 = blockIdx.y * 16;
     if (t0 >= cc) return;
-    const int pos0 = *d_pos;
+    const int pos0 = *d_pos + pos_off;
     const int t_cnt = min(16, cc - t0);
     const int max_grp = (pos0 + t0 + t_cnt - 1) >> 2;
     if (max_grp <= 511) return;
@@ -2905,9 +2901,10 @@ static __global__ void hy41_idx_top511(
     const float *__restrict__ scores,
     int32_t *__restrict__ top_g, // [T, 511]
     int max_pools, const int32_t *__restrict__ d_pos,
-    bool per_tok = false) {
+    bool per_tok = false,
+    int pos_off = 0) {
     const int t = blockIdx.x, tid = threadIdx.x;
-    const int pos = per_tok ? d_pos[t] : ((*d_pos) + t);
+    const int pos = per_tok ? d_pos[t] : ((*d_pos) + pos_off + t);
     const int grp = pos >> 2;
     if (grp <= 511) return;
     const float *sc = scores + size_t(t) * max_pools;
