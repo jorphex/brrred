@@ -228,12 +228,17 @@ class HipDeterminismInvariantsTest(unittest.TestCase):
             "forward_tile_with_engram must not read dfly_top_g_ver (overwrites prefill dfly_top_g)",
         )
 
-        # 2. Decode & speculative commit must gate dfly_top_g_ver -> dfly_top_g on >= 2048
+        # 2. Decode, speculative & batched commit must gate dfly_top_g_ver -> dfly_top_g on >= 2048
         #    (below 2048, idx_top_g is unwritten and aliases mlp_g FP32 scratch).
-        dec_body = _extract_function_body(tp, "int32_t decode_step")
-        self.assertIn("pos0 >= 2048", dec_body, "decode_step must gate dfly_top_g copy on pos0 >= 2048")
+        hy_kernels = (ROOT / "src/models/hy41/kernels.cuh").read_text(encoding="utf-8")
+        commit_body = _extract_function_body(hy_kernels, "hy41_spec_commit_state")
+        self.assertIn("(*d_pos_gate) >= 2048", commit_body, "hy41_spec_commit_state must gate on *d_pos_gate >= 2048")
+        emit_body = _extract_function_body(tp, "uint32_t emit_target_graph_rank")
+        self.assertIn("hy41_spec_commit_state", emit_body, "decode_exec must run gated hy41_spec_commit_state")
         spec_body = _extract_function_body(tp, "int32_t speculative_step")
         self.assertIn("(a + n_acc) >= 2048", spec_body, "speculative_step must gate dfly_top_g copy on >= 2048")
+        batch_body = _extract_function_body(tp, "void batched_step")
+        self.assertIn("(pos_a[si] + n_acc[si]) >= 2048", batch_body, "batched_step must gate dfly_top_g copy on >= 2048")
 
         # 3. Background std::threads must have RAII join/detach guards so exceptions
         #    cannot trigger std::terminate() and swallow e.what().

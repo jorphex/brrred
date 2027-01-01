@@ -661,6 +661,108 @@ public:
         });
         detail::require(!io_err.load(std::memory_order_relaxed), "engram fetch_all4_decode pread failed");
     }
+
+    // Coalesced QD=32 fetch of ALL 4 modules for S <= 4 single-token decode anchors in 1 pool_->run().
+    void fetch_all4_decode_multi(int S, const int32_t *const *hist_ptrs, const int *positions,
+                                 uint16_t (*out_bf16)[4 * 16 * 96], uint8_t (*out_valid)[4]) const {
+        if (S <= 0) return;
+        uint64_t row_ids[4 * 64];
+        for (int si = 0; si < S; ++si) {
+            const int32_t *all_tokens = hist_ptrs[si];
+            const int pos = positions[si];
+            auto cid = [&](int idx) -> int64_t {
+                if (idx < 0) return -1;
+                int32_t tok = all_tokens[idx];
+                return (tok < 0 || tok >= kVocab) ? -1 : int64_t(token_map[tok]);
+            };
+            int64_t c0 = cid(pos);
+            bool dead = c0 < 0;
+            uint64_t t0 = uint64_t(dead ? pad_cid : c0);
+            int64_t c1 = cid(pos - 1);
+            int64_t c2 = cid(pos - 2);
+            uint64_t t1 = uint64_t(c1 < 0 ? pad_cid : c1);
+            uint64_t t2 = uint64_t(c2 < 0 ? pad_cid : c2);
+            for (int mod = 0; mod < 4; ++mod) {
+                out_valid[si][mod] = dead ? 0 : 1;
+                const auto &m = mults[mod];
+                const auto &pr = primes[mod];
+                const auto &off = offsets[mod];
+                uint64_t r1 = (t0 * m[0]) ^ (t1 * m[1]);
+                uint64_t r2 = r1 ^ (t2 * m[2]);
+                const int base_i = si * 64 + mod * 16;
+                for (int h = 0; h < 8; ++h) {
+                    row_ids[base_i + h]     = (r1 % pr[h]) + off[h];
+                    row_ids[base_i + 8 + h] = (r2 % pr[8 + h]) + off[8 + h];
+                }
+            }
+        }
+        const int total = S * 64;
+        std::atomic<bool> io_err{false};
+        pool_->run([&](int tid) {
+            for (int idx = tid; idx < total; idx += kThreads) {
+                const int si = idx >> 6;
+                const int local = idx & 63;
+                const int mod = local >> 4;
+                const uint64_t foff = base_offs[mod] + row_ids[idx] * kRowDim * 2ULL;
+                if (!detail::pread_all_raw(fds[mod], out_bf16[si] + size_t(local) * kRowDim, kRowDim * 2ULL, off_t(foff))) {
+                    io_err.store(true, std::memory_order_relaxed);
+                }
+            }
+        });
+        detail::require(!io_err.load(std::memory_order_relaxed), "engram fetch_all4_decode_multi pread failed");
+    }
+
+    // Coalesced fetch of a single module `mod` across all S <= 4 batched slots' tail tokens [1, B_ver[si]) in 1 pool_->run().
+    void fetch_mod_batch_multi(int mod, int S, const int32_t *const *hist_ptrs, const int *pos_a,
+                               const int *B_ver, const int *slot_off, int T_stride,
+                               uint16_t *out_bf16, uint8_t *out_valid) const {
+        struct Task { uint64_t rid; int t_dst; int col; };
+        Task tasks[8 * kCols]; // T_tot <= 8, tail <= 6 -> at most 96 tasks
+        int n_tasks = 0;
+        const auto &m = mults[mod];
+        const auto &pr = primes[mod];
+        const auto &off = offsets[mod];
+        for (int si = 0; si < S; ++si) {
+            if (B_ver[si] <= 1) continue;
+            const int32_t *all_tokens = hist_ptrs[si];
+            auto cid = [&](int idx) -> int64_t {
+                if (idx < 0) return -1;
+                int32_t tok = all_tokens[idx];
+                return (tok < 0 || tok >= kVocab) ? -1 : int64_t(token_map[tok]);
+            };
+            for (int j = 1; j < B_ver[si]; ++j) {
+                const int pos = pos_a[si] + j;
+                const int t_dst = slot_off[si] + j;
+                int64_t c0 = cid(pos);
+                bool dead = c0 < 0;
+                uint64_t t0 = uint64_t(dead ? pad_cid : c0);
+                int64_t c1 = cid(pos - 1);
+                int64_t c2 = cid(pos - 2);
+                uint64_t t1 = uint64_t(c1 < 0 ? pad_cid : c1);
+                uint64_t t2 = uint64_t(c2 < 0 ? pad_cid : c2);
+                out_valid[mod * T_stride + t_dst] = dead ? 0 : 1;
+                uint64_t r1 = (t0 * m[0]) ^ (t1 * m[1]);
+                uint64_t r2 = r1 ^ (t2 * m[2]);
+                for (int h = 0; h < 8; ++h) {
+                    tasks[n_tasks++] = {(r1 % pr[h]) + off[h], t_dst, h};
+                    tasks[n_tasks++] = {(r2 % pr[8 + h]) + off[8 + h], t_dst, 8 + h};
+                }
+            }
+        }
+        if (n_tasks == 0) return;
+        std::atomic<bool> io_err{false};
+        pool_->run([&](int tid) {
+            for (int idx = tid; idx < n_tasks; idx += kThreads) {
+                const auto &tk = tasks[idx];
+                const uint64_t foff = base_offs[mod] + tk.rid * kRowDim * 2ULL;
+                uint16_t *dst = out_bf16 + ((size_t(mod) * T_stride + tk.t_dst) * kCols + tk.col) * kRowDim;
+                if (!detail::pread_all_raw(fds[mod], dst, kRowDim * 2ULL, off_t(foff))) {
+                    io_err.store(true, std::memory_order_relaxed);
+                }
+            }
+        });
+        detail::require(!io_err.load(std::memory_order_relaxed), "engram fetch_mod_batch_multi pread failed");
+    }
 };
 
 } // namespace engine::hy41

@@ -807,16 +807,60 @@ static __global__ void hy41_p2p_sum3_f16_add_rms_norm(
 static __global__ void hy41_spec_commit_state(
     const float *__restrict__ cur, float *__restrict__ h_prev,
     const int32_t *__restrict__ dfly_top_g_ver, int32_t *__restrict__ dfly_top_g,
-    int n_acc, int dfly_layers, int dfly_block, bool copy_h, bool copy_tg) {
+    int n_acc, int dfly_layers, int dfly_block, bool copy_h, bool copy_tg,
+    const int32_t *__restrict__ d_pos_gate = nullptr) {
     const int tid = threadIdx.x;
     const int b = blockIdx.x;
-    if (copy_tg && b < dfly_layers) {
+    const bool do_tg = d_pos_gate ? ((*d_pos_gate) >= 2048) : copy_tg;
+    if (do_tg && b < dfly_layers) {
         const int32_t *src = dfly_top_g_ver + (size_t(b) * dfly_block + size_t(n_acc)) * 511;
         int32_t *dst = dfly_top_g + size_t(b) * 511;
         for (int i = tid; i < 511; i += 256) dst[i] = src[i];
     } else if (copy_h && b == dfly_layers) {
         const float *src = cur + size_t(n_acc) * 3072;
         for (int i = tid; i < 3072; i += 256) h_prev[i] = src[i];
+    }
+}
+
+// Single-launch multi-slot Phase C commit: writes all S slots directly to slot_h_prev / slot_dfly_top_g
+// (and mirrors active_slot into h_prev / dfly_top_g), eliminating up to 144 D2D copies in batched_step!
+// Grid: (dfly_layers + (copy_h ? 1 : 0), S), Block: 256.
+static __global__ void hy41_batch_commit_state(
+    const float *__restrict__ cur,
+    float *__restrict__ slot_h_prev,
+    float *__restrict__ active_h_prev,
+    const int32_t *__restrict__ dfly_top_g_ver,
+    int32_t *__restrict__ slot_dfly_top_g,
+    int32_t *__restrict__ active_dfly_top_g,
+    const int32_t *__restrict__ d_vs,      // [S] vram_slot
+    const int32_t *__restrict__ d_tok_idx, // [S] toff + n_acc[si]
+    const int32_t *__restrict__ d_copy_tg, // [S] (pos_a[si] + n_acc[si]) >= 2048
+    int active_slot, int dfly_layers, int dfly_block, bool copy_h) {
+    const int tid = threadIdx.x;
+    const int b = blockIdx.x;
+    const int si = blockIdx.y;
+    const int vs = d_vs[si];
+    const int tok_idx = d_tok_idx[si];
+    const bool is_active = (vs == active_slot);
+    if (b < dfly_layers) {
+        if (!d_copy_tg[si]) return;
+        const int32_t *src = dfly_top_g_ver + (size_t(b) * dfly_block + size_t(tok_idx)) * 511;
+        int32_t *dst_s = slot_dfly_top_g + (size_t(vs) * dfly_layers + size_t(b)) * 511;
+        int32_t *dst_a = is_active ? (active_dfly_top_g + size_t(b) * 511) : nullptr;
+        for (int i = tid; i < 511; i += 256) {
+            const int32_t v = src[i];
+            dst_s[i] = v;
+            if (dst_a) dst_a[i] = v;
+        }
+    } else if (copy_h && b == dfly_layers) {
+        const float *src = cur + size_t(tok_idx) * 3072;
+        float *dst_s = slot_h_prev + size_t(vs) * 3072;
+        float *dst_a = is_active ? active_h_prev : nullptr;
+        for (int i = tid; i < 3072; i += 256) {
+            const float v = src[i];
+            dst_s[i] = v;
+            if (dst_a) dst_a[i] = v;
+        }
     }
 }
 
@@ -3336,7 +3380,10 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
     bool shared_top_g = false,
     const int32_t *__restrict__ d_kv_base = nullptr,
     bool per_tok = false,
-    const int32_t *__restrict__ blk_tbl = nullptr) {
+    const int32_t *__restrict__ blk_tbl = nullptr,
+    const int32_t *__restrict__ d_anchor_pos = nullptr,
+    const int32_t *__restrict__ d_tg_slot_idx = nullptr,
+    int tg_slot_stride = 0) {
     const int sp = blockIdx.x;
     const int h_base = blockIdx.y * 16;
     const int t = blockIdx.z;
@@ -3353,9 +3400,10 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
     if (h_cnt <= 0) return;
 
     const int pos = per_tok ? d_pos[t] : ((*d_pos) + t);
+    const int anchor_pos = d_anchor_pos ? d_anchor_pos[t] : (*d_pos);
     const int grp = pos >> 2;
-    const bool sparse = (!is_swa && top_g != nullptr && (shared_top_g ? ((*d_pos) > 2048) : (grp > 511)));
-    const int tail_start = shared_top_g ? ((((*d_pos) - 1) >> 2) * 4) : (grp * 4);
+    const bool sparse = (!is_swa && top_g != nullptr && (shared_top_g ? (anchor_pos > 2048) : (grp > 511)));
+    const int tail_start = shared_top_g ? (((anchor_pos - 1) >> 2) * 4) : (grp * 4);
     const int j_start = sparse ? 0 : (is_swa ? max(0, pos - window + 1) : 0);
     const int j_end = sparse ? (511 * 4 + (pos - tail_start + 1)) : (pos + 1);
     const int len = j_end - j_start;
@@ -3381,7 +3429,11 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
         return;
     }
 
-    const int32_t *tg = sparse ? (shared_top_g ? top_g : (top_g + size_t(t) * 511)) : nullptr;
+    const int32_t *tg = sparse
+        ? (shared_top_g
+            ? (d_tg_slot_idx ? (top_g + size_t(d_tg_slot_idx[t]) * tg_slot_stride) : top_g)
+            : (top_g + size_t(t) * 511))
+        : nullptr;
 
     __shared__ _Float16 sK[16][520];  // 16.25 KB (+8 pad)
     __shared__ _Float16 sKr[16][72];  //  2.25 KB (+8 pad, bank-free)
@@ -5311,6 +5363,366 @@ static __global__ void hy41_dfly_argmax3_write(
     if (c1 > bv || (c1 == bv && j1 < bi)) { bv = c1; bi = j1; }
     if (c2 > bv || (c2 == bv && j2 < bi)) { bv = c2; bi = j2; }
     *out_tok = bi;
+}
+
+// ---------------------------------------------------------------------------
+// Batched Multi-Slot DFly 2.1 Kernels (M = 2..4 speculative slots in 1 graph!)
+// ---------------------------------------------------------------------------
+static __global__ void hy41_dfly_cat2_norm_batch(
+    const float *__restrict__ H, const uint16_t *__restrict__ wa,
+    const float *__restrict__ slot_h_prev, const uint16_t *__restrict__ wb,
+    float *__restrict__ out,
+    const int32_t *__restrict__ slot_off,
+    const int32_t *__restrict__ slot_vs,
+    int M, float eps) {
+    const int s = blockIdx.x;
+    if (s >= M) return;
+    const int tid = threadIdx.x;
+    const float *a = H + size_t(slot_off[s]) * 3072;
+    const float *b = slot_h_prev + size_t(slot_vs[s]) * 3072;
+    float *dst = out + size_t(s) * 6144;
+    __shared__ float smem[16];
+    float reg_a[12], reg_b[12];
+    float sa = 0.0f, sb = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int i = k * 256 + tid;
+        const float va = a[i], vb = b[i];
+        reg_a[k] = va;
+        reg_b[k] = vb;
+        sa += va * va;
+        sb += vb * vb;
+    }
+    for (int off = 16; off; off >>= 1) { sa += __shfl_xor(sa, off, 32); sb += __shfl_xor(sb, off, 32); }
+    if (tid % 32 == 0) { smem[tid / 32] = sa; smem[8 + tid / 32] = sb; }
+    __syncthreads();
+    if (tid < 8) {
+        float va = smem[tid], vb = smem[8 + tid];
+        for (int off = 4; off; off >>= 1) { va += __shfl_xor(va, off, 8); vb += __shfl_xor(vb, off, 8); }
+        if (tid == 0) {
+            smem[0] = rsqrtf(va / 3072.0f + eps);
+            smem[8] = rsqrtf(vb / 3072.0f + eps);
+        }
+    }
+    __syncthreads();
+    const float ia = smem[0], ib = smem[8];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int i = k * 256 + tid;
+        dst[i]        = reg_a[k] * ia * bf16_to_f32(wa[i]);
+        dst[3072 + i] = reg_b[k] * ib * bf16_to_f32(wb[i]);
+    }
+}
+
+static __global__ void hy41_dfly_fuse012_batch(
+    float *__restrict__ H,
+    const uint16_t *__restrict__ g0,
+    const uint16_t *__restrict__ g1,
+    const uint16_t *__restrict__ g2,
+    const float *__restrict__ f,
+    const int32_t *__restrict__ slot_off,
+    const int32_t *__restrict__ slot_k,
+    int M) {
+    const int s = blockIdx.y;
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (s >= M || i >= 3072) return;
+    const int off = slot_off[s];
+    const int ks = slot_k[s];
+    const float fv = f[size_t(s) * 3072 + i];
+    H[size_t(off) * 3072 + i] += bf16_to_f32(g0[i]) * fv;
+    if (ks >= 2) H[size_t(off + 1) * 3072 + i] += bf16_to_f32(g1[i]) * fv;
+    if (ks >= 3) H[size_t(off + 2) * 3072 + i] += bf16_to_f32(g2[i]) * fv;
+}
+
+static __global__ void hy41_dfly_cat2_norm_embed_batch(
+    const float *__restrict__ Hf, const uint16_t *__restrict__ wa,
+    const uint16_t *__restrict__ embed_w,
+    const int32_t *__restrict__ d_bids,
+    const int32_t *__restrict__ d_chain,
+    const uint16_t *__restrict__ wb, float *__restrict__ out,
+    const int32_t *__restrict__ slot_off,
+    const int32_t *__restrict__ slot_k,
+    int M, int j, float eps) {
+    const int s = blockIdx.x;
+    if (s >= M) return;
+    const int tid = threadIdx.x;
+    const int ks = slot_k[s];
+    const int row = slot_off[s] + ((j < ks) ? j : 0);
+    const int32_t tok = (j == 0 || j >= ks) ? d_bids[slot_off[s]] : d_chain[slot_off[s] + j - 1];
+    const float *a = Hf + size_t(row) * 3072;
+    const uint16_t *erow = embed_w + size_t(tok) * 3072;
+    float *dst = out + size_t(s) * 6144;
+    __shared__ float smem[16];
+    float reg_a[12], reg_b[12];
+    float sa = 0.0f, sb = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int i = k * 256 + tid;
+        const float va = a[i];
+        const float vb = bf16_to_f32(erow[i]);
+        reg_a[k] = va;
+        reg_b[k] = vb;
+        sa += va * va;
+        sb += vb * vb;
+    }
+    for (int off = 16; off; off >>= 1) { sa += __shfl_xor(sa, off, 32); sb += __shfl_xor(sb, off, 32); }
+    if (tid % 32 == 0) { smem[tid / 32] = sa; smem[8 + tid / 32] = sb; }
+    __syncthreads();
+    if (tid < 8) {
+        float va = smem[tid], vb = smem[8 + tid];
+        for (int off = 4; off; off >>= 1) { va += __shfl_xor(va, off, 8); vb += __shfl_xor(vb, off, 8); }
+        if (tid == 0) {
+            smem[0] = rsqrtf(va / 3072.0f + eps);
+            smem[8] = rsqrtf(vb / 3072.0f + eps);
+        }
+    }
+    __syncthreads();
+    const float ia = smem[0], ib = smem[8];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const int i = k * 256 + tid;
+        dst[i]        = reg_a[k] * ia * bf16_to_f32(wa[i]);
+        dst[3072 + i] = reg_b[k] * ib * bf16_to_f32(wb[i]);
+    }
+}
+
+template <int M>
+static __global__ void hy41_gemv_mxfp4_swiglu_m(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ Wg_p, const uint8_t *__restrict__ Wg_s,
+    const uint8_t *__restrict__ Wu_p, const uint8_t *__restrict__ Wu_s,
+    float *__restrict__ Y, int N, int K) {
+    __shared__ float2 s_fp4[256];
+    s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
+    s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
+    __syncthreads();
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + wave;
+    if (n >= N) return;
+    const int nblk = K >> 5;
+    const int k4 = K >> 2;
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    const uint4 *gp = reinterpret_cast<const uint4 *>(Wg_p + size_t(n) * (K >> 1));
+    const uint8_t *gs = Wg_s + size_t(n) * nblk;
+    const uint4 *up = reinterpret_cast<const uint4 *>(Wu_p + size_t(n) * (K >> 1));
+    const uint8_t *us = Wu_s + size_t(n) * nblk;
+    float ag[M], au[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+    for (int b = lane; b < nblk; b += 32) {
+        const uint4 gw = gp[b];
+        const float gsc = e8m0_to_f32(gs[b]);
+        const uint4 uw = up[b];
+        const float usc = e8m0_to_f32(us[b]);
+        const int xb = b << 3;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float4 *xm = x4 + size_t(m) * k4 + xb;
+            ag[m] = fmaf(gsc, dot_fp4_blk32(gw, xm, s_fp4), ag[m]);
+            au[m] = fmaf(usc, dot_fp4_blk32(uw, xm, s_fp4), au[m]);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        for (int off = 16; off; off >>= 1) {
+            ag[m] += __shfl_xor(ag[m], off, 32);
+            au[m] += __shfl_xor(au[m], off, 32);
+        }
+        if (lane == 0) Y[size_t(m) * N + n] = hy_silu(ag[m]) * au[m];
+    }
+}
+
+template <int M>
+static __global__ void hy41_gemv_mxfp4_m(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ W_packed,
+    const uint8_t *__restrict__ W_scale,
+    float *__restrict__ Y, int N, int K) {
+    __shared__ float2 s_fp4[256];
+    s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
+    s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
+    __syncthreads();
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 4 + wave;
+    if (n >= N) return;
+    const int nblk = K >> 5;
+    const int k4 = K >> 2;
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    const uint4 *wp = reinterpret_cast<const uint4 *>(W_packed + size_t(n) * (K >> 1));
+    const uint8_t *ws = W_scale + size_t(n) * nblk;
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+    for (int b = lane; b < nblk; b += 32) {
+        const uint4 wb = wp[b];
+        const float sc = e8m0_to_f32(ws[b]);
+        const int xb = b << 3;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            acc[m] = fmaf(sc, dot_fp4_blk32(wb, x4 + size_t(m) * k4 + xb, s_fp4), acc[m]);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        for (int off = 16; off; off >>= 1) acc[m] += __shfl_xor(acc[m], off, 32);
+        if (lane == 0) Y[size_t(m) * N + n] = acc[m];
+    }
+}
+
+static __global__ void hy41_dfly_sum3_scale_lc_conf_batch(
+    const float *__restrict__ lc0,
+    const float *__restrict__ lc1,
+    const float *__restrict__ lc2,
+    float *__restrict__ dst_lc,
+    const uint16_t *__restrict__ slot_scale,
+    const float *__restrict__ Hf,
+    const uint16_t *__restrict__ cw,
+    const uint16_t *__restrict__ cb,
+    float *__restrict__ out_conf,
+    const int32_t *__restrict__ slot_off,
+    const int32_t *__restrict__ slot_k,
+    int M, int j) {
+    const int s = blockIdx.x;
+    if (s >= M) return;
+    const int tid = threadIdx.x; // 256 threads
+    const float sc = bf16_to_f32(slot_scale[j]);
+    float v_lc = 0.0f;
+    if (tid < 128) {
+        const size_t idx = size_t(s) * 128 + tid;
+        v_lc = (lc0[idx] + lc1[idx] + lc2[idx]) * sc;
+        dst_lc[idx] = v_lc;
+    }
+    if (!out_conf || j >= slot_k[s]) return;
+    const int row = slot_off[s] + j;
+    const float *Hf_j = Hf + size_t(row) * 3072;
+    __shared__ float smem[8];
+    float dot = 0.0f;
+    for (int i = tid; i < 3072; i += 256) dot = fmaf(Hf_j[i], bf16_to_f32(cw[i]), dot);
+    if (tid < 128) dot = fmaf(v_lc, bf16_to_f32(cw[3072 + tid]), dot);
+    for (int off = 16; off; off >>= 1) dot += __shfl_xor(dot, off, 32);
+    if ((tid & 31) == 0) smem[tid >> 5] = dot;
+    __syncthreads();
+    if (tid < 8) {
+        float v = smem[tid];
+        for (int off = 4; off; off >>= 1) v += __shfl_xor(v, off, 8);
+        if (tid == 0) out_conf[row] = hy_sig(v + bf16_to_f32(cb[0]));
+    }
+}
+
+template <int M>
+static __global__ void hy41_gemv_mxfp4_k128_add_argmax_m(
+    const float *__restrict__ X, // [M, 128]
+    const uint8_t *__restrict__ W_packed,
+    const uint8_t *__restrict__ W_scale,
+    const float *__restrict__ base_logits, // [B_tot, N]
+    const int32_t *__restrict__ slot_off,
+    const int32_t *__restrict__ slot_k,
+    int j, int N, int vbeg,
+    float *__restrict__ blk_buf) { // [M, 4096] -> per m: [0..2047]=val, [2048..4095]=idx
+    __shared__ float2 s_fp4[256];
+    s_fp4[threadIdx.x] = kFp4Pair[threadIdx.x];
+    s_fp4[threadIdx.x + 128] = kFp4Pair[threadIdx.x + 128];
+    __syncthreads();
+    const int row_in_blk = threadIdx.x >> 2; // 0..31
+    const int b = threadIdx.x & 3;           // 0..3
+    const int n = blockIdx.x * 32 + row_in_blk;
+    __shared__ float sv[M][32];
+    int rows[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) rows[m] = slot_off[m] + ((j < slot_k[m]) ? j : 0);
+    if (n < N) {
+        const float4 *x4 = reinterpret_cast<const float4 *>(X);
+        const uint4 wb = reinterpret_cast<const uint4 *>(W_packed + size_t(n) * 64)[b];
+        const float sc = e8m0_to_f32(W_scale[size_t(n) * 4 + b]);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float acc = sc * dot_fp4_blk32(wb, x4 + size_t(m) * 32 + (b << 3), s_fp4);
+            acc += __shfl_xor(acc, 2, 32);
+            acc += __shfl_xor(acc, 1, 32);
+            if (b == 0) sv[m][row_in_blk] = base_logits[size_t(rows[m]) * N + n] + acc;
+        }
+    } else if (b == 0) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) sv[m][row_in_blk] = -INFINITY;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const int g_n = int(blockIdx.x) * 32 + int(threadIdx.x);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float bv = sv[m][threadIdx.x];
+            int32_t bi = vbeg + g_n;
+            if (g_n >= N) { bv = -INFINITY; bi = INT32_MAX; }
+            for (int off = 16; off; off >>= 1) {
+                float ov = __shfl_xor(bv, off, 32);
+                int32_t oi = __shfl_xor(bi, off, 32);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (threadIdx.x == 0) {
+                float *mv = blk_buf + size_t(m) * 4096;
+                int32_t *mi = reinterpret_cast<int32_t *>(mv + 2048);
+                mv[blockIdx.x] = bv;
+                mi[blockIdx.x] = bi;
+            }
+        }
+    }
+}
+
+static __global__ void hy41_argmax_pairs_batch(
+    const float *__restrict__ blk_buf, // [M, 4096]
+    int n,
+    float *__restrict__ out_val,   // [M]
+    int32_t *__restrict__ out_idx) { // [M]
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float *vals = blk_buf + size_t(m) * 4096;
+    const int32_t *idxs = reinterpret_cast<const int32_t *>(vals + 2048);
+    float bv = -INFINITY;
+    int32_t bi = INT32_MAX;
+    for (int i = tid; i < n; i += 256) {
+        const float v = vals[i];
+        const int32_t id = idxs[i];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    }
+    for (int off = 16; off; off >>= 1) {
+        float ov = __shfl_xor(bv, off, 32);
+        int32_t oi = __shfl_xor(bi, off, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int32_t si[8];
+    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
+    __syncthreads();
+    if (tid < 8) {
+        float wv = sv[tid];
+        int32_t wi = si[tid];
+        for (int off = 4; off; off >>= 1) {
+            float ov = __shfl_xor(wv, off, 8);
+            int32_t oi = __shfl_xor(wi, off, 8);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (tid == 0) { out_val[m] = wv; out_idx[m] = wi; }
+    }
+}
+
+static __global__ void hy41_dfly_argmax3_write_batch(
+    const float *__restrict__ v0, const int32_t *__restrict__ i0,
+    const float *__restrict__ v1, const int32_t *__restrict__ i1,
+    const float *__restrict__ v2, const int32_t *__restrict__ i2,
+    const int32_t *__restrict__ slot_off,
+    const int32_t *__restrict__ slot_k,
+    int M, int j,
+    int32_t *__restrict__ out_chain) {
+    const int m = threadIdx.x;
+    if (m >= M || j >= slot_k[m]) return;
+    float bv = v0[m]; int32_t bi = i0[m];
+    float c1 = v1[m]; int32_t j1 = i1[m];
+    float c2 = v2[m]; int32_t j2 = i2[m];
+    if (c1 > bv || (c1 == bv && j1 < bi)) { bv = c1; bi = j1; }
+    if (c2 > bv || (c2 == bv && j2 < bi)) { bv = c2; bi = j2; }
+    out_chain[slot_off[m] + j] = bi;
 }
 
 static __global__ void hy41_argmax_local(
