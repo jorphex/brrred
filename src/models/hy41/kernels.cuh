@@ -6,10 +6,24 @@
 
 namespace engine::hy41 {
 
+using Float2 = float __attribute__((ext_vector_type(2)));
 using Float8 = float __attribute__((ext_vector_type(8)));
 using Half8  = _Float16 __attribute__((ext_vector_type(8)));
 using Half2  = _Float16 __attribute__((ext_vector_type(2)));
 using Bf16_8 = short __attribute__((ext_vector_type(8)));
+
+// Hardware OCP E4M3FN FP8 -> Half2 decode on gfx1201 (zero memory/LUT traffic, 100% bit-exact!).
+template <int Hi>
+static __device__ __forceinline__ Half2 fp8x2_to_half2(uint32_t w) {
+    Float2 f = __builtin_amdgcn_cvt_pk_f32_fp8(w, Hi);
+    return __builtin_convertvector(f, Half2);
+}
+
+template <int Hi>
+static __device__ __forceinline__ Half2 fp8x2_scale_to_half2(uint32_t w, float sc) {
+    Float2 f = __builtin_amdgcn_cvt_pk_f32_fp8(w, Hi);
+    return __builtin_convertvector(f * Float2{sc, sc}, Half2);
+}
 
 // Constant-cache LUTs (initialized once at engine startup via hipMemcpyToSymbol).
 __constant__ float    kFp8Lut[256];
@@ -1527,10 +1541,10 @@ static __global__ void hy41_gemm_mxfp8_wmma_m16(
                 uint2 wv;
                 __builtin_memcpy(&wv, W + size_t(gn) * K + k0 + w_col, 8);
                 Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
-                dst2[0] = Half2{kFp8Half[wv.x & 0xFFu], kFp8Half[(wv.x >> 8) & 0xFFu]} * hsc;
-                dst2[1] = Half2{kFp8Half[(wv.x >> 16) & 0xFFu], kFp8Half[(wv.x >> 24) & 0xFFu]} * hsc;
-                dst2[2] = Half2{kFp8Half[wv.y & 0xFFu], kFp8Half[(wv.y >> 8) & 0xFFu]} * hsc;
-                dst2[3] = Half2{kFp8Half[(wv.y >> 16) & 0xFFu], kFp8Half[(wv.y >> 24) & 0xFFu]} * hsc;
+                dst2[0] = fp8x2_to_half2<0>(wv.x) * hsc;
+                dst2[1] = fp8x2_to_half2<1>(wv.x) * hsc;
+                dst2[2] = fp8x2_to_half2<0>(wv.y) * hsc;
+                dst2[3] = fp8x2_to_half2<1>(wv.y) * hsc;
             } else {
                 Half8 z{};
                 __builtin_memcpy(dst, &z, 16);
@@ -1622,10 +1636,10 @@ static __global__ void hy41_gemm_mxfp8_wmma_swiglu(
                 uint2 wv;
                 __builtin_memcpy(&wv, Wg + size_t(gn) * K + k0 + w_col, 8);
                 Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
-                dst2[0] = Half2{kFp8Half[wv.x & 0xFFu], kFp8Half[(wv.x >> 8) & 0xFFu]} * hsc;
-                dst2[1] = Half2{kFp8Half[(wv.x >> 16) & 0xFFu], kFp8Half[(wv.x >> 24) & 0xFFu]} * hsc;
-                dst2[2] = Half2{kFp8Half[wv.y & 0xFFu], kFp8Half[(wv.y >> 8) & 0xFFu]} * hsc;
-                dst2[3] = Half2{kFp8Half[(wv.y >> 16) & 0xFFu], kFp8Half[(wv.y >> 24) & 0xFFu]} * hsc;
+                dst2[0] = fp8x2_to_half2<0>(wv.x) * hsc;
+                dst2[1] = fp8x2_to_half2<1>(wv.x) * hsc;
+                dst2[2] = fp8x2_to_half2<0>(wv.y) * hsc;
+                dst2[3] = fp8x2_to_half2<1>(wv.y) * hsc;
             } else {
                 Half8 z{};
                 __builtin_memcpy(dst, &z, 16);
@@ -1658,10 +1672,10 @@ static __global__ void hy41_gemm_mxfp8_wmma_swiglu(
                 uint2 wv;
                 __builtin_memcpy(&wv, Wu + size_t(gn) * K + k0 + w_col, 8);
                 Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
-                dst2[0] = Half2{kFp8Half[wv.x & 0xFFu], kFp8Half[(wv.x >> 8) & 0xFFu]} * hsc;
-                dst2[1] = Half2{kFp8Half[(wv.x >> 16) & 0xFFu], kFp8Half[(wv.x >> 24) & 0xFFu]} * hsc;
-                dst2[2] = Half2{kFp8Half[wv.y & 0xFFu], kFp8Half[(wv.y >> 8) & 0xFFu]} * hsc;
-                dst2[3] = Half2{kFp8Half[(wv.y >> 16) & 0xFFu], kFp8Half[(wv.y >> 24) & 0xFFu]} * hsc;
+                dst2[0] = fp8x2_to_half2<0>(wv.x) * hsc;
+                dst2[1] = fp8x2_to_half2<1>(wv.x) * hsc;
+                dst2[2] = fp8x2_to_half2<0>(wv.y) * hsc;
+                dst2[3] = fp8x2_to_half2<1>(wv.y) * hsc;
             } else {
                 Half8 z{};
                 __builtin_memcpy(dst, &z, 16);
@@ -1739,10 +1753,10 @@ static __global__ void hy41_gemm_mxfp8_wmma(
                 uint2 wv;
                 __builtin_memcpy(&wv, W + size_t(gn) * K + k0 + w_col, 8);
                 Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
-                dst2[0] = Half2{kFp8Half[wv.x & 0xFFu], kFp8Half[(wv.x >> 8) & 0xFFu]} * hsc;
-                dst2[1] = Half2{kFp8Half[(wv.x >> 16) & 0xFFu], kFp8Half[(wv.x >> 24) & 0xFFu]} * hsc;
-                dst2[2] = Half2{kFp8Half[wv.y & 0xFFu], kFp8Half[(wv.y >> 8) & 0xFFu]} * hsc;
-                dst2[3] = Half2{kFp8Half[(wv.y >> 16) & 0xFFu], kFp8Half[(wv.y >> 24) & 0xFFu]} * hsc;
+                dst2[0] = fp8x2_to_half2<0>(wv.x) * hsc;
+                dst2[1] = fp8x2_to_half2<1>(wv.x) * hsc;
+                dst2[2] = fp8x2_to_half2<0>(wv.y) * hsc;
+                dst2[3] = fp8x2_to_half2<1>(wv.y) * hsc;
             } else {
                 Half8 z{};
                 __builtin_memcpy(dst, &z, 16);
@@ -2056,8 +2070,8 @@ static __global__ void hy41_mla_attn_fp8_wmma(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    dst2[j * 2 + 0] = Half2{kFp8Half[w & 0xFFu], kFp8Half[(w >> 8) & 0xFFu]} * hsc;
-                    dst2[j * 2 + 1] = Half2{kFp8Half[(w >> 16) & 0xFFu], kFp8Half[(w >> 24) & 0xFFu]} * hsc;
+                    dst2[j * 2 + 0] = fp8x2_to_half2<0>(w) * hsc;
+                    dst2[j * 2 + 1] = fp8x2_to_half2<1>(w) * hsc;
                 }
             } else {
                 Half8 z{};
@@ -2077,13 +2091,12 @@ static __global__ void hy41_mla_attn_fp8_wmma(
                 uint4 kv4;
                 __builtin_memcpy(&kv4, kv + size_t(slot) * 576 + 512 + krc, 16);
                 uint32_t words[4] = {kv4.x, kv4.y, kv4.z, kv4.w};
+                Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    dst[j * 4 + 0] = _Float16(kFp8Lut[w & 0xFFu] * sc_k);
-                    dst[j * 4 + 1] = _Float16(kFp8Lut[(w >> 8) & 0xFFu] * sc_k);
-                    dst[j * 4 + 2] = _Float16(kFp8Lut[(w >> 16) & 0xFFu] * sc_k);
-                    dst[j * 4 + 3] = _Float16(kFp8Lut[(w >> 24) & 0xFFu] * sc_k);
+                    dst2[j * 2 + 0] = fp8x2_scale_to_half2<0>(w, sc_k);
+                    dst2[j * 2 + 1] = fp8x2_scale_to_half2<1>(w, sc_k);
                 }
             } else {
                 Half8 z{};
@@ -2804,8 +2817,8 @@ static __global__ void hy41_mla_attn_fp8_sparse_wmma(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    dst2[j * 2 + 0] = Half2{kFp8Half[w & 0xFFu], kFp8Half[(w >> 8) & 0xFFu]} * hsc;
-                    dst2[j * 2 + 1] = Half2{kFp8Half[(w >> 16) & 0xFFu], kFp8Half[(w >> 24) & 0xFFu]} * hsc;
+                    dst2[j * 2 + 0] = fp8x2_to_half2<0>(w) * hsc;
+                    dst2[j * 2 + 1] = fp8x2_to_half2<1>(w) * hsc;
                 }
             } else {
                 Half8 z{};
@@ -2824,13 +2837,12 @@ static __global__ void hy41_mla_attn_fp8_sparse_wmma(
                 uint4 kv4;
                 __builtin_memcpy(&kv4, kv + size_t(slot) * 576 + 512 + krc, 16);
                 uint32_t words[4] = {kv4.x, kv4.y, kv4.z, kv4.w};
+                Half2 *dst2 = reinterpret_cast<Half2 *>(dst);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    dst[j * 4 + 0] = _Float16(kFp8Lut[w & 0xFFu] * sc_k);
-                    dst[j * 4 + 1] = _Float16(kFp8Lut[(w >> 8) & 0xFFu] * sc_k);
-                    dst[j * 4 + 2] = _Float16(kFp8Lut[(w >> 16) & 0xFFu] * sc_k);
-                    dst[j * 4 + 3] = _Float16(kFp8Lut[(w >> 24) & 0xFFu] * sc_k);
+                    dst2[j * 2 + 0] = fp8x2_scale_to_half2<0>(w, sc_k);
+                    dst2[j * 2 + 1] = fp8x2_scale_to_half2<1>(w, sc_k);
                 }
             } else {
                 Half8 z{};
@@ -3025,14 +3037,14 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
                 const Half2 hsc = {sc_c, sc_c};
                 uint4 kv4;
                 __builtin_memcpy(&kv4, kv + size_t(slot) * 576 + col, 16);
-                dst2[0] = Half2{kFp8Half[kv4.x & 0xFFu], kFp8Half[(kv4.x >> 8) & 0xFFu]} * hsc;
-                dst2[1] = Half2{kFp8Half[(kv4.x >> 16) & 0xFFu], kFp8Half[(kv4.x >> 24) & 0xFFu]} * hsc;
-                dst2[2] = Half2{kFp8Half[kv4.y & 0xFFu], kFp8Half[(kv4.y >> 8) & 0xFFu]} * hsc;
-                dst2[3] = Half2{kFp8Half[(kv4.y >> 16) & 0xFFu], kFp8Half[(kv4.y >> 24) & 0xFFu]} * hsc;
-                dst2[4] = Half2{kFp8Half[kv4.z & 0xFFu], kFp8Half[(kv4.z >> 8) & 0xFFu]} * hsc;
-                dst2[5] = Half2{kFp8Half[(kv4.z >> 16) & 0xFFu], kFp8Half[(kv4.z >> 24) & 0xFFu]} * hsc;
-                dst2[6] = Half2{kFp8Half[kv4.w & 0xFFu], kFp8Half[(kv4.w >> 8) & 0xFFu]} * hsc;
-                dst2[7] = Half2{kFp8Half[(kv4.w >> 16) & 0xFFu], kFp8Half[(kv4.w >> 24) & 0xFFu]} * hsc;
+                dst2[0] = fp8x2_to_half2<0>(kv4.x) * hsc;
+                dst2[1] = fp8x2_to_half2<1>(kv4.x) * hsc;
+                dst2[2] = fp8x2_to_half2<0>(kv4.y) * hsc;
+                dst2[3] = fp8x2_to_half2<1>(kv4.y) * hsc;
+                dst2[4] = fp8x2_to_half2<0>(kv4.z) * hsc;
+                dst2[5] = fp8x2_to_half2<1>(kv4.z) * hsc;
+                dst2[6] = fp8x2_to_half2<0>(kv4.w) * hsc;
+                dst2[7] = fp8x2_to_half2<1>(kv4.w) * hsc;
             } else {
                 Half8 z{};
                 __builtin_memcpy(dst2, &z, 16);
@@ -3051,10 +3063,10 @@ static __global__ void hy41_mla_attn_fp8_split_wmma(
                 const Half2 hsc = {sc_k, sc_k};
                 uint2 kp2;
                 __builtin_memcpy(&kp2, kv + size_t(slot) * 576 + 512 + col, 8);
-                dst2[0] = Half2{kFp8Half[kp2.x & 0xFFu], kFp8Half[(kp2.x >> 8) & 0xFFu]} * hsc;
-                dst2[1] = Half2{kFp8Half[(kp2.x >> 16) & 0xFFu], kFp8Half[(kp2.x >> 24) & 0xFFu]} * hsc;
-                dst2[2] = Half2{kFp8Half[kp2.y & 0xFFu], kFp8Half[(kp2.y >> 8) & 0xFFu]} * hsc;
-                dst2[3] = Half2{kFp8Half[(kp2.y >> 16) & 0xFFu], kFp8Half[(kp2.y >> 24) & 0xFFu]} * hsc;
+                dst2[0] = fp8x2_to_half2<0>(kp2.x) * hsc;
+                dst2[1] = fp8x2_to_half2<1>(kp2.x) * hsc;
+                dst2[2] = fp8x2_to_half2<0>(kp2.y) * hsc;
+                dst2[3] = fp8x2_to_half2<1>(kp2.y) * hsc;
             } else {
                 Half8 z{};
                 __builtin_memcpy(dst2, &z, 16);
