@@ -193,6 +193,62 @@ class HipDeterminismInvariantsTest(unittest.TestCase):
         self.assertNotEqual(win_idx, -1)
         self.assertIn("__syncthreads();", topk_body[win_idx:])
 
+    def test_hy41_paged_kv_fp8_decode_and_vision_lds_invariants(self) -> None:
+        tp = (ROOT / "src/models/hy41/tp_engine.hpp").read_text(encoding="utf-8")
+        hy_kernels = (ROOT / "src/models/hy41/kernels.cuh").read_text(encoding="utf-8")
+        vision = (ROOT / "src/models/hy41/vision.hpp").read_text(encoding="utf-8")
+
+        # 1. Paged MLA KV pool: reuse_prefix must move snapshot out of kv_pool_ before
+        #    ensure_slot_blocks (reclaim mutates kv_pool_) and release excess blocks on in-place reuse.
+        reuse_body = _extract_function_body(tp, "int reuse_prefix")
+        host_branch = reuse_body[reuse_body.find("if (best_src >= 0)") :]
+        mv_idx = host_branch.find("KvSnapshot snap = std::move(kv_pool_[best_src])")
+        ens_idx = host_branch.find("ensure_slot_blocks(active_vram_slot_, best_pos")
+        self.assertNotEqual(mv_idx, -1, "reuse_prefix must move snap out of kv_pool_ before reclaim")
+        self.assertNotEqual(ens_idx, -1)
+        self.assertLess(mv_idx, ens_idx, "KvSnapshot move must precede ensure_slot_blocks")
+        self.assertIn("release_slot_blocks(active_vram_slot_, best_pos)", reuse_body)
+
+        # 2. No off-by-one +2 block OOM in speculative_step / batched_step; per-slot top_k truncation.
+        spec_body = _extract_function_body(tp, "int32_t speculative_step")
+        self.assertNotIn("pos_ + K_draft + 2", spec_body)
+        batch_body = _extract_function_body(tp, "void batched_step")
+        self.assertNotIn("pos_ + K_draft + 2", batch_body)
+        self.assertIn("detail::require(ensure_slot_blocks(", batch_body)
+        topk_dist_body = _extract_function_body(tp, "void build_dist_from_topk")
+        self.assertIn("sampling_.top_k", topk_dist_body)
+
+        # 3. 2048-token SWA checkpoint step for >=95% multi-turn cache hits.
+        self.assertRegex(tp, r"kSwaCkptStep\s*=\s*2048\b")
+
+        # 4. Decode/verify/DFly MXFP8 GEMVs must use hardware v_cvt_pk_f32_fp8, never LDS s_fp8.
+        for fn in (
+            "hy41_gemv_mxfp8",
+            "hy41_gemv_mxfp8_m",
+            "hy41_gemv_mxfp8_k512",
+            "hy41_gemv_mxfp8_m_k512",
+            "hy41_gemv_mxfp8_swiglu_m",
+        ):
+            with self.subTest(fn=fn):
+                body = _extract_function_body(hy_kernels, fn)
+                self.assertNotIn("s_fp8", body, f"{fn} must not regress to LDS s_fp8 LUT")
+
+        # 5. part_acc layout [T, n_splits, local_NH, 512] must match across writers & combine.
+        comb_body = _extract_function_body(hy_kernels, "hy41_mla_attn_combine")
+        self.assertIn("(size_t(t) * n_splits + s) * NH + h", comb_body)
+        wmma_split_body = _extract_function_body(hy_kernels, "hy41_mla_attn_fp8_split_wmma")
+        self.assertIn("(size_t(t) * n_splits + sp) * local_NH + (h_base + r)", wmma_split_body)
+
+        # 6. Vision WMMA FlashAttn must not use __builtin_memcpy / private stack uint16_t[]
+        #    (triggers amdgpu-promote-alloca-to-lds 6.4 KB -> 39.2 KB LDS regression).
+        vit_fa_body = _extract_function_body(vision, "vit_flash_attn_bf16_wmma")
+        self.assertNotIn("__builtin_memcpy", vit_fa_body)
+        self.assertNotRegex(
+            vit_fa_body,
+            r"(?<!__shared__\s)\buint16_t\s+\w+\s*\[\s*\d+\s*\]",
+            "vit_flash_attn_bf16_wmma must use typed uint4/Bf16_8 regs, not stack uint16_t[]",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
