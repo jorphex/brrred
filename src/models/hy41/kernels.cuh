@@ -1221,17 +1221,53 @@ static __global__ void hy41_gemm_bf16_wmma(
     }
 
     const int n0 = bn + wave * 16;
-    Float8 accs[4] = {acc0, acc1, acc2, acc3};
+    const bool full_n = (n0 + half + 7 < N);
+    Float8 bv{};
+    if (bias) {
+        if (full_n) {
 #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        const int gm = bm + t * 16 + r;
-        if (gm < M) {
-            float *yr = Y + size_t(gm) * N + n0 + half;
+            for (int i = 0; i < 8; ++i) bv[i] = bf16_to_f32(bias[n0 + half + i]);
+        } else {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                if (n0 + half + i < N) {
-                    float v = accs[t][i] + (bias ? bf16_to_f32(bias[n0 + half + i]) : 0.0f);
-                    if (add_out) yr[i] += v; else yr[i] = v;
+            for (int i = 0; i < 8; ++i) bv[i] = (n0 + half + i < N) ? bf16_to_f32(bias[n0 + half + i]) : 0.0f;
+        }
+    }
+    const Float8 accs[4] = {acc0, acc1, acc2, acc3};
+    if (full_n) {
+        if (add_out) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int gm = bm + t * 16 + r;
+                if (gm < M) {
+                    float *yr = Y + size_t(gm) * N + n0 + half;
+                    Float8 d;
+                    __builtin_memcpy(&d, yr, sizeof(Float8));
+                    d += accs[t] + bv;
+                    __builtin_memcpy(yr, &d, sizeof(Float8));
+                }
+            }
+        } else {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int gm = bm + t * 16 + r;
+                if (gm < M) {
+                    Float8 d = accs[t] + bv;
+                    __builtin_memcpy(Y + size_t(gm) * N + n0 + half, &d, sizeof(Float8));
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int gm = bm + t * 16 + r;
+            if (gm < M) {
+                float *yr = Y + size_t(gm) * N + n0 + half;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (n0 + half + i < N) {
+                        float v = accs[t][i] + bv[i];
+                        if (add_out) yr[i] += v; else yr[i] = v;
+                    }
                 }
             }
         }
@@ -2041,7 +2077,7 @@ static __global__ void hy41_mla_attn_fp8_wmma(
 
     __shared__ _Float16 sK[16][520];  // 16.25 KB (+8 pad avoids LDS bank conflicts on transpose)
     __shared__ _Float16 sKr[16][72];  // 2.25 KB (+8 pad)
-    __shared__ float sS[4][16][16];   // 4 KB (total 22.5 KB -> 2 blocks/CU!)
+    __shared__ float sS[4][16][17];   // 4.25 KB (+1 pad eliminates 8-way LDS bank conflicts; 22.75 KB -> 2 blocks/CU!)
 
     const int pos_q = pos0 + q0 + r;
     const bool q_ok = r < q_cnt;
@@ -2206,8 +2242,8 @@ static __global__ void hy41_mla_attn_fp8_wmma(
         float *out = lat_out + (size_t(q0 + r) * local_NH + h) * 512 + d_base + half;
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) out[c * 16 + i] = O[c][i] * inv;
+            Float8 ov = O[c] * inv;
+            __builtin_memcpy(out + c * 16, &ov, sizeof(Float8));
         }
     }
 }
@@ -2789,7 +2825,7 @@ static __global__ void hy41_mla_attn_fp8_sparse_wmma(
 
     __shared__ _Float16 sK[16][520];  // 16.25 KB
     __shared__ _Float16 sKr[16][72];  // 2.25 KB (+8 pad)
-    __shared__ float sS[4][16][16];   // 4 KB (total 22.5 KB -> 2 blocks/CU!)
+    __shared__ float sS[4][16][17];   // 4.25 KB (+1 pad eliminates 8-way LDS bank conflicts; 22.75 KB -> 2 blocks/CU!)
 
     const bool h_ok = (r < local_NH);
     const int d_base = wave * 128;
@@ -2949,8 +2985,8 @@ static __global__ void hy41_mla_attn_fp8_sparse_wmma(
         float *out = lat_out + (size_t(t) * local_NH + r) * 512 + d_base + half;
 #pragma unroll
         for (int c = 0; c < 8; ++c) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) out[c * 16 + i] = O[c][i] * inv;
+            Float8 ov = O[c] * inv;
+            __builtin_memcpy(out + c * 16, &ov, sizeof(Float8));
         }
     }
 }
@@ -3475,9 +3511,7 @@ static __global__ void hy41_mla_absorb_q_wmma_t64(
     for (int m = 0; m < 4; ++m) {
         const int gt = t_blk + m * 16 + r;
         if (gt < T) {
-            float *out = q_abs + (size_t(gt) * local_NH + h) * 512 + c0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) out[i] = accs[m][i];
+            __builtin_memcpy(q_abs + (size_t(gt) * local_NH + h) * 512 + c0, &accs[m], sizeof(Float8));
         }
     }
 }
@@ -3560,8 +3594,11 @@ static __global__ void hy41_mla_v_gate_wmma_t64(
         const int gt = t_blk + m * 16 + r;
         if (gt < T) {
             const size_t base = (size_t(gt) * local_NH + h) * 256 + d0;
+            Float8 gf, ov;
+            __builtin_memcpy(&gf, gate + base, sizeof(Float8));
 #pragma unroll
-            for (int i = 0; i < 8; ++i) attn_out[base + i] = accs[m][i] * hy_sig(gate[base + i]);
+            for (int i = 0; i < 8; ++i) ov[i] = accs[m][i] * hy_sig(gf[i]);
+            __builtin_memcpy(attn_out + base, &ov, sizeof(Float8));
         }
     }
 }
@@ -3790,7 +3827,11 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
     const int bd = blockIdx.x * 64;
 
     __shared__ _Float16 sW[64][72]; // 9 KB (+8 pad -> 0 LDS bank conflicts!)
-    __shared__ _Float16 sZ[64][72]; // 9 KB (total 18 KB -> 2 blocks/CU!)
+    __shared__ _Float16 sZ[64][72]; // 9 KB
+    __shared__ Half2 s_fp4[256];    // 1 KB (total 19 KB -> 3 blocks/CU!)
+    s_fp4[tid] = kFp4Half2[tid];
+    s_fp4[tid + 128] = kFp4Half2[tid + 128];
+    __syncthreads();
 
     const int w_b = tid & 1;   // 0..1 (2 MXFP4 blocks = 64 K elems)
     const int w_r = tid >> 1;  // 0..63 (1 pass loads all 64 rows!)
@@ -3806,6 +3847,12 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
         const int cnt = min(64, n_tok - base);
         const bool has_m1 = cnt > 16, has_m2 = cnt > 32, has_m3 = cnt > 48;
         const int z_passes = (cnt + 15) >> 4;
+        int tok_r[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int zr = z_r0 + p * 16;
+            tok_r[p] = (zr < cnt) ? (e_tok[start + base + zr] >> 4) : -1;
+        }
 
         Float8 ag0{}, au0{}, ag1{}, au1{}, ag2{}, au2{}, ag3{}, au3{};
         for (int b0 = 0; b0 < 48; b0 += 2) {
@@ -3813,10 +3860,9 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
             for (int p = 0; p < z_passes; ++p) {
                 const int zr = z_r0 + p * 16;
                 Half8 zh{};
-                if (zr < cnt) {
-                    const int tok = e_tok[start + base + zr] >> 4;
+                if (tok_r[p] >= 0) {
                     Float8 zf;
-                    __builtin_memcpy(&zf, z + size_t(tok) * 1536 + k0 + z_col, sizeof(Float8));
+                    __builtin_memcpy(&zf, z + size_t(tok_r[p]) * 1536 + k0 + z_col, sizeof(Float8));
                     zh = __builtin_convertvector(zf, Half8);
                 }
                 __builtin_memcpy(&sZ[zr][z_col], &zh, 16);
@@ -3832,10 +3878,10 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    dst2[j * 4 + 0] = kFp4Half2[w & 0xFFu] * hsc;
-                    dst2[j * 4 + 1] = kFp4Half2[(w >> 8) & 0xFFu] * hsc;
-                    dst2[j * 4 + 2] = kFp4Half2[(w >> 16) & 0xFFu] * hsc;
-                    dst2[j * 4 + 3] = kFp4Half2[(w >> 24) & 0xFFu] * hsc;
+                    dst2[j * 4 + 0] = s_fp4[w & 0xFFu] * hsc;
+                    dst2[j * 4 + 1] = s_fp4[(w >> 8) & 0xFFu] * hsc;
+                    dst2[j * 4 + 2] = s_fp4[(w >> 16) & 0xFFu] * hsc;
+                    dst2[j * 4 + 3] = s_fp4[(w >> 24) & 0xFFu] * hsc;
                 }
             }
             __syncthreads();
@@ -3864,10 +3910,10 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    dst2[j * 4 + 0] = kFp4Half2[w & 0xFFu] * hsc;
-                    dst2[j * 4 + 1] = kFp4Half2[(w >> 8) & 0xFFu] * hsc;
-                    dst2[j * 4 + 2] = kFp4Half2[(w >> 16) & 0xFFu] * hsc;
-                    dst2[j * 4 + 3] = kFp4Half2[(w >> 24) & 0xFFu] * hsc;
+                    dst2[j * 4 + 0] = s_fp4[w & 0xFFu] * hsc;
+                    dst2[j * 4 + 1] = s_fp4[(w >> 8) & 0xFFu] * hsc;
+                    dst2[j * 4 + 2] = s_fp4[(w >> 16) & 0xFFu] * hsc;
+                    dst2[j * 4 + 3] = s_fp4[(w >> 24) & 0xFFu] * hsc;
                 }
             }
             __syncthreads();
@@ -3927,7 +3973,11 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
     const int bd = blockIdx.x * 64;
 
     __shared__ _Float16 sD[64][72]; // 9 KB (+8 pad -> 0 LDS bank conflicts!)
-    __shared__ _Float16 sH[64][72]; // 9 KB (total 18 KB -> 2 blocks/CU!)
+    __shared__ _Float16 sH[64][72]; // 9 KB
+    __shared__ Half2 s_fp4[256];    // 1 KB (total 19 KB -> 3 blocks/CU!)
+    s_fp4[tid] = kFp4Half2[tid];
+    s_fp4[tid + 128] = kFp4Half2[tid + 128];
+    __syncthreads();
 
     const int w_b = tid & 1;
     const int w_r = tid >> 1;
@@ -3943,6 +3993,12 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
         const int cnt = min(64, n_tok - base);
         const bool has_m1 = cnt > 16, has_m2 = cnt > 32, has_m3 = cnt > 48;
         const int h_passes = (cnt + 15) >> 4;
+        int idx_r[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int hr = h_r0 + p * 16;
+            idx_r[p] = (hr < cnt) ? e_tok[start + base + hr] : -1;
+        }
 
         Float8 acc0{}, acc1{}, acc2{}, acc3{};
         for (int b0 = 0; b0 < 48; b0 += 2) {
@@ -3950,9 +4006,8 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
             for (int p = 0; p < h_passes; ++p) {
                 const int hr = h_r0 + p * 16;
                 Half8 hh{};
-                if (hr < cnt) {
-                    const int idx = e_tok[start + base + hr];
-                    __builtin_memcpy(&hh, h_mid + size_t(idx) * 1536 + k0 + h_col, 16);
+                if (idx_r[p] >= 0) {
+                    __builtin_memcpy(&hh, h_mid + size_t(idx_r[p]) * 1536 + k0 + h_col, 16);
                 }
                 __builtin_memcpy(&sH[hr][h_col], &hh, 16);
             }
@@ -3967,10 +4022,10 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
-                    dst2[j * 4 + 0] = kFp4Half2[w & 0xFFu] * hsd;
-                    dst2[j * 4 + 1] = kFp4Half2[(w >> 8) & 0xFFu] * hsd;
-                    dst2[j * 4 + 2] = kFp4Half2[(w >> 16) & 0xFFu] * hsd;
-                    dst2[j * 4 + 3] = kFp4Half2[(w >> 24) & 0xFFu] * hsd;
+                    dst2[j * 4 + 0] = s_fp4[w & 0xFFu] * hsd;
+                    dst2[j * 4 + 1] = s_fp4[(w >> 8) & 0xFFu] * hsd;
+                    dst2[j * 4 + 2] = s_fp4[(w >> 16) & 0xFFu] * hsd;
+                    dst2[j * 4 + 3] = s_fp4[(w >> 24) & 0xFFu] * hsd;
                 }
             }
             __syncthreads();
@@ -3997,9 +4052,8 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
             if (lr < cnt) {
                 const int ts = e_tok[start + base + lr];
                 const float w = top_w[ts];
-                float *dst = slot_out + size_t(ts) * 1536 + d0 + half;
-#pragma unroll
-                for (int i = 0; i < 8; ++i) dst[i] = accs[m][i] * w;
+                Float8 ov = accs[m] * w;
+                __builtin_memcpy(slot_out + size_t(ts) * 1536 + d0 + half, &ov, sizeof(Float8));
             }
         }
     }
