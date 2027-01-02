@@ -110,11 +110,24 @@ def rocm_env(bdfs, visible):
 
 
 class ThermalMonitor:
-    """Lightweight non-blocking 250 ms sysfs thermal & VRAM monitor."""
+    """Adaptive non-blocking sysfs thermal & VRAM monitor (250 ms active/hot, 2 s warm, 10 s cool idle)."""
+
+    ACTIVE_POLL_S = 0.25
+    WARM_POLL_S = 2.0
+    IDLE_POLL_S = 10.0
+    HOT_C = 75.0
+    WARM_C = 55.0
 
     def __init__(self, cards):
         self.cards = cards
-        self.stop = threading.Event()
+        self._sensors = []
+        for card, hw in cards:
+            temps = tuple(p for i in (1, 2, 3) if (p := hw / f"temp{i}_input").exists())
+            total = int((card / "mem_info_vram_total").read_text().strip())
+            self._sensors.append((card.name, temps, card / "mem_info_vram_used", total))
+        self._cond = threading.Condition()
+        self._stopped = False
+        self._active = 0
         self.error = None
         self.temp_c = 0.0
         self.peak_c = 0.0
@@ -122,18 +135,40 @@ class ThermalMonitor:
         self._warned = False
         self._thread = threading.Thread(target=self._run, daemon=True)
 
+    def poll_interval(self) -> float:
+        if self._active > 0 or self.temp_c >= self.HOT_C:
+            return self.ACTIVE_POLL_S
+        if self.temp_c >= self.WARM_C:
+            return self.WARM_POLL_S
+        return self.IDLE_POLL_S
+
+    def set_active(self, active: bool) -> None:
+        with self._cond:
+            if active:
+                was_idle = self._active == 0
+                self._active += 1
+                if was_idle:
+                    self._cond.notify()
+            else:
+                self._active = max(0, self._active - 1)
+
+    @contextmanager
+    def busy(self):
+        self.set_active(True)
+        try:
+            yield
+        finally:
+            self.set_active(False)
+
     def _sample(self):
         cur_mc = 0
         min_free = None
-        for card, hw in self.cards:
-            for i in (1, 2, 3):
-                p = hw / f"temp{i}_input"
-                if p.exists():
-                    t = int(p.read_text().strip())
-                    require(0 < t < ABORT_MC, f"critical GPU temperature {t / 1000:.1f} C on {card.name}")
-                    cur_mc = max(cur_mc, t)
-            total = int((card / "mem_info_vram_total").read_text().strip())
-            used = int((card / "mem_info_vram_used").read_text().strip())
+        for name, temps, used_path, total in self._sensors:
+            for p in temps:
+                t = int(p.read_text().strip())
+                require(0 < t < ABORT_MC, f"critical GPU temperature {t / 1000:.1f} C on {name}")
+                cur_mc = max(cur_mc, t)
+            used = int(used_path.read_text().strip())
             free_mib = max(0, (total - used) >> 20)
             min_free = free_mib if min_free is None else min(min_free, free_mib)
         if cur_mc >= WARN_MC and not self._warned:
@@ -145,9 +180,15 @@ class ThermalMonitor:
 
     def _run(self):
         try:
-            while not self.stop.is_set():
+            while True:
+                with self._cond:
+                    if self._stopped:
+                        return
+                    interval = self.poll_interval()
+                    self._cond.wait(timeout=interval)
+                    if self._stopped:
+                        return
                 self._sample()
-                self.stop.wait(0.25)
         except Exception as exc:
             self.error = exc
 
@@ -160,7 +201,9 @@ class ThermalMonitor:
             raise self.error
 
     def close(self):
-        self.stop.set()
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
         self._thread.join(timeout=2)
 
 
@@ -269,11 +312,13 @@ def _serve_concurrent(control, channel, args, env, passed, maximum, monitor):
                                     require(len(body) <= MAX_BODY, "invalid concurrent frame size")
                                     if body[:1] == b"R":
                                         decode(body[5:], maximum)
+                                        monitor.set_active(True)
                                     send_frame(parent, body, time.monotonic() + 15, poll)
                             else:
                                 body = recv_frame(parent, time.monotonic() + 15, poll, maximum=4096)
                                 send_frame(channel, body, time.monotonic() + 5, poll)
                                 if body[:1] == b"F":
+                                    monitor.set_active(False)
                                     send_frame(channel, b"S" + _telemetry(), time.monotonic() + 5, poll)
                 finally:
                     control.shutdown(socket.SHUT_WR)
@@ -378,7 +423,7 @@ def serve_production(family, control, binary, model, draft, gpus, maximum, *,
                 try:
                     while True:
                         generated = [] if cache_generated else None
-                        with reply:
+                        with reply, monitor.busy():
                             poll()
                             if family == "nemochonk":
                                 state = NemoChonkProgress(prompt, previous, checkpoint_step, cache_slots,

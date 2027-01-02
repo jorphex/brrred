@@ -272,6 +272,8 @@ class _Hy41Resident:
         tmpdir = None
         finished = False
         req_sent = False
+        if self._monitor is not None:
+            self._monitor.set_active(True)
         try:
             row = request.row
             temp = float(row.get("temperature", 0.0))
@@ -372,6 +374,8 @@ class _Hy41Resident:
                             break
             with self._q_lock:
                 self._queues.pop(rid, None)
+            if self._monitor is not None:
+                self._monitor.set_active(False)
             if tmpdir is not None:
                 tmpdir.cleanup()
 
@@ -388,6 +392,8 @@ class _Hy41Resident:
             tmpdir = None
             finished = False
             req_sent = False
+            if self._monitor is not None:
+                self._monitor.set_active(True)
             try:
                 row = request.row
                 temp = float(row.get("temperature", 0.0))
@@ -489,6 +495,8 @@ class _Hy41Resident:
                             break
                 if tmpdir is not None:
                     tmpdir.cleanup()
+                if self._monitor is not None:
+                    self._monitor.set_active(False)
 
     def close(self):
         with self.lock, self.stdin_lock:
