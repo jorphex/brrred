@@ -18,11 +18,18 @@ All GPU chat models keep weights and a 262,144-token context window resident in 
 
 | Model | GPUs / VRAM | Quantization | `brrred` Prefill | `llama.cpp` Prefill | `brrred` Decode | `llama.cpp` Decode |
 | --- | --- | --- | --- | --- | --- | --- |
-| Mistral NemoChonk 95B A7B | 3 (~63 GiB across 3×32 GiB) | MXFP4 + MTP `blk.40` | 3,890 to 4,082 tok/s live HTTP (3,255 at 245K; 4,757 to 4,912 raw CLI) | 904 to 981 tok/s (625 at 245K) | 160 to 197 tok/s (TP=3 MTP-2; 114 at 245K) | 33 to 35 tok/s (26.6 at 245K, MTP off) |
 | HY4.1 Flash (MXFP4) | 3 (~94 GiB across 3×32 GiB + pinned-host embed + NVMe BF16 Engram) | MXFP4 + MXFP8 + DFly 2.1 + DSA (262K paged pool) | 2,689 to 2,766 tok/s (2K–65K deterministic `kMaxTile=1024`, native `v_cvt_pk_f32_fp8`; chunked prefill `445 ms` max ITL) | 662 to 951 tok/s (IQ4_XS) | 112 to 140 tok/s solo (`137 tok/s` think, `116 tok/s` at 65K; **`173–174 tok/s` 2× / `222–223 tok/s` 4×** batched DFly+target) | 13 to 24 tok/s (IQ4_XS, no drafter) |
+| Qwen3-Embedding-8B | 1 GPU (~9 GiB) or CPU (`--cpu`, AVX2/OpenMP) | Q8_0 | 22 ms short / 2,904 tok/s batch GPU; 324 ms short / 57 tok/s batch CPU (`1.5×`, cosine >= 0.9997) | — | Not applicable | Not applicable |
+
+### Other supported models
+
+Maintained and tested in CI, with no active optimization work planned.
+
+| Model | GPUs / VRAM | Quantization | `brrred` Prefill | `llama.cpp` Prefill | `brrred` Decode | `llama.cpp` Decode |
+| --- | --- | --- | --- | --- | --- | --- |
+| Mistral NemoChonk 95B A7B | 3 (~63 GiB across 3×32 GiB) | MXFP4 + MTP `blk.40` | 3,890 to 4,082 tok/s live HTTP (3,255 at 245K; 4,757 to 4,912 raw CLI) | 904 to 981 tok/s (625 at 245K) | 160 to 197 tok/s (TP=3 MTP-2; 114 at 245K) | 33 to 35 tok/s (26.6 at 245K, MTP off) |
 | Muse Glimmer 1.5 30B | 1 (1×32 GiB; or 2 with TP=2) | INT4 Q4_K + DFlash2 | 1,531 tok/s (1 GPU) / 1,800 to 1,843 tok/s (2× TP=2) | 1,176 to 1,245 tok/s (792 at 245K) | 98 to 143 tok/s (1 GPU) / 191 to 212 tok/s solo TP=2 (252 B=2, 209 B=4) | 52 to 98 tok/s (42 at 245K) |
 | Swift Qwen4 35B A3B | 2 (2×32 GiB + host RAM PLE) | Q8_0 + DFlash2 | 2,864 to 3,472 tok/s | 4,347 tok/s (210K) | 121 to 534 tok/s | 81 to 128 tok/s |
-| Qwen3-Embedding-8B | 1 GPU (~9 GiB) or CPU (`--cpu`, AVX2/OpenMP) | Q8_0 | 22 ms short / 2,904 tok/s batch GPU; 324 ms short / 57 tok/s batch CPU (`1.5×`, cosine >= 0.9997) | — | Not applicable | Not applicable |
 
 Production features across chat models include OpenAI `/v1/chat/completions`, SSE streaming, `reasoning_content`, tool calls (NemoChonk, Glimmer, and HY4.1), `json_schema`, exact `logprobs`/`top_logprobs` and `continue_final_message`, native vision (OpenAI `image_url` on Glimmer TP=2 with `--mmproj` FP16 WMMA ViT and on HY4.1), multi-slot concurrency (`--max-concurrent 1..4` on Glimmer TP=2 and HY4.1), runtime GGUF v3 LoRA (`--lora` on NemoChonk with multi-LoRA stacking and on Glimmer TP=2), RAM LRU prefix cache with per-slot checkpoints (`--cache-ram-gb`), and automatic PP=3 fallback when P2P is unavailable. Embeddings serve OpenAI `/v1/embeddings` (4,096-dim L2-normalized vectors) on GPU or CPU (`--cpu`).
 
