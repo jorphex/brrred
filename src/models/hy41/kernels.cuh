@@ -4022,8 +4022,8 @@ static __global__ void hy41_mla_attn_combine(
     out4[tid] = {acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv};
 }
 
-// WMMA W_UK for prefill (T > 1): q_abs[T, NH, 512] = q_nope[T, NH, 192] @ W_UK[NH, 512, 192]^T
-// Grid: (512/64, ceil(T/16), NH), block: 128 threads (4 waves = 64 latent dims x 16 tokens).
+// WMMA W_UK for verify/DFly/small-T (T > 1): q_abs[T, NH, 512] = q_nope[T, NH, 192] @ W_UK[NH, 512, 192]^T
+// Grid: (512/32, ceil(T/16), NH), block: 64 threads (2 waves = 32 latent dims x 16 tokens -> 160-352 blocks across 64 CUs).
 static __global__ void hy41_mla_absorb_q_wmma(
     const float *__restrict__ q,        // [T, local_NH, 256]
     const uint16_t *__restrict__ w_ukT, // [local_NH, 512, 192] BF16
@@ -4033,7 +4033,7 @@ static __global__ void hy41_mla_absorb_q_wmma(
     const int lane = threadIdx.x & 31;
     const int r = lane & 15;
     const int half = (lane >> 4) * 8;
-    const int c0 = (blockIdx.x * 4 + wave) * 16;
+    const int c0 = (blockIdx.x * 2 + wave) * 16;
     const int t0 = blockIdx.y * 16;
     const int h = blockIdx.z;
     if (h >= local_NH || c0 >= 512 || t0 >= T) return;
@@ -4063,19 +4063,18 @@ static __global__ void hy41_mla_absorb_q_wmma(
     }
 }
 
-// WMMA W_UV + sigmoid(gate) for prefill (T > 1): attn_out[T, NH, 256] = (lat_out[T, NH, 512] @ W_UV[NH, 256, 512]^T) * sig(gate)
-// Grid: (256/64, ceil(T/16), NH), block: 128 threads.
+// WMMA W_UV + sigmoid(gate) for verify/DFly/small-T (T > 1): attn_out[T, NH, 256] = (lat_out[T, NH, 512] @ W_UV[NH, 256, 512]^T) * sig(gate)
+// Grid: (256/16, ceil(T/16), NH), block: 32 threads (1 wave = 16 dims -> 160-352 blocks across 64 CUs, 0 idle CUs!).
 static __global__ void hy41_mla_v_gate_wmma(
     const float *__restrict__ lat_out, // [T, local_NH, 512]
     const uint16_t *__restrict__ w_uv, // [local_NH, 256, 512] BF16
     const float *__restrict__ gate,    // [T, local_NH, 256]
     float *__restrict__ attn_out,      // [T, local_NH, 256]
     int T, int local_NH) {
-    const int wave = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int r = lane & 15;
     const int half = (lane >> 4) * 8;
-    const int d0 = (blockIdx.x * 4 + wave) * 16;
+    const int d0 = blockIdx.x * 16;
     const int t0 = blockIdx.y * 16;
     const int h = blockIdx.z;
     if (h >= local_NH || d0 >= 256 || t0 >= T) return;

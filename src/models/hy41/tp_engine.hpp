@@ -1304,7 +1304,7 @@ public:
             if (T == 1) {
                 hy41_mla_absorb_q_coal<<<dim3(512 / 4, NH, 1), 128, 0, st>>>(rk.q.data(), L.w_ukT.data(), rk.q_abs.data(), NH);
             } else {
-                hy41_mla_absorb_q_wmma<<<dim3(512 / 64, (T + 15) / 16, NH), 128, 0, st>>>(rk.q.data(), L.w_ukT.data(), rk.q_abs.data(), T, NH);
+                hy41_mla_absorb_q_wmma<<<dim3(512 / 32, (T + 15) / 16, NH), 64, 0, st>>>(rk.q.data(), L.w_ukT.data(), rk.q_abs.data(), T, NH);
             }
             if (T == 1) {
                 hy41_mla_attn_fp8_split<<<dim3(16, NH, T), 32, 0, st>>>(
@@ -1329,7 +1329,7 @@ public:
                 hy41_mla_v_gate<<<dim3(256 / 4, NH, 1), 128, 0, st>>>(
                     rk.lat_out.data(), L.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), NH);
             } else {
-                hy41_mla_v_gate_wmma<<<dim3(256 / 64, (T + 15) / 16, NH), 128, 0, st>>>(
+                hy41_mla_v_gate_wmma<<<dim3(256 / 16, (T + 15) / 16, NH), 32, 0, st>>>(
                     rk.lat_out.data(), L.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), T, NH);
             }
             // Direct _Float16 output into p2p_buf[0] (eliminates 42 f32_to_f16 launches + FP32 o_part round-trips!)
@@ -1491,7 +1491,7 @@ public:
             hy41_kv_split_norm_rope_fp8<<<B, 256, 0, st>>>(
                 rk.kva.data(), DL.kv_a_ln.data(), TL.kv_cache.data(), TL.kv_scales.data(),
                 d_pos, TL.cache_cap, false, kRmsEps, rk.d_rope_delta.data(), nullptr, 0, rk.d_mla_base.data(), false, rk.d_blk_tbl.data());
-            hy41_mla_absorb_q_wmma<<<dim3(512 / 64, 1, NH), 128, 0, st>>>(rk.q.data(), DL.w_ukT.data(), rk.q_abs.data(), B, NH);
+            hy41_mla_absorb_q_wmma<<<dim3(512 / 32, 1, NH), 64, 0, st>>>(rk.q.data(), DL.w_ukT.data(), rk.q_abs.data(), B, NH);
             hy41_mla_attn_fp8_split_wmma<<<dim3(16, (NH + 15) / 16, B), 128, 0, st>>>(
                 rk.q_abs.data(), rk.q.data(), TL.kv_cache.data(), TL.kv_scales.data(),
                 rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
@@ -1500,7 +1500,7 @@ public:
             hy41_mla_attn_combine<<<dim3(NH, B), 128, 0, st>>>(
                 rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
                 DL.sinks.data(), rk.lat_out.data(), NH, 16);
-            hy41_mla_v_gate_wmma<<<dim3(256 / 64, 1, NH), 128, 0, st>>>(
+            hy41_mla_v_gate_wmma<<<dim3(256 / 16, 1, NH), 32, 0, st>>>(
                 rk.lat_out.data(), DL.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), B, NH);
             launch_mxfp8_f16(st, rk.attn_out.data(), DL.o_w.data(), DL.o_s.data(), rk.p2p_buf[0].data(), B, kHidden, QD);
 
@@ -1691,7 +1691,7 @@ public:
             hy41_kv_split_norm_rope_fp8<<<B_tot, 256, 0, st>>>(
                 rk.kva.data(), DL.kv_a_ln.data(), TL.kv_cache.data(), TL.kv_scales.data(),
                 d_pos, TL.cache_cap, false, kRmsEps, d_rdelta, nullptr, 0, d_mla_base, true, rk.d_blk_tbl.data());
-            hy41_mla_absorb_q_wmma<<<dim3(512 / 64, 1, NH), 128, 0, st>>>(rk.q.data(), DL.w_ukT.data(), rk.q_abs.data(), B_tot, NH);
+            hy41_mla_absorb_q_wmma<<<dim3(512 / 32, 1, NH), 64, 0, st>>>(rk.q.data(), DL.w_ukT.data(), rk.q_abs.data(), B_tot, NH);
             hy41_mla_attn_fp8_split_wmma<<<dim3(16, (NH + 15) / 16, B_tot), 128, 0, st>>>(
                 rk.q_abs.data(), rk.q.data(), TL.kv_cache.data(), TL.kv_scales.data(),
                 rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
@@ -1701,7 +1701,7 @@ public:
             hy41_mla_attn_combine<<<dim3(NH, B_tot), 128, 0, st>>>(
                 rk.attn_part_acc.data(), rk.attn_part_m.data(), rk.attn_part_l.data(),
                 DL.sinks.data(), rk.lat_out.data(), NH, 16);
-            hy41_mla_v_gate_wmma<<<dim3(256 / 64, 1, NH), 128, 0, st>>>(
+            hy41_mla_v_gate_wmma<<<dim3(256 / 16, 1, NH), 32, 0, st>>>(
                 rk.lat_out.data(), DL.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), B_tot, NH);
             launch_mxfp8_f16(st, rk.attn_out.data(), DL.o_w.data(), DL.o_s.data(), rk.p2p_buf[0].data(), B_tot, kHidden, QD);
 
@@ -3839,7 +3839,7 @@ public:
                     hy41_mla_absorb_q_wmma_t64<<<dim3(512 / 64, (T + 63) / 64, NH), 128, 0, rk.stream>>>(
                         rk.q.data(), L.w_ukT.data(), rk.q_abs.data(), T, NH);
                 } else {
-                    hy41_mla_absorb_q_wmma<<<dim3(512 / 64, (T + 15) / 16, NH), 128, 0, rk.stream>>>(
+                    hy41_mla_absorb_q_wmma<<<dim3(512 / 32, (T + 15) / 16, NH), 64, 0, rk.stream>>>(
                         rk.q.data(), L.w_ukT.data(), rk.q_abs.data(), T, NH);
                 }
                 if (use_dsa) {
@@ -3859,7 +3859,7 @@ public:
                     hy41_mla_v_gate_wmma_t64<<<dim3(256 / 64, (T + 63) / 64, NH), 128, 0, rk.stream>>>(
                         rk.lat_out.data(), L.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), T, NH);
                 } else {
-                    hy41_mla_v_gate_wmma<<<dim3(256 / 64, (T + 15) / 16, NH), 128, 0, rk.stream>>>(
+                    hy41_mla_v_gate_wmma<<<dim3(256 / 16, (T + 15) / 16, NH), 32, 0, rk.stream>>>(
                         rk.lat_out.data(), L.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), T, NH);
                 }
                 if (L.attn_bf16) {
