@@ -163,6 +163,24 @@ static __global__ void hy41_quant_bf16_to_mxfp8(
 // ---------------------------------------------------------------------------
 // RDNA4 BAR Spin-Barrier & peer copy
 // ---------------------------------------------------------------------------
+static __device__ __forceinline__ void hy41_p2p_sync_blk(
+    volatile uint32_t *flags, int rank, const uint32_t *d_base, uint32_t k) {
+    if (flags && threadIdx.x == 0) {
+        const uint32_t target = *d_base + k;
+        uint32_t *af = const_cast<uint32_t *>(flags);
+        if (blockIdx.x == 0 && blockIdx.y == 0) {
+            __threadfence_system();
+            __hip_atomic_store(&af[rank], target, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        while (int32_t(__hip_atomic_load(&af[0], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - target) < 0 ||
+               int32_t(__hip_atomic_load(&af[1], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - target) < 0 ||
+               int32_t(__hip_atomic_load(&af[2], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - target) < 0) {
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    if (flags) __syncthreads();
+}
+
 static __global__ void hy41_p2p_barrier(volatile uint32_t *flags, int rank,
                                         const uint32_t *d_base, uint32_t k) {
     const uint32_t target = *d_base + k;
@@ -623,7 +641,10 @@ static __global__ void hy41_p2p_sum3_f16_rms_hc_post_pre_fused(
     const float *__restrict__ hc_b,
     const uint16_t *__restrict__ nw_next,
     float *__restrict__ cur_norm,
-    float rms_eps, float hc_eps, float hc_mag) {
+    float rms_eps, float hc_eps, float hc_mag,
+    volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     const int t = blockIdx.x, tid = threadIdx.x;
     const size_t base = size_t(t) * 3072;
     __shared__ float s_buf[3072];
@@ -666,7 +687,10 @@ static __global__ void hy41_p2p_sum3_f16_rms_hc_post(
     const uint16_t *__restrict__ nw,
     const float *__restrict__ post,
     float *__restrict__ x,
-    float rms_eps) {
+    float rms_eps,
+    volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     const int t = blockIdx.x, tid = threadIdx.x;
     const size_t base = size_t(t) * 3072;
     const float *p = post + size_t(t) * 4;
@@ -712,7 +736,10 @@ static __global__ void hy41_p2p_sum3_f16_dfly_rms_resid_norm(
     const uint16_t *__restrict__ post_ln,
     float *__restrict__ H,
     float *__restrict__ cur_out,
-    float rms_eps) {
+    float rms_eps,
+    volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     const int t = blockIdx.x, tid = threadIdx.x;
     const size_t base = size_t(t) * 3072;
     float *ht = H + base;
@@ -771,7 +798,10 @@ static __global__ void hy41_p2p_sum3_f16_add_rms_norm(
     const uint16_t *__restrict__ next_ln,
     float *__restrict__ H,
     float *__restrict__ norm_out,
-    float rms_eps) {
+    float rms_eps,
+    volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     const int t = blockIdx.x, tid = threadIdx.x;
     const size_t base = size_t(t) * 3072;
     float *ht = H + base;
@@ -1574,6 +1604,106 @@ static __global__ void hy41_gemv_mxfp8(
     if (lane == 0) {
         if (add_out) Y[n] = OutT(float(Y[n]) + acc);
         else Y[n] = OutT(acc);
+    }
+}
+
+// Fused 2-way or 3-way MXFP8 GEMV sharing input X (q_a + kv_a + optional gate, bit-exact with separate launches!).
+static __global__ void hy41_gemv_mxfp8_qkg(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ W0, const uint8_t *__restrict__ S0, float *__restrict__ Y0, int N0,
+    const uint8_t *__restrict__ W1, const uint8_t *__restrict__ S1, float *__restrict__ Y1, int N1,
+    const uint8_t *__restrict__ W2, const uint8_t *__restrict__ S2, float *__restrict__ Y2, int N2,
+    int K) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b0 = N0 >> 2, b1 = N1 >> 2;
+    const uint8_t *W; const uint8_t *S; float *Y; int n;
+    if (int(blockIdx.x) < b0) {
+        W = W0; S = S0; Y = Y0; n = int(blockIdx.x) * 4 + wave;
+    } else if (int(blockIdx.x) < b0 + b1) {
+        W = W1; S = S1; Y = Y1; n = (int(blockIdx.x) - b0) * 4 + wave;
+    } else {
+        W = W2; S = S2; Y = Y2; n = (int(blockIdx.x) - b0 - b1) * 4 + wave;
+        if (n >= N2) return;
+    }
+    const int nblk = K >> 5;
+    const uint4 *w16 = reinterpret_cast<const uint4 *>(W + size_t(n) * K);
+    const uint8_t *sr = S + size_t(n) * nblk;
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    float acc = 0.0f;
+    for (int b = lane; b < nblk; b += 32) {
+        const float sc = e8m0_to_f32(sr[b]);
+        const uint4 wa = w16[2 * b];
+        const uint4 wb = w16[2 * b + 1];
+        const int xb = b << 3;
+        float s = dot_fp8_u32_f4(wa.x, x4[xb + 0])
+                + dot_fp8_u32_f4(wa.y, x4[xb + 1])
+                + dot_fp8_u32_f4(wa.z, x4[xb + 2])
+                + dot_fp8_u32_f4(wa.w, x4[xb + 3])
+                + dot_fp8_u32_f4(wb.x, x4[xb + 4])
+                + dot_fp8_u32_f4(wb.y, x4[xb + 5])
+                + dot_fp8_u32_f4(wb.z, x4[xb + 6])
+                + dot_fp8_u32_f4(wb.w, x4[xb + 7]);
+        acc = fmaf(sc, s, acc);
+    }
+    for (int off = 16; off; off >>= 1) acc += __shfl_xor(acc, off, 32);
+    if (lane == 0) Y[n] = acc;
+}
+
+template <int M>
+static __global__ void hy41_gemv_mxfp8_qkg_m(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ W0, const uint8_t *__restrict__ S0, float *__restrict__ Y0, int N0,
+    const uint8_t *__restrict__ W1, const uint8_t *__restrict__ S1, float *__restrict__ Y1, int N1,
+    const uint8_t *__restrict__ W2, const uint8_t *__restrict__ S2, float *__restrict__ Y2, int N2,
+    int K) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b0 = N0 >> 2, b1 = N1 >> 2;
+    const uint8_t *W; const uint8_t *S; float *Y; int N; int n;
+    if (int(blockIdx.x) < b0) {
+        W = W0; S = S0; Y = Y0; N = N0; n = int(blockIdx.x) * 4 + wave;
+    } else if (int(blockIdx.x) < b0 + b1) {
+        W = W1; S = S1; Y = Y1; N = N1; n = (int(blockIdx.x) - b0) * 4 + wave;
+    } else {
+        W = W2; S = S2; Y = Y2; N = N2; n = (int(blockIdx.x) - b0 - b1) * 4 + wave;
+        if (n >= N2) return;
+    }
+    const int nblk = K >> 5;
+    const int k4 = K >> 2;
+    const uint4 *w16 = reinterpret_cast<const uint4 *>(W + size_t(n) * K);
+    const uint8_t *sr = S + size_t(n) * nblk;
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+    for (int b = lane; b < nblk; b += 32) {
+        const float sc = e8m0_to_f32(sr[b]);
+        const uint4 wa = w16[2 * b];
+        const uint4 wb = w16[2 * b + 1];
+        const uint32_t words[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+        const int xb = b << 3;
+        float s[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) s[m] = 0.0f;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t w = words[g];
+            const Float2 lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, 0);
+            const Float2 hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, 1);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float4 xv = x4[size_t(m) * k4 + xb + g];
+                s[m] = fmaf(lo[0], xv.x, fmaf(lo[1], xv.y, fmaf(hi[0], xv.z, fmaf(hi[1], xv.w, s[m]))));
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) acc[m] = fmaf(sc, s[m], acc[m]);
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        for (int off = 16; off; off >>= 1) acc[m] += __shfl_xor(acc[m], off, 32);
+        if (lane == 0) Y[size_t(m) * N + n] = acc[m];
     }
 }
 
@@ -4867,7 +4997,10 @@ static __global__ void hy41_p2p_sum3_unpack2_f16(
     const _Float16 *__restrict__ b,
     const _Float16 *__restrict__ c,
     float *__restrict__ d0, int n0,
-    float *__restrict__ d1, int n1) {
+    float *__restrict__ d1, int n1,
+    volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     const int i = blockIdx.x * 256 + threadIdx.x;
     const int n0_8 = n0 >> 3, n1_8 = n1 >> 3;
     if (i < n0_8 + n1_8) {
@@ -5369,7 +5502,10 @@ static __global__ void hy41_dfly_sum3_scale_lc_conf(
     const uint16_t *__restrict__ cw,
     const uint16_t *__restrict__ cb,
     float *__restrict__ out_conf,
-    int slot) {
+    int slot,
+    volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     const int tid = threadIdx.x; // 256 threads
     const float sc = bf16_to_f32(slot_scale[slot]);
     float v_lc = 0.0f;
@@ -5396,7 +5532,10 @@ static __global__ void hy41_dfly_argmax3_write(
     const float *__restrict__ v0, const int32_t *__restrict__ i0,
     const float *__restrict__ v1, const int32_t *__restrict__ i1,
     const float *__restrict__ v2, const int32_t *__restrict__ i2,
-    int32_t *__restrict__ out_tok) {
+    int32_t *__restrict__ out_tok,
+    volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     float bv = *v0; int32_t bi = *i0;
     float c1 = *v1; int32_t j1 = *i1;
     float c2 = *v2; int32_t j2 = *i2;
@@ -5623,7 +5762,10 @@ static __global__ void hy41_dfly_sum3_scale_lc_conf_batch(
     float *__restrict__ out_conf,
     const int32_t *__restrict__ slot_off,
     const int32_t *__restrict__ slot_k,
-    int M, int j) {
+    int M, int j,
+    volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     const int s = blockIdx.x;
     if (s >= M) return;
     const int tid = threadIdx.x; // 256 threads
@@ -5754,7 +5896,10 @@ static __global__ void hy41_dfly_argmax3_write_batch(
     const int32_t *__restrict__ slot_off,
     const int32_t *__restrict__ slot_k,
     int M, int j,
-    int32_t *__restrict__ out_chain) {
+    int32_t *__restrict__ out_chain,
+    volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     const int m = threadIdx.x;
     if (m >= M || j >= slot_k[m]) return;
     float bv = v0[m]; int32_t bi = i0[m];

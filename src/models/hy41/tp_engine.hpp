@@ -1100,6 +1100,22 @@ public:
         else             hy41_gemv_mxfp8_m<8, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
     }
 
+    static void launch_mxfp8_qkg(hipStream_t st, const float *X,
+                                 const uint8_t *W0, const uint8_t *S0, float *Y0, int N0,
+                                 const uint8_t *W1, const uint8_t *S1, float *Y1, int N1,
+                                 const uint8_t *W2, const uint8_t *S2, float *Y2, int N2,
+                                 int M, int K) {
+        const int blks = (N0 + N1 + N2 + 3) / 4;
+        if (M == 1)      hy41_gemv_mxfp8_qkg<<<blks, 128, 0, st>>>(X, W0, S0, Y0, N0, W1, S1, Y1, N1, W2, S2, Y2, N2, K);
+        else if (M == 2) hy41_gemv_mxfp8_qkg_m<2><<<blks, 128, 0, st>>>(X, W0, S0, Y0, N0, W1, S1, Y1, N1, W2, S2, Y2, N2, K);
+        else if (M == 3) hy41_gemv_mxfp8_qkg_m<3><<<blks, 128, 0, st>>>(X, W0, S0, Y0, N0, W1, S1, Y1, N1, W2, S2, Y2, N2, K);
+        else if (M == 4) hy41_gemv_mxfp8_qkg_m<4><<<blks, 128, 0, st>>>(X, W0, S0, Y0, N0, W1, S1, Y1, N1, W2, S2, Y2, N2, K);
+        else if (M == 5) hy41_gemv_mxfp8_qkg_m<5><<<blks, 128, 0, st>>>(X, W0, S0, Y0, N0, W1, S1, Y1, N1, W2, S2, Y2, N2, K);
+        else if (M == 6) hy41_gemv_mxfp8_qkg_m<6><<<blks, 128, 0, st>>>(X, W0, S0, Y0, N0, W1, S1, Y1, N1, W2, S2, Y2, N2, K);
+        else if (M == 7) hy41_gemv_mxfp8_qkg_m<7><<<blks, 128, 0, st>>>(X, W0, S0, Y0, N0, W1, S1, Y1, N1, W2, S2, Y2, N2, K);
+        else             hy41_gemv_mxfp8_qkg_m<8><<<blks, 128, 0, st>>>(X, W0, S0, Y0, N0, W1, S1, Y1, N1, W2, S2, Y2, N2, K);
+    }
+
     static void launch_mxfp8(hipStream_t st, const float *X, const uint8_t *W, const uint8_t *S,
                              float *Y, int M, int N, int K, bool add_out, int K_stride = 0) {
         if (K == 512 && M <= 8) {
@@ -1204,17 +1220,23 @@ public:
                     rk.pre.data(), rk.post.data(), kRmsEps, kHcEps, kHcMag);
                 hy41_hc_pre_apply<<<T, 256, 0, st>>>(rk.x.data(), rk.pre.data(), L.in_ln.data(), rk.cur.data(), kRmsEps);
             }
-            launch_mxfp8(st, rk.cur.data(), L.q_a_w.data(), L.q_a_s.data(), rk.qa.data(), T, 1024, kHidden, false);
-            hy41_rms_norm_bf16<<<T, 256, 0, st>>>(rk.qa.data(), L.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
             if (L.attn_bf16) {
+                launch_mxfp8_qkg(st, rk.cur.data(),
+                                 L.q_a_w.data(), L.q_a_s.data(), rk.qa.data(), 1024,
+                                 L.kv_a_w.data(), L.kv_a_s.data(), rk.kva.data(), 576,
+                                 nullptr, nullptr, nullptr, 0, T, kHidden);
+                hy41_rms_norm_bf16<<<T, 256, 0, st>>>(rk.qa.data(), L.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
                 launch_bf16(st, rk.qr.data(), L.q_b_bf16.data(), nullptr, rk.q.data(), T, QD, 1024, false);
                 launch_bf16(st, rk.cur.data(), L.gate_bf16.data(), nullptr, rk.attn_gate.data(), T, QD, kHidden, false);
             } else {
+                launch_mxfp8_qkg(st, rk.cur.data(),
+                                 L.q_a_w.data(), L.q_a_s.data(), rk.qa.data(), 1024,
+                                 L.kv_a_w.data(), L.kv_a_s.data(), rk.kva.data(), 576,
+                                 L.gate_w.data(), L.gate_s.data(), rk.attn_gate.data(), QD, T, kHidden);
+                hy41_rms_norm_bf16<<<T, 256, 0, st>>>(rk.qa.data(), L.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
                 launch_mxfp8(st, rk.qr.data(), L.q_b_w.data(), L.q_b_s.data(), rk.q.data(), T, QD, 1024, false);
-                launch_mxfp8(st, rk.cur.data(), L.gate_w.data(), L.gate_s.data(), rk.attn_gate.data(), T, QD, kHidden, false);
             }
             hy41_q_rope_dpos<<<dim3(T, NH), 32, 0, st>>>(rk.q.data(), NH, pos_p, L.is_swa, rdelta_p, nullptr, 0, batched);
-            launch_mxfp8(st, rk.cur.data(), L.kv_a_w.data(), L.kv_a_s.data(), rk.kva.data(), T, 576, kHidden, false);
             const int32_t *d_kv_base = L.is_swa ? swa_p : mla_p;
             const int32_t *blk_p = L.is_swa ? nullptr : rk.d_blk_tbl.data();
             hy41_kv_split_norm_rope_fp8<<<T, 256, 0, st>>>(
@@ -1293,18 +1315,19 @@ public:
                 launch_mxfp8_f16(st, rk.attn_out.data(), L.o_w.data(), L.o_s.data(), rk.p2p_buf[0].data(), T, kHidden, QD);
             }
 
-            // Attention P2P All-Reduce via p2p_buf[0] (for T >= 2: fused sum3 + rms + hc_post + next MLP hc_pre_fused!)
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, bar_p, ++k);
+            // Attention P2P All-Reduce via p2p_buf[0] (P2P barrier folded directly into consumer kernel!)
             if (T >= 2) {
                 hy41_p2p_sum3_f16_rms_hc_post_pre_fused<<<T, 256, 0, st>>>(
                     ranks_[0].p2p_buf[0].data(), ranks_[1].p2p_buf[0].data(), ranks_[2].p2p_buf[0].data(),
                     L.post_proj_ln.data(), rk.post.data(), rk.x.data(),
                     L.hc_mlp_fn.data(), L.hc_mlp_sc.data(), L.hc_mlp_b.data(),
-                    L.post_attn_ln.data(), rk.cur.data(), kRmsEps, kHcEps, kHcMag);
+                    L.post_attn_ln.data(), rk.cur.data(), kRmsEps, kHcEps, kHcMag,
+                    p2p_flags_, r, bar_p, ++k);
             } else {
                 hy41_p2p_sum3_f16_rms_hc_post<<<T, 256, 0, st>>>(
                     ranks_[0].p2p_buf[0].data(), ranks_[1].p2p_buf[0].data(), ranks_[2].p2p_buf[0].data(),
-                    L.post_proj_ln.data(), rk.post.data(), rk.x.data(), kRmsEps);
+                    L.post_proj_ln.data(), rk.post.data(), rk.x.data(), kRmsEps,
+                    p2p_flags_, r, bar_p, ++k);
                 hy41_hc_pre_mix<<<dim3(8, T), 256, 0, st>>>(
                     rk.x.data(), L.hc_mlp_fn.data(), L.hc_mlp_sc.data(), L.hc_mlp_b.data(),
                     rk.pre.data(), rk.post.data(), kRmsEps, kHcEps, kHcMag);
@@ -1314,10 +1337,10 @@ public:
             if (il == 0) {
                 launch_bf16_swiglu(st, rk.cur.data(), L.d_gate_w.data(), L.d_up_w.data(), rk.mlp_g.data(), T, 4608, kHidden);
                 launch_bf16_f16(st, rk.mlp_g.data(), L.d_down_w.data(), nullptr, rk.p2p_buf[1].data(), T, kHidden, 4608);
-                hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, bar_p, ++k);
                 hy41_p2p_sum3_f16_rms_hc_post<<<T, 256, 0, st>>>(
                     ranks_[0].p2p_buf[1].data(), ranks_[1].p2p_buf[1].data(), ranks_[2].p2p_buf[1].data(),
-                    L.post_fc2_ln.data(), rk.post.data(), rk.x.data(), kRmsEps);
+                    L.post_fc2_ln.data(), rk.post.data(), rk.x.data(), kRmsEps,
+                    p2p_flags_, r, bar_p, ++k);
                 hc_pre_done = false;
             } else {
                 launch_bf16(st, rk.cur.data(), L.router_w.data(), nullptr, rk.r_logits.data(), T, 512, kHidden, false);
@@ -1357,10 +1380,10 @@ public:
                                  L.sh_down_w.data() + size_t(r) * 512, L.sh_down_s.data() + size_t(r) * 16,
                                  rk.p2p_buf[1].data() + size_t(T) * 1536, T, kHidden, 512, 1536);
 
-                hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, bar_p, ++k);
                 hy41_p2p_sum3_unpack2_f16<<<(((T * 4608) >> 3) + 255) / 256, 256, 0, st>>>(
                     ranks_[0].p2p_buf[1].data(), ranks_[1].p2p_buf[1].data(), ranks_[2].p2p_buf[1].data(),
-                    rk.zout_sum.data(), T * 1536, rk.sub.data(), T * kHidden);
+                    rk.zout_sum.data(), T * 1536, rk.sub.data(), T * kHidden,
+                    p2p_flags_, r, bar_p, ++k);
                 launch_mxfp8(st, rk.zout_sum.data(), L.r_up_w.data(), L.r_up_s.data(), rk.sub.data(), T, kHidden, 1536, true);
                 bool next_engram = (il + 1 >= kLayers);
                 if (!next_engram) {
@@ -1457,21 +1480,21 @@ public:
                 rk.lat_out.data(), DL.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), B, NH);
             launch_mxfp8_f16(st, rk.attn_out.data(), DL.o_w.data(), DL.o_s.data(), rk.p2p_buf[0].data(), B, kHidden, QD);
 
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             hy41_p2p_sum3_f16_dfly_rms_resid_norm<<<B, 256, 0, st>>>(
                 ranks_[0].p2p_buf[0].data(), ranks_[1].p2p_buf[0].data(), ranks_[2].p2p_buf[0].data(),
-                DL.post_proj_ln.data(), DL.post_attn_ln.data(), rk.dfly_H.data(), rk.cur.data(), kRmsEps);
+                DL.post_proj_ln.data(), DL.post_attn_ln.data(), rk.dfly_H.data(), rk.cur.data(), kRmsEps,
+                p2p_flags_, r, d_bar, ++k);
 
             // Dense SwiGLU MLP (3072 intermediate/GPU = 9216/3)
             launch_mxfp8_swiglu(st, rk.cur.data(), DL.mlp_g_w.data(), DL.mlp_g_s.data(), DL.mlp_u_w.data(), DL.mlp_u_s.data(), rk.mlp_g.data(), B, 3072, kHidden);
             launch_mxfp8_f16(st, rk.mlp_g.data(), DL.mlp_d_w.data(), DL.mlp_d_s.data(), rk.p2p_buf[1].data(), B, kHidden, 3072);
 
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             const uint16_t *next_ln = (d + 1 < kDflyLayers) ? rk.dfly_layers[d + 1].in_ln.data() : rk.dfly_final_norm.data();
             float *norm_dst = (d + 1 < kDflyLayers) ? rk.cur.data() : rk.dfly_Hf.data();
             hy41_p2p_sum3_f16_add_rms_norm<<<B, 256, 0, st>>>(
                 ranks_[0].p2p_buf[1].data(), ranks_[1].p2p_buf[1].data(), ranks_[2].p2p_buf[1].data(),
-                next_ln, rk.dfly_H.data(), norm_dst, kRmsEps);
+                next_ln, rk.dfly_H.data(), norm_dst, kRmsEps,
+                p2p_flags_, r, d_bar, ++k);
         }
 
         // 3. Sharded DFly MXFP8 lm_head for all B=7 rows (final_norm fused into layer 4 post-AR)!
@@ -1489,26 +1512,26 @@ public:
                 rk.dfly_hcin.data(), rk.dfly_lc_g_p.data(), rk.dfly_lc_g_s.data(),
                 rk.dfly_lc_u_p.data(), rk.dfly_lc_u_s.data(), rk.dfly_g.data(), kHidden / 3, 2 * kHidden);
             hy41_gemv_mxfp4<<<128 / 4, 128, 0, st>>>(rk.dfly_g.data(), rk.dfly_lc_d_p.data(), rk.dfly_lc_d_s.data(), rk.dfly_lc_part.data(), 128, kHidden / 3, false);
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             hy41_dfly_sum3_scale_lc_conf<<<1, 256, 0, st>>>(
                 ranks_[0].dfly_lc_part.data(), ranks_[1].dfly_lc_part.data(), ranks_[2].dfly_lc_part.data(),
                 rk.dfly_lc.data(), rk.dfly_lc_slot_sc.data(),
                 rk.dfly_Hf.data() + size_t(j) * kHidden,
                 (r == 0) ? rk.dfly_conf_w.data() : nullptr,
                 (r == 0) ? rk.dfly_conf_b.data() : nullptr,
-                (r == 0) ? rk.dfly_conf.data() : nullptr, j);
+                (r == 0) ? rk.dfly_conf.data() : nullptr, j,
+                p2p_flags_, r, d_bar, ++k);
             float *blk_v = rk.dfly_slot_logits.data();
             int32_t *blk_i = reinterpret_cast<int32_t *>(rk.dfly_slot_logits.data() + 2048);
             hy41_gemv_mxfp4_k128_add_argmax<<<lc_blks, 128, 0, st>>>(
                 rk.dfly_lc.data(), rk.dfly_lc_o_p.data(), rk.dfly_lc_o_s.data(),
                 rk.dfly_base_logits.data() + size_t(j) * kVocabCount[r], kVocabCount[r], kVocabBegin[r], blk_v, blk_i);
             hy41_argmax_pairs<<<1, 256, 0, st>>>(blk_v, blk_i, lc_blks, rk.dfly_arg_val.data(), rk.dfly_arg_idx.data());
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             hy41_dfly_argmax3_write<<<1, 1, 0, st>>>(
                 ranks_[0].dfly_arg_val.data(), ranks_[0].dfly_arg_idx.data(),
                 ranks_[1].dfly_arg_val.data(), ranks_[1].dfly_arg_idx.data(),
                 ranks_[2].dfly_arg_val.data(), ranks_[2].dfly_arg_idx.data(),
-                rk.dfly_chain.data() + j + 1);
+                rk.dfly_chain.data() + j + 1,
+                p2p_flags_, r, d_bar, ++k);
         }
         return k;
     }
@@ -1658,20 +1681,20 @@ public:
                 rk.lat_out.data(), DL.w_uv.data(), rk.attn_gate.data(), rk.attn_out.data(), B_tot, NH);
             launch_mxfp8_f16(st, rk.attn_out.data(), DL.o_w.data(), DL.o_s.data(), rk.p2p_buf[0].data(), B_tot, kHidden, QD);
 
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             hy41_p2p_sum3_f16_dfly_rms_resid_norm<<<B_tot, 256, 0, st>>>(
                 ranks_[0].p2p_buf[0].data(), ranks_[1].p2p_buf[0].data(), ranks_[2].p2p_buf[0].data(),
-                DL.post_proj_ln.data(), DL.post_attn_ln.data(), rk.dfly_H.data(), rk.cur.data(), kRmsEps);
+                DL.post_proj_ln.data(), DL.post_attn_ln.data(), rk.dfly_H.data(), rk.cur.data(), kRmsEps,
+                p2p_flags_, r, d_bar, ++k);
 
             launch_mxfp8_swiglu(st, rk.cur.data(), DL.mlp_g_w.data(), DL.mlp_g_s.data(), DL.mlp_u_w.data(), DL.mlp_u_s.data(), rk.mlp_g.data(), B_tot, 3072, kHidden);
             launch_mxfp8_f16(st, rk.mlp_g.data(), DL.mlp_d_w.data(), DL.mlp_d_s.data(), rk.p2p_buf[1].data(), B_tot, kHidden, 3072);
 
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             const uint16_t *next_ln = (d + 1 < kDflyLayers) ? rk.dfly_layers[d + 1].in_ln.data() : rk.dfly_final_norm.data();
             float *norm_dst = (d + 1 < kDflyLayers) ? rk.cur.data() : rk.dfly_Hf.data();
             hy41_p2p_sum3_f16_add_rms_norm<<<B_tot, 256, 0, st>>>(
                 ranks_[0].p2p_buf[1].data(), ranks_[1].p2p_buf[1].data(), ranks_[2].p2p_buf[1].data(),
-                next_ln, rk.dfly_H.data(), norm_dst, kRmsEps);
+                next_ln, rk.dfly_H.data(), norm_dst, kRmsEps,
+                p2p_flags_, r, d_bar, ++k);
         }
 
         // 3. Sharded DFly MXFP8 lm_head for all B_tot rows
@@ -1709,14 +1732,14 @@ public:
                 hy41_gemv_mxfp4_m<4><<<128 / 4, 128, 0, st>>>(
                     rk.dfly_g.data(), rk.dfly_lc_d_p.data(), rk.dfly_lc_d_s.data(), rk.dfly_lc_part.data(), 128, kHidden / 3);
             }
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             hy41_dfly_sum3_scale_lc_conf_batch<<<M, 256, 0, st>>>(
                 ranks_[0].dfly_lc_part.data(), ranks_[1].dfly_lc_part.data(), ranks_[2].dfly_lc_part.data(),
                 rk.dfly_lc.data(), rk.dfly_lc_slot_sc.data(), rk.dfly_Hf.data(),
                 (r == 0) ? rk.dfly_conf_w.data() : nullptr,
                 (r == 0) ? rk.dfly_conf_b.data() : nullptr,
                 (r == 0) ? rk.dfly_conf.data() : nullptr,
-                d_slot_off, d_slot_k, M, j);
+                d_slot_off, d_slot_k, M, j,
+                p2p_flags_, r, d_bar, ++k);
             if (M == 1) {
                 hy41_gemv_mxfp4_k128_add_argmax_m<1><<<lc_blks, 128, 0, st>>>(
                     rk.dfly_lc.data(), rk.dfly_lc_o_p.data(), rk.dfly_lc_o_s.data(),
@@ -1735,12 +1758,12 @@ public:
                     rk.dfly_base_logits.data(), d_slot_off, d_slot_k, j, kVocabCount[r], kVocabBegin[r], rk.dfly_slot_logits.data());
             }
             hy41_argmax_pairs_batch<<<M, 256, 0, st>>>(rk.dfly_slot_logits.data(), lc_blks, rk.dfly_arg_val.data(), rk.dfly_arg_idx.data());
-            hy41_p2p_barrier<<<1, 1, 0, st>>>(p2p_flags_, r, d_bar, ++k);
             hy41_dfly_argmax3_write_batch<<<1, 32, 0, st>>>(
                 ranks_[0].dfly_arg_val.data(), ranks_[0].dfly_arg_idx.data(),
                 ranks_[1].dfly_arg_val.data(), ranks_[1].dfly_arg_idx.data(),
                 ranks_[2].dfly_arg_val.data(), ranks_[2].dfly_arg_idx.data(),
-                d_slot_off, d_slot_k, M, j, rk.dfly_chain.data());
+                d_slot_off, d_slot_k, M, j, rk.dfly_chain.data(),
+                p2p_flags_, r, d_bar, ++k);
         }
         return k;
     }
