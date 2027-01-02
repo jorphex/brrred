@@ -1979,10 +1979,10 @@ static __global__ void hy41_gemm_mxfp8_wmma_swiglu(
     }
 }
 
-// LDS-coalesced RDNA4 WMMA MXFP8 GEMM: 128 output rows x 64 tokens per block, K_tile=32 (13.5 KB LDS, 2x X reuse!).
-// When EmitQ8=true (o_proj, N multiple of 128), quantizes each 32-col wave block directly to Q8_0 (0 HBM round-trip).
+// LDS-coalesced RDNA4 WMMA MXFP8 GEMM: 128 output rows x 64 tokens per block, K_tile=32 (15.0 KB LDS, 2x X reuse!).
+// OutMode: 0 = F32 Y, 1 = fused Q8_0 (o_proj, N%128==0), 2 = fused F16 into Y (r_down -> MoE grouped, N%128==0).
 // Grid: (ceil(N/128), ceil(M/64)), block: 128 threads (4 waves x 2 N-tiles x 4 M-tiles).
-template <bool EmitQ8 = false>
+template <int OutMode = 0>
 static __global__ void hy41_gemm_mxfp8_wmma(
     const float *__restrict__ X,
     const uint8_t *__restrict__ W,
@@ -2072,7 +2072,7 @@ static __global__ void hy41_gemm_mxfp8_wmma(
     const int n1 = n0 + 16;
     const Float8 as[4] = {a0, a1, a2, a3};
     const Float8 bs[4] = {b0, b1, b2, b3};
-    if constexpr (EmitQ8) {
+    if constexpr (OutMode == 1) {
         auto pack_q8 = [](const Float8 &v, float sc) -> uint2 {
             const uint32_t q0 = uint8_t(static_cast<int8_t>(__float2int_rn(v[0] / sc)));
             const uint32_t q1 = uint8_t(static_cast<int8_t>(__float2int_rn(v[1] / sc)));
@@ -2101,6 +2101,20 @@ static __global__ void hy41_gemm_mxfp8_wmma(
                 *reinterpret_cast<uint2 *>(dst_q + size_t(gm) * N + n0 + half) = q0;
                 *reinterpret_cast<uint2 *>(dst_q + size_t(gm) * N + n1 + half) = q1;
                 if (half == 0) dst_sc[size_t(gm) * n_blks + blk_col] = _Float16(sc);
+            }
+        }
+        return;
+    }
+    if constexpr (OutMode == 2) {
+        _Float16 *Yf = reinterpret_cast<_Float16 *>(Y);
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int gm = bm + t * 16 + r;
+            if (gm < M) {
+                Half8 h0 = __builtin_convertvector(as[t], Half8);
+                Half8 h1 = __builtin_convertvector(bs[t], Half8);
+                __builtin_memcpy(Yf + size_t(gm) * N + n0 + half, &h0, 16);
+                __builtin_memcpy(Yf + size_t(gm) * N + n1 + half, &h1, 16);
             }
         }
         return;
@@ -4214,6 +4228,7 @@ static __global__ void hy41_moe_group_local(
 // 64x64 K_tile=64 Bank-Conflict-Free (18KB LDS) RDNA4 WMMA Grouped-Expert MXFP4 gate_up + clamped SwiGLU -> FP16 h_mid!
 // Flat 64-tok work-tile grid-stride: splits hot experts across CUs, skips empty experts!
 // Grid: (1536/64, 256), block: 128 threads.
+template <bool ZIsF16 = false>
 static __global__ void hy41_moe_mxfp4_gate_up_grouped(
     const float *__restrict__ z,
     const int32_t *__restrict__ e_off,
@@ -4268,9 +4283,14 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
                 const int zr = z_r0 + p * 16;
                 Half8 zh{};
                 if (tok_r[p] >= 0) {
-                    Float8 zf;
-                    __builtin_memcpy(&zf, z + size_t(tok_r[p]) * 1536 + k0 + z_col, sizeof(Float8));
-                    zh = __builtin_convertvector(zf, Half8);
+                    if constexpr (ZIsF16) {
+                        const _Float16 *zf16 = reinterpret_cast<const _Float16 *>(z);
+                        __builtin_memcpy(&zh, zf16 + size_t(tok_r[p]) * 1536 + k0 + z_col, 16);
+                    } else {
+                        Float8 zf;
+                        __builtin_memcpy(&zf, z + size_t(tok_r[p]) * 1536 + k0 + z_col, sizeof(Float8));
+                        zh = __builtin_convertvector(zf, Half8);
+                    }
                 }
                 __builtin_memcpy(&sZ[zr][z_col], &zh, 16);
             }

@@ -3820,7 +3820,7 @@ public:
                     hy41_f32_to_q8<<<(((T * kHidden) >> 5) + 7) / 8, 256, 0, rk.stream>>>(
                         rk.o_part.data(), rk.p2p_q8[0].data(), rk.p2p_sc[0].data(), T * kHidden);
                 } else if (T > 16) {
-                    hy41_gemm_mxfp8_wmma<true><<<dim3(kHidden / 128, (T + 63) / 64), 128, 0, rk.stream>>>(
+                    hy41_gemm_mxfp8_wmma<1><<<dim3(kHidden / 128, (T + 63) / 64), 128, 0, rk.stream>>>(
                         rk.attn_out.data(), L.o_w.data(), L.o_s.data(), nullptr, T, kHidden, QD, false,
                         rk.p2p_q8[0].data(), rk.p2p_sc[0].data());
                 } else {
@@ -3895,13 +3895,24 @@ public:
                     }
                     launch_bf16(rk.stream, rk.cur.data(), L.router_w.data(), nullptr, rk.r_logits.data(), T, 512, kHidden, false);
                     hy41_moe_router<<<T, 32, 0, rk.stream>>>(rk.r_logits.data(), L.router_b.data(), rk.top_idx.data(), rk.top_w.data(), kRoutedScale);
-                    launch_mxfp8(rk.stream, rk.cur.data(), L.r_down_w.data(), L.r_down_s.data(), rk.z.data(), T, 1536, kHidden, false);
+                    if (T > 16) {
+                        hy41_gemm_mxfp8_wmma<2><<<dim3(1536 / 128, (T + 63) / 64), 128, 0, rk.stream>>>(
+                            rk.cur.data(), L.r_down_w.data(), L.r_down_s.data(), rk.z.data(), T, 1536, kHidden, false);
+                    } else {
+                        launch_mxfp8(rk.stream, rk.cur.data(), L.r_down_w.data(), L.r_down_s.data(), rk.z.data(), T, 1536, kHidden, false);
+                    }
                     hy41_moe_group_local<<<1, 256, 0, rk.stream>>>(
                         rk.top_idx.data(), T, kExpBegin[r], kExpEnd[r],
                         rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(), true);
-                    hy41_moe_mxfp4_gate_up_grouped<<<dim3(1536 / 64, 256), 128, 0, rk.stream>>>(
-                        rk.z.data(), rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(),
-                        L.exp_gu_p.data(), L.exp_gu_s.data(), rk.h_mid.data(), kSwigluLimit);
+                    if (T > 16) {
+                        hy41_moe_mxfp4_gate_up_grouped<true><<<dim3(1536 / 64, 256), 128, 0, rk.stream>>>(
+                            rk.z.data(), rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(),
+                            L.exp_gu_p.data(), L.exp_gu_s.data(), rk.h_mid.data(), kSwigluLimit);
+                    } else {
+                        hy41_moe_mxfp4_gate_up_grouped<false><<<dim3(1536 / 64, 256), 128, 0, rk.stream>>>(
+                            rk.z.data(), rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(),
+                            L.exp_gu_p.data(), L.exp_gu_s.data(), rk.h_mid.data(), kSwigluLimit);
+                    }
                     hy41_moe_mxfp4_down_grouped<<<dim3(1536 / 64, 256), 128, 0, rk.stream>>>(
                         rk.h_mid.data(), rk.top_w.data(), rk.e_off.data(), rk.e_tok.data(), rk.e_active_ids.data(), rk.e_num_active.data(),
                         L.exp_dn_p.data(), L.exp_dn_s.data(), rk.mlp_g.data());
