@@ -49,7 +49,7 @@ Each line starts with a PCI address such as `0000:01:00.0`.
 
 When you omit `--supervisor`, `src.serve` runs in 262,144-token production mode with `src/supervisor.py`.
 It automatically resolves `--binary` from `build-prod/` and discovers AMD GPUs from `/sys/bus/pci/devices`.
-The supervisor checks GPU temperatures every 250 ms, aborts the worker at 108 C, and allows other workloads to share the same GPU.
+The supervisor checks GPU temperatures adaptively (0.5 s at `>= 90 C`, 1 s while active, 5 s / 30 s at idle), aborts the worker at 108 C, and allows other workloads to share the same GPU.
 
 ### Serve HY4.1 Flash on three GPUs
 

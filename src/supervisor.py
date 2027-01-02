@@ -110,13 +110,14 @@ def rocm_env(bdfs, visible):
 
 
 class ThermalMonitor:
-    """Adaptive non-blocking sysfs thermal & VRAM monitor (250 ms active/hot, 2 s warm, 10 s cool idle)."""
+    """Adaptive non-blocking sysfs thermal & VRAM monitor (0.5 s >=90 C, 1 s active, 5 s warm, 30 s cool idle)."""
 
-    ACTIVE_POLL_S = 0.25
-    WARM_POLL_S = 2.0
-    IDLE_POLL_S = 10.0
-    HOT_C = 75.0
-    WARM_C = 55.0
+    HOT_POLL_S = 0.5
+    ACTIVE_POLL_S = 1.0
+    WARM_POLL_S = 5.0
+    IDLE_POLL_S = 30.0
+    HOT_C = 90.0
+    WARM_C = 60.0
 
     def __init__(self, cards):
         self.cards = cards
@@ -136,7 +137,9 @@ class ThermalMonitor:
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def poll_interval(self) -> float:
-        if self._active > 0 or self.temp_c >= self.HOT_C:
+        if self.temp_c >= self.HOT_C:
+            return self.HOT_POLL_S
+        if self._active > 0:
             return self.ACTIVE_POLL_S
         if self.temp_c >= self.WARM_C:
             return self.WARM_POLL_S

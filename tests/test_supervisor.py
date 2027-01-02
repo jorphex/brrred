@@ -47,9 +47,11 @@ class PortableSupervisorTest(unittest.TestCase):
             mon._sample()
             self.assertEqual(mon.poll_interval(), supervisor.ThermalMonitor.IDLE_POLL_S)
 
-            (hw / "temp2_input").write_text("80000\n")
+            (hw / "temp2_input").write_text("92000\n")
             mon._sample()
-            self.assertEqual(mon.poll_interval(), supervisor.ThermalMonitor.ACTIVE_POLL_S)
+            self.assertEqual(mon.poll_interval(), supervisor.ThermalMonitor.HOT_POLL_S)
+            with mon.busy():
+                self.assertEqual(mon.poll_interval(), supervisor.ThermalMonitor.HOT_POLL_S)
 
             (hw / "temp2_input").write_text("109000\n")
             with self.assertRaisesRegex(RuntimeError, "critical GPU temperature"):

@@ -55,7 +55,7 @@ The engine lives in `src/hip/` and `benchmarks/swift-target.hip`.
 Production serving defaults to `src/supervisor.py`.
 
 - Auto-discovers GPUs and `hwmon` sensors from `/sys/bus/pci/devices` with no host-specific constants.
-- Runs a background thread that checks GPU temperature every 250 ms while active or `>= 75 C`, ramping down to 2 s (`55–75 C`) and 10 s (`< 55 C`) at idle to avoid continuous SMU wakeups. It logs a warning at 105 C and aborts the worker at 108 C.
+- Runs a background thread that checks GPU temperature adaptively (0.5 s at `>= 90 C`, 1 s while active, ramping down to 5 s at `60–90 C` and 30 s below `60 C` at idle) without stalling inference. It logs a warning at 105 C and aborts the worker at 108 C.
 - Allows shared GPU coexistence, such as running `Qwen3-Embedding-8B` on GPU 1 alongside 3-GPU NemoChonk.
 
 ## Repository layout
