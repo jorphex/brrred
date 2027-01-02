@@ -10,8 +10,8 @@ Run the offline check script to confirm that C++ compilation and Python dependen
 python3 -B benchmarks/check.py
 ```
 
-The command compiles the CPU library and test binaries, runs `ruff`, and passes all 13 CTest suites.
-You should see `100% tests passed, 0 tests failed out of 13` at the end of the output.
+The command compiles the CPU library and test binaries, runs `ruff` and static invariants, and passes all 14 CTest suites.
+You should see `100% tests passed, 0 tests failed out of 14` at the end of the output.
 
 ## Build the HIP production binaries
 
@@ -25,14 +25,14 @@ cmake -S . -B build-prod \
 	-DCMAKE_HIP_ARCHITECTURES=gfx1201
 
 cmake --build build-prod \
-	--target engine-nemochonk-target engine-glimmer-long engine-swift-target engine-qwen3-embed \
+	--target engine-hy41-target engine-nemochonk-target engine-glimmer-long engine-swift-target engine-qwen3-embed engine-qwen3-embed-cpu \
 	-j8
 ```
 
-Check that the four binaries exist in `build-prod/`.
+Check that the production binaries exist in `build-prod/`.
 
 ```bash
-ls -lh build-prod/engine-nemochonk-target build-prod/engine-glimmer-long build-prod/engine-swift-target build-prod/engine-qwen3-embed
+ls -lh build-prod/engine-hy41-target build-prod/engine-nemochonk-target build-prod/engine-glimmer-long build-prod/engine-swift-target build-prod/engine-qwen3-embed build-prod/engine-qwen3-embed-cpu
 ```
 
 ## Find your GPU PCI addresses
@@ -50,6 +50,22 @@ Each line starts with a PCI address such as `0000:01:00.0`.
 When you omit `--supervisor`, `src.serve` runs in 262,144-token production mode with `src/supervisor.py`.
 It automatically resolves `--binary` from `build-prod/` and discovers AMD GPUs from `/sys/bus/pci/devices`.
 The supervisor checks GPU temperatures every 250 ms, aborts the worker at 108 C, and allows other workloads to share the same GPU.
+
+### Serve HY4.1 Flash on three GPUs
+
+Pass the HY4.1 safetensors model directory (DFly 2.1 weights and ViT weights are auto-detected from the same directory).
+
+```bash
+python3 -B -m src.serve hy41 \
+	/path/to/HY4.1-Flash-MXFP4 \
+	--max-concurrent 4 \
+	--cache-ram-gb 24 \
+	--no-auth \
+	--any-model \
+	--queue-size 4 \
+	--warm \
+	--port 8091
+```
 
 ### Serve Mistral NemoChonk 95B on three GPUs
 
