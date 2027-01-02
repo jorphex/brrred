@@ -1139,6 +1139,37 @@ public:
         else             hy41_gemv_mxfp8_m<8, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
     }
 
+    static void launch_bf16_qk(hipStream_t st, const float *X,
+                               const uint16_t *W0, float *Y0, int N0,
+                               const uint16_t *W1, float *Y1, int N1,
+                               int M, int K) {
+        const int blks = (N0 + N1 + 3) / 4;
+        if (M == 1)      hy41_gemv_bf16_qk_m<1><<<blks, 128, 0, st>>>(X, W0, Y0, N0, W1, Y1, N1, K);
+        else if (M == 2) hy41_gemv_bf16_qk_m<2><<<blks, 128, 0, st>>>(X, W0, Y0, N0, W1, Y1, N1, K);
+        else if (M == 3) hy41_gemv_bf16_qk_m<3><<<blks, 128, 0, st>>>(X, W0, Y0, N0, W1, Y1, N1, K);
+        else if (M == 4) hy41_gemv_bf16_qk_m<4><<<blks, 128, 0, st>>>(X, W0, Y0, N0, W1, Y1, N1, K);
+        else if (M == 5) hy41_gemv_bf16_qk_m<5><<<blks, 128, 0, st>>>(X, W0, Y0, N0, W1, Y1, N1, K);
+        else if (M == 6) hy41_gemv_bf16_qk_m<6><<<blks, 128, 0, st>>>(X, W0, Y0, N0, W1, Y1, N1, K);
+        else if (M == 7) hy41_gemv_bf16_qk_m<7><<<blks, 128, 0, st>>>(X, W0, Y0, N0, W1, Y1, N1, K);
+        else             hy41_gemv_bf16_qk_m<8><<<blks, 128, 0, st>>>(X, W0, Y0, N0, W1, Y1, N1, K);
+    }
+
+    static void launch_mxfp8_rdown_shgu(hipStream_t st, const float *X,
+                                        const uint8_t *Wr, const uint8_t *Sr, float *Yr, int N0,
+                                        const uint8_t *Wg, const uint8_t *Sg,
+                                        const uint8_t *Wu, const uint8_t *Su, float *Ys, int N1,
+                                        int M, int K) {
+        const int blks = (N0 + 7) / 8 + (N1 + 3) / 4;
+        if (M == 1)      hy41_gemv_mxfp8_rdown_shgu_m<1><<<blks, 128, 0, st>>>(X, Wr, Sr, Yr, N0, Wg, Sg, Wu, Su, Ys, N1, K);
+        else if (M == 2) hy41_gemv_mxfp8_rdown_shgu_m<2><<<blks, 128, 0, st>>>(X, Wr, Sr, Yr, N0, Wg, Sg, Wu, Su, Ys, N1, K);
+        else if (M == 3) hy41_gemv_mxfp8_rdown_shgu_m<3><<<blks, 128, 0, st>>>(X, Wr, Sr, Yr, N0, Wg, Sg, Wu, Su, Ys, N1, K);
+        else if (M == 4) hy41_gemv_mxfp8_rdown_shgu_m<4><<<blks, 128, 0, st>>>(X, Wr, Sr, Yr, N0, Wg, Sg, Wu, Su, Ys, N1, K);
+        else if (M == 5) hy41_gemv_mxfp8_rdown_shgu_m<5><<<blks, 128, 0, st>>>(X, Wr, Sr, Yr, N0, Wg, Sg, Wu, Su, Ys, N1, K);
+        else if (M == 6) hy41_gemv_mxfp8_rdown_shgu_m<6><<<blks, 128, 0, st>>>(X, Wr, Sr, Yr, N0, Wg, Sg, Wu, Su, Ys, N1, K);
+        else if (M == 7) hy41_gemv_mxfp8_rdown_shgu_m<7><<<blks, 128, 0, st>>>(X, Wr, Sr, Yr, N0, Wg, Sg, Wu, Su, Ys, N1, K);
+        else             hy41_gemv_mxfp8_rdown_shgu_m<8><<<blks, 128, 0, st>>>(X, Wr, Sr, Yr, N0, Wg, Sg, Wu, Su, Ys, N1, K);
+    }
+
     static void launch_mxfp8_qkg(hipStream_t st, const float *X,
                                  const uint8_t *W0, const uint8_t *S0, float *Y0, int N0,
                                  const uint8_t *W1, const uint8_t *S1, float *Y1, int N1,
@@ -1396,7 +1427,13 @@ public:
             } else {
                 launch_bf16(st, rk.cur.data(), L.router_w.data(), nullptr, rk.r_logits.data(), T, 512, kHidden, false);
                 hy41_moe_router<<<T, 32, 0, st>>>(rk.r_logits.data(), L.router_b.data(), rk.top_idx.data(), rk.top_w.data(), kRoutedScale);
-                launch_mxfp8(st, rk.cur.data(), L.r_down_w.data(), L.r_down_s.data(), rk.z.data(), T, 1536, kHidden, false);
+                const size_t sh_w_off = size_t(r) * 512ULL * kHidden;
+                const size_t sh_s_off = size_t(r) * 512ULL * (kHidden / 32);
+                launch_mxfp8_rdown_shgu(st, rk.cur.data(),
+                                        L.r_down_w.data(), L.r_down_s.data(), rk.z.data(), 1536,
+                                        L.sh_gate_w.data() + sh_w_off, L.sh_gate_s.data() + sh_s_off,
+                                        L.sh_up_w.data() + sh_w_off,   L.sh_up_s.data() + sh_s_off,
+                                        rk.mlp_u.data(), 512, T, kHidden);
                 if (T == 1) {
                     hy41_moe_mxfp4_gate_up_v4<<<dim3(1536 / 8, 16, 1), 128, 0, st>>>(
                         rk.z.data(), rk.top_idx.data(), L.exp_gu_p.data(), L.exp_gu_s.data(),
@@ -1420,14 +1457,8 @@ public:
                     hy41_moe_reduce_slots<_Float16><<<dim3(1536 / 256, T), 256, 0, st>>>(
                         rk.mlp_g.data(), rk.top_idx.data(), kExpBegin[r], kExpEnd[r], rk.p2p_buf[1].data());
                 }
-                // Decode/verify: shard replicated MXFP8 shared expert (512/rank) writing _Float16 directly to p2p_buf[1]!
-                const size_t sh_w_off = size_t(r) * 512ULL * kHidden;
-                const size_t sh_s_off = size_t(r) * 512ULL * (kHidden / 32);
-                launch_mxfp8_swiglu(st, rk.cur.data(),
-                                    L.sh_gate_w.data() + sh_w_off, L.sh_gate_s.data() + sh_s_off,
-                                    L.sh_up_w.data() + sh_w_off,   L.sh_up_s.data() + sh_s_off,
-                                    rk.mlp_g.data(), T, 512, kHidden);
-                launch_mxfp8_f16(st, rk.mlp_g.data(),
+                // Decode/verify: sh_down reads rk.mlp_u (computed alongside r_down above) and writes _Float16 directly to p2p_buf[1]!
+                launch_mxfp8_f16(st, rk.mlp_u.data(),
                                  L.sh_down_w.data() + size_t(r) * 512, L.sh_down_s.data() + size_t(r) * 16,
                                  rk.p2p_buf[1].data() + size_t(T) * 1536, T, kHidden, 512, 1536);
 
@@ -1510,12 +1541,11 @@ public:
             const int NH = DL.local_NH;
             const int QD = NH * 256;
 
-            launch_bf16(st, rk.cur.data(), DL.q_a_w.data(), nullptr, rk.qa.data(), B, 1024, kHidden, false);
+            launch_bf16_qk(st, rk.cur.data(), DL.q_a_w.data(), rk.qa.data(), 1024, DL.kv_a_w.data(), rk.kva.data(), 576, B, kHidden);
             hy41_rms_norm_bf16<<<B, 256, 0, st>>>(rk.qa.data(), DL.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
             launch_mxfp8(st, rk.qr.data(), DL.q_b_w.data(), DL.q_b_s.data(), rk.q.data(), B, QD, 1024, false);
             launch_mxfp8(st, rk.cur.data(), DL.gate_w.data(), DL.gate_s.data(), rk.attn_gate.data(), B, QD, kHidden, false);
             hy41_q_rope_dpos<<<dim3(B, NH), 32, 0, st>>>(rk.q.data(), NH, d_pos, false, rk.d_rope_delta.data());
-            launch_bf16(st, rk.cur.data(), DL.kv_a_w.data(), nullptr, rk.kva.data(), B, 576, kHidden, false);
             hy41_kv_split_norm_rope_fp8<<<B, 256, 0, st>>>(
                 rk.kva.data(), DL.kv_a_ln.data(), TL.kv_cache.data(), TL.kv_scales.data(),
                 d_pos, TL.cache_cap, false, kRmsEps, rk.d_rope_delta.data(), nullptr, 0, rk.d_mla_base.data(), false, rk.d_blk_tbl.data());
@@ -1718,12 +1748,11 @@ public:
             const int NH = DL.local_NH;
             const int QD = NH * 256;
 
-            launch_bf16(st, rk.cur.data(), DL.q_a_w.data(), nullptr, rk.qa.data(), B_tot, 1024, kHidden, false);
+            launch_bf16_qk(st, rk.cur.data(), DL.q_a_w.data(), rk.qa.data(), 1024, DL.kv_a_w.data(), rk.kva.data(), 576, B_tot, kHidden);
             hy41_rms_norm_bf16<<<B_tot, 256, 0, st>>>(rk.qa.data(), DL.q_a_ln.data(), rk.qr.data(), 1024, kRmsEps);
             launch_mxfp8(st, rk.qr.data(), DL.q_b_w.data(), DL.q_b_s.data(), rk.q.data(), B_tot, QD, 1024, false);
             launch_mxfp8(st, rk.cur.data(), DL.gate_w.data(), DL.gate_s.data(), rk.attn_gate.data(), B_tot, QD, kHidden, false);
             hy41_q_rope_dpos<<<dim3(B_tot, NH), 32, 0, st>>>(rk.q.data(), NH, d_pos, false, d_rdelta, nullptr, 0, true);
-            launch_bf16(st, rk.cur.data(), DL.kv_a_w.data(), nullptr, rk.kva.data(), B_tot, 576, kHidden, false);
             hy41_kv_split_norm_rope_fp8<<<B_tot, 256, 0, st>>>(
                 rk.kva.data(), DL.kv_a_ln.data(), TL.kv_cache.data(), TL.kv_scales.data(),
                 d_pos, TL.cache_cap, false, kRmsEps, d_rdelta, nullptr, 0, d_mla_base, true, rk.d_blk_tbl.data());

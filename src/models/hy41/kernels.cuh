@@ -1310,6 +1310,56 @@ static __global__ void hy41_gemv_bf16_m(
     }
 }
 
+// Fused 2-way BF16 GEMV sharing input X (DFly q_a + kv_a, bit-exact with separate hy41_gemv_bf16_m launches!).
+template <int M>
+static __global__ void hy41_gemv_bf16_qk_m(
+    const float *__restrict__ X,
+    const uint16_t *__restrict__ W0, float *__restrict__ Y0, int N0,
+    const uint16_t *__restrict__ W1, float *__restrict__ Y1, int N1,
+    int K) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b0 = N0 >> 2;
+    const uint16_t *W; float *Y; int N; int n;
+    if (int(blockIdx.x) < b0) {
+        W = W0; Y = Y0; N = N0; n = int(blockIdx.x) * 4 + wave;
+    } else {
+        W = W1; Y = Y1; N = N1; n = (int(blockIdx.x) - b0) * 4 + wave;
+        if (n >= N1) return;
+    }
+    const int k8 = K >> 3;
+    const int k4 = K >> 2;
+    const uint4 *w8 = reinterpret_cast<const uint4 *>(W + size_t(n) * K);
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+    for (int i = lane; i < k8; i += 32) {
+        const uint4 wv = w8[i];
+        const float w0 = bf16_to_f32(wv.x & 0xFFFFu), w1 = bf16_to_f32(wv.x >> 16);
+        const float w2 = bf16_to_f32(wv.y & 0xFFFFu), w3 = bf16_to_f32(wv.y >> 16);
+        const float w4 = bf16_to_f32(wv.z & 0xFFFFu), w5 = bf16_to_f32(wv.z >> 16);
+        const float w6 = bf16_to_f32(wv.w & 0xFFFFu), w7 = bf16_to_f32(wv.w >> 16);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float4 xa = x4[size_t(m) * k4 + 2 * i];
+            const float4 xb = x4[size_t(m) * k4 + 2 * i + 1];
+            float a = acc[m];
+            a = fmaf(xa.x, w0, a); a = fmaf(xa.y, w1, a);
+            a = fmaf(xa.z, w2, a); a = fmaf(xa.w, w3, a);
+            a = fmaf(xb.x, w4, a); a = fmaf(xb.y, w5, a);
+            a = fmaf(xb.z, w6, a); a = fmaf(xb.w, w7, a);
+            acc[m] = a;
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float a = acc[m];
+        for (int off = 16; off; off >>= 1) a += __shfl_xor(a, off, 32);
+        if (lane == 0) Y[size_t(m) * N + n] = a;
+    }
+}
+
 // Fused BF16 gate + up + SwiGLU GEMV for decode/verify (M=1..8): 1x X read, -2 launches/layer!
 template <int M>
 static __global__ void hy41_gemv_bf16_swiglu_m(
@@ -2038,6 +2088,133 @@ static __global__ void hy41_gemv_mxfp8_swiglu_m(
             b += __shfl_xor(b, off, 32);
         }
         if (lane == 0) Y[size_t(m) * N + n] = hy_silu(a) * b;
+    }
+}
+
+// Fused MoE r_down (N0=1536, 16-lane hw16 -> z) + shared expert gate/up SwiGLU (N1=512, 32-lane -> mlp_u).
+// Sharing rk.cur in L1/L2 eliminates 41 launches/step and 41 rk.cur reloads with exact 32-lane butterfly order!
+template <int M>
+static __global__ void hy41_gemv_mxfp8_rdown_shgu_m(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ Wr, const uint8_t *__restrict__ Sr, float *__restrict__ Yr, int N0,
+    const uint8_t *__restrict__ Wg, const uint8_t *__restrict__ Sg,
+    const uint8_t *__restrict__ Wu, const uint8_t *__restrict__ Su, float *__restrict__ Ys, int N1,
+    int K) {
+    const int b0 = N0 >> 3; // 192 blocks @ 8 rows/block
+    const int nblk = K >> 5;
+    const int k4 = K >> 2;
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    if (int(blockIdx.x) < b0) {
+        const int hw = threadIdx.x >> 4;
+        const int hl = threadIdx.x & 15;
+        const int n = int(blockIdx.x) * 8 + hw;
+        if (n >= N0) return;
+        const uint4 *w16 = reinterpret_cast<const uint4 *>(Wr + size_t(n) * K);
+        const uint8_t *sr = Sr + size_t(n) * nblk;
+        float acc_lo[M], acc_hi[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) { acc_lo[m] = 0.0f; acc_hi[m] = 0.0f; }
+        for (int b = hl; b < nblk; b += 32) {
+            const float sc = e8m0_to_f32(sr[b]);
+            const uint4 wa = w16[2 * b], wb = w16[2 * b + 1];
+            const uint32_t words[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+            const int xb = b << 3;
+            float s[M];
+#pragma unroll
+            for (int m = 0; m < M; ++m) s[m] = 0.0f;
+#pragma nounroll
+            for (int g = 0; g < 8; ++g) {
+                const uint32_t w = words[g];
+                const Float2 lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, 0);
+                const Float2 hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, 1);
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    const float4 xv = x4[size_t(m) * k4 + xb + g];
+                    s[m] = fmaf(lo[0], xv.x, fmaf(lo[1], xv.y, fmaf(hi[0], xv.z, fmaf(hi[1], xv.w, s[m]))));
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) acc_lo[m] = fmaf(sc, s[m], acc_lo[m]);
+        }
+        for (int b = hl + 16; b < nblk; b += 32) {
+            const float sc = e8m0_to_f32(sr[b]);
+            const uint4 wa = w16[2 * b], wb = w16[2 * b + 1];
+            const uint32_t words[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+            const int xb = b << 3;
+            float s[M];
+#pragma unroll
+            for (int m = 0; m < M; ++m) s[m] = 0.0f;
+#pragma nounroll
+            for (int g = 0; g < 8; ++g) {
+                const uint32_t w = words[g];
+                const Float2 lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, 0);
+                const Float2 hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, 1);
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    const float4 xv = x4[size_t(m) * k4 + xb + g];
+                    s[m] = fmaf(lo[0], xv.x, fmaf(lo[1], xv.y, fmaf(hi[0], xv.z, fmaf(hi[1], xv.w, s[m]))));
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) acc_hi[m] = fmaf(sc, s[m], acc_hi[m]);
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float a = acc_lo[m] + acc_hi[m];
+            for (int off = 8; off; off >>= 1) a += __shfl_xor(a, off, 16);
+            if (hl == 0) Yr[size_t(m) * N0 + n] = a;
+        }
+    } else {
+        const int wave = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int n = (int(blockIdx.x) - b0) * 4 + wave;
+        if (n >= N1) return;
+        const uint4 *wg16 = reinterpret_cast<const uint4 *>(Wg + size_t(n) * K);
+        const uint8_t *sg = Sg + size_t(n) * nblk;
+        const uint4 *wu16 = reinterpret_cast<const uint4 *>(Wu + size_t(n) * K);
+        const uint8_t *su = Su + size_t(n) * nblk;
+        float ag[M], au[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+        for (int b = lane; b < nblk; b += 32) {
+            const float scg = e8m0_to_f32(sg[b]), scu = e8m0_to_f32(su[b]);
+            const uint4 ga = wg16[2 * b], gb = wg16[2 * b + 1];
+            const uint4 ua = wu16[2 * b], ub = wu16[2 * b + 1];
+            const uint32_t gw[8] = {ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w};
+            const uint32_t uw[8] = {ua.x, ua.y, ua.z, ua.w, ub.x, ub.y, ub.z, ub.w};
+            const int xb = b << 3;
+            float sg_m[M], su_m[M];
+#pragma unroll
+            for (int m = 0; m < M; ++m) { sg_m[m] = 0.0f; su_m[m] = 0.0f; }
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                const uint32_t w1 = gw[g], w2 = uw[g];
+                const Float2 glo = __builtin_amdgcn_cvt_pk_f32_fp8(w1, 0);
+                const Float2 ghi = __builtin_amdgcn_cvt_pk_f32_fp8(w1, 1);
+                const Float2 ulo = __builtin_amdgcn_cvt_pk_f32_fp8(w2, 0);
+                const Float2 uhi = __builtin_amdgcn_cvt_pk_f32_fp8(w2, 1);
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    const float4 xv = x4[size_t(m) * k4 + xb + g];
+                    sg_m[m] = fmaf(glo[0], xv.x, fmaf(glo[1], xv.y, fmaf(ghi[0], xv.z, fmaf(ghi[1], xv.w, sg_m[m]))));
+                    su_m[m] = fmaf(ulo[0], xv.x, fmaf(ulo[1], xv.y, fmaf(uhi[0], xv.z, fmaf(uhi[1], xv.w, su_m[m]))));
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                ag[m] = fmaf(scg, sg_m[m], ag[m]);
+                au[m] = fmaf(scu, su_m[m], au[m]);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float a = ag[m], b = au[m];
+            for (int off = 16; off; off >>= 1) {
+                a += __shfl_xor(a, off, 32);
+                b += __shfl_xor(b, off, 32);
+            }
+            if (lane == 0) Ys[size_t(m) * N1 + n] = hy_silu(a) * b;
+        }
     }
 }
 
