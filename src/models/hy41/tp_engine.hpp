@@ -1090,6 +1090,18 @@ public:
             else             hy41_gemv_mxfp8_m_k512<8, _Float16><<<blks, 128, 0, st>>>(X, W, S, Y, N, false, K_stride);
             return;
         }
+        if (M <= 8 && K > 512 && (K & 511) == 0 && (K == 1024 || (K & 1023) != 0)) {
+            const int blks = (N + 7) / 8;
+            if (M == 1)      hy41_gemv_mxfp8_hw16<_Float16><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+            else if (M == 2) hy41_gemv_mxfp8_m_hw16<2, _Float16><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+            else if (M == 3) hy41_gemv_mxfp8_m_hw16<3, _Float16><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+            else if (M == 4) hy41_gemv_mxfp8_m_hw16<4, _Float16><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+            else if (M == 5) hy41_gemv_mxfp8_m_hw16<5, _Float16><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+            else if (M == 6) hy41_gemv_mxfp8_m_hw16<6, _Float16><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+            else if (M == 7) hy41_gemv_mxfp8_m_hw16<7, _Float16><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+            else             hy41_gemv_mxfp8_m_hw16<8, _Float16><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
+            return;
+        }
         if (M == 1)      hy41_gemv_mxfp8<_Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
         else if (M == 2) hy41_gemv_mxfp8_m<2, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
         else if (M == 3) hy41_gemv_mxfp8_m<3, _Float16><<<(N + 3) / 4, 128, 0, st>>>(X, W, S, Y, N, K, false, K_stride);
@@ -1128,6 +1140,18 @@ public:
             else if (M == 6) hy41_gemv_mxfp8_m_k512<6><<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
             else if (M == 7) hy41_gemv_mxfp8_m_k512<7><<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
             else             hy41_gemv_mxfp8_m_k512<8><<<blks, 128, 0, st>>>(X, W, S, Y, N, add_out, K_stride);
+            return;
+        }
+        if (M <= 8 && K > 512 && (K & 511) == 0 && (K == 1024 || (K & 1023) != 0)) {
+            const int blks = (N + 7) / 8;
+            if (M == 1)      hy41_gemv_mxfp8_hw16<<<blks, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
+            else if (M == 2) hy41_gemv_mxfp8_m_hw16<2><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
+            else if (M == 3) hy41_gemv_mxfp8_m_hw16<3><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
+            else if (M == 4) hy41_gemv_mxfp8_m_hw16<4><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
+            else if (M == 5) hy41_gemv_mxfp8_m_hw16<5><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
+            else if (M == 6) hy41_gemv_mxfp8_m_hw16<6><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
+            else if (M == 7) hy41_gemv_mxfp8_m_hw16<7><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
+            else             hy41_gemv_mxfp8_m_hw16<8><<<blks, 128, 0, st>>>(X, W, S, Y, N, K, add_out, K_stride);
             return;
         }
         if (M == 1) {

@@ -1763,6 +1763,141 @@ static __global__ void hy41_gemv_mxfp8_m(
     }
 }
 
+// 16-lane half-wave MXFP8 GEMV for K divisible by 512 (K=1024, 1536, 2560, 5632):
+// 8 rows/block, 0 idle lanes on odd multiples of 16 blocks, exact 32-lane butterfly reduction order!
+template <typename OutT = float>
+static __global__ void hy41_gemv_mxfp8_hw16(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ W,
+    const uint8_t *__restrict__ S,
+    OutT *__restrict__ Y,
+    int N, int K, bool add_out, int K_stride = 0) {
+    const int hw = threadIdx.x >> 4;
+    const int hl = threadIdx.x & 15;
+    const int n = blockIdx.x * 8 + hw;
+    if (n >= N) return;
+    const int nblk = K >> 5;
+    const int ks = K_stride ? K_stride : K;
+    const uint4 *w16 = reinterpret_cast<const uint4 *>(W + size_t(n) * ks);
+    const uint8_t *sr = S + size_t(n) * (ks >> 5);
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    float acc_lo = 0.0f;
+    for (int b = hl; b < nblk; b += 32) {
+        const float sc = e8m0_to_f32(sr[b]);
+        const uint4 wa = w16[2 * b];
+        const uint4 wb = w16[2 * b + 1];
+        const int xb = b << 3;
+        float s = dot_fp8_u32_f4(wa.x, x4[xb + 0])
+                + dot_fp8_u32_f4(wa.y, x4[xb + 1])
+                + dot_fp8_u32_f4(wa.z, x4[xb + 2])
+                + dot_fp8_u32_f4(wa.w, x4[xb + 3])
+                + dot_fp8_u32_f4(wb.x, x4[xb + 4])
+                + dot_fp8_u32_f4(wb.y, x4[xb + 5])
+                + dot_fp8_u32_f4(wb.z, x4[xb + 6])
+                + dot_fp8_u32_f4(wb.w, x4[xb + 7]);
+        acc_lo = fmaf(sc, s, acc_lo);
+    }
+    float acc_hi = 0.0f;
+    for (int b = hl + 16; b < nblk; b += 32) {
+        const float sc = e8m0_to_f32(sr[b]);
+        const uint4 wa = w16[2 * b];
+        const uint4 wb = w16[2 * b + 1];
+        const int xb = b << 3;
+        float s = dot_fp8_u32_f4(wa.x, x4[xb + 0])
+                + dot_fp8_u32_f4(wa.y, x4[xb + 1])
+                + dot_fp8_u32_f4(wa.z, x4[xb + 2])
+                + dot_fp8_u32_f4(wa.w, x4[xb + 3])
+                + dot_fp8_u32_f4(wb.x, x4[xb + 4])
+                + dot_fp8_u32_f4(wb.y, x4[xb + 5])
+                + dot_fp8_u32_f4(wb.z, x4[xb + 6])
+                + dot_fp8_u32_f4(wb.w, x4[xb + 7]);
+        acc_hi = fmaf(sc, s, acc_hi);
+    }
+    float acc = acc_lo + acc_hi;
+    for (int off = 8; off; off >>= 1) acc += __shfl_xor(acc, off, 16);
+    if (hl == 0) {
+        if (add_out) Y[n] = OutT(float(Y[n]) + acc);
+        else Y[n] = OutT(acc);
+    }
+}
+
+template <int M, typename OutT = float>
+static __global__ void hy41_gemv_mxfp8_m_hw16(
+    const float *__restrict__ X,
+    const uint8_t *__restrict__ W,
+    const uint8_t *__restrict__ S,
+    OutT *__restrict__ Y,
+    int N, int K, bool add_out, int K_stride = 0) {
+    const int hw = threadIdx.x >> 4;
+    const int hl = threadIdx.x & 15;
+    const int n = blockIdx.x * 8 + hw;
+    if (n >= N) return;
+    const int nblk = K >> 5;
+    const int k4 = K >> 2;
+    const int ks = K_stride ? K_stride : K;
+    const uint4 *w16 = reinterpret_cast<const uint4 *>(W + size_t(n) * ks);
+    const uint8_t *sr = S + size_t(n) * (ks >> 5);
+    const float4 *x4 = reinterpret_cast<const float4 *>(X);
+    float acc_lo[M], acc_hi[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) { acc_lo[m] = 0.0f; acc_hi[m] = 0.0f; }
+    for (int b = hl; b < nblk; b += 32) {
+        const float sc = e8m0_to_f32(sr[b]);
+        const uint4 wa = w16[2 * b];
+        const uint4 wb = w16[2 * b + 1];
+        const uint32_t words[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+        const int xb = b << 3;
+        float s[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) s[m] = 0.0f;
+#pragma nounroll
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t w = words[g];
+            const Float2 lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, 0);
+            const Float2 hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, 1);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float4 xv = x4[size_t(m) * k4 + xb + g];
+                s[m] = fmaf(lo[0], xv.x, fmaf(lo[1], xv.y, fmaf(hi[0], xv.z, fmaf(hi[1], xv.w, s[m]))));
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) acc_lo[m] = fmaf(sc, s[m], acc_lo[m]);
+    }
+    for (int b = hl + 16; b < nblk; b += 32) {
+        const float sc = e8m0_to_f32(sr[b]);
+        const uint4 wa = w16[2 * b];
+        const uint4 wb = w16[2 * b + 1];
+        const uint32_t words[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+        const int xb = b << 3;
+        float s[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) s[m] = 0.0f;
+#pragma nounroll
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t w = words[g];
+            const Float2 lo = __builtin_amdgcn_cvt_pk_f32_fp8(w, 0);
+            const Float2 hi = __builtin_amdgcn_cvt_pk_f32_fp8(w, 1);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float4 xv = x4[size_t(m) * k4 + xb + g];
+                s[m] = fmaf(lo[0], xv.x, fmaf(lo[1], xv.y, fmaf(hi[0], xv.z, fmaf(hi[1], xv.w, s[m]))));
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) acc_hi[m] = fmaf(sc, s[m], acc_hi[m]);
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float a = acc_lo[m] + acc_hi[m];
+        for (int off = 8; off; off >>= 1) a += __shfl_xor(a, off, 16);
+        if (hl == 0) {
+            if (add_out) Y[size_t(m) * N + n] = OutT(float(Y[size_t(m) * N + n]) + a);
+            else Y[size_t(m) * N + n] = OutT(a);
+        }
+    }
+}
+
 // 16-lane half-wave MXFP8 GEMV specialized for K == 512 (16 blocks, 8 rows/block, 0 idle lanes!).
 template <typename OutT = float>
 static __global__ void hy41_gemv_mxfp8_k512(
