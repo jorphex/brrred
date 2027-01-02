@@ -4277,6 +4277,15 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
         }
 
         Float8 ag0{}, au0{}, ag1{}, au1{}, ag2{}, au2{}, ag3{}, au3{};
+        const size_t row_g = size_t(le) * 3072 + bd + w_r;
+        const size_t row_u = row_g + 1536;
+        const uint8_t *gp_row = gu_packed + row_g * 768;
+        const uint8_t *gs_row = gu_scale + row_g * 48;
+        const uint8_t *up_row = gu_packed + row_u * 768;
+        const uint8_t *us_row = gu_scale + row_u * 48;
+        uint4 wb_g;
+        __builtin_memcpy(&wb_g, gp_row + w_b * 16, 16);
+        uint8_t sc_g = gs_row[w_b];
         for (int b0 = 0; b0 < 48; b0 += 2) {
             const int k0 = b0 * 32;
             for (int p = 0; p < z_passes; ++p) {
@@ -4295,13 +4304,10 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
                 __builtin_memcpy(&sZ[zr][z_col], &zh, 16);
             }
             {
-                const size_t row = size_t(le) * 3072 + bd + w_r;
-                const _Float16 sc_h = _Float16(e8m0_to_f32(gu_scale[row * 48 + b0 + w_b]));
+                const _Float16 sc_h = _Float16(e8m0_to_f32(sc_g));
                 const Half2 hsc = {sc_h, sc_h};
-                uint4 wb;
-                __builtin_memcpy(&wb, gu_packed + row * 768 + (b0 + w_b) * 16, 16);
                 Half2 *dst2 = reinterpret_cast<Half2 *>(&sW[w_r][w_b * 32]);
-                uint32_t words[4] = {wb.x, wb.y, wb.z, wb.w};
+                uint32_t words[4] = {wb_g.x, wb_g.y, wb_g.z, wb_g.w};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
@@ -4312,6 +4318,10 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
                 }
             }
             __syncthreads();
+            // Prefetch Up-proj packed weights into VGPRs overlapped with Gate WMMAs!
+            uint4 wb_u;
+            __builtin_memcpy(&wb_u, up_row + (b0 + w_b) * 16, 16);
+            uint8_t sc_u = us_row[b0 + w_b];
             const int wr = wave * 16 + r;
 #pragma unroll
             for (int sub = 0; sub < 4; ++sub) {
@@ -4327,13 +4337,10 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
             __syncthreads();
 
             {
-                const size_t row = size_t(le) * 3072 + 1536 + bd + w_r;
-                const _Float16 sc_h = _Float16(e8m0_to_f32(gu_scale[row * 48 + b0 + w_b]));
+                const _Float16 sc_h = _Float16(e8m0_to_f32(sc_u));
                 const Half2 hsc = {sc_h, sc_h};
-                uint4 wb;
-                __builtin_memcpy(&wb, gu_packed + row * 768 + (b0 + w_b) * 16, 16);
                 Half2 *dst2 = reinterpret_cast<Half2 *>(&sW[w_r][w_b * 32]);
-                uint32_t words[4] = {wb.x, wb.y, wb.z, wb.w};
+                uint32_t words[4] = {wb_u.x, wb_u.y, wb_u.z, wb_u.w};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
@@ -4344,6 +4351,11 @@ static __global__ void hy41_moe_mxfp4_gate_up_grouped(
                 }
             }
             __syncthreads();
+            // Prefetch next Gate-proj packed weights overlapped with Up WMMAs!
+            if (b0 + 2 < 48) {
+                __builtin_memcpy(&wb_g, gp_row + (b0 + 2 + w_b) * 16, 16);
+                sc_g = gs_row[b0 + 2 + w_b];
+            }
 #pragma unroll
             for (int sub = 0; sub < 4; ++sub) {
                 const int kc = sub * 16 + half;
@@ -4429,6 +4441,12 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
         }
 
         Float8 acc0{}, acc1{}, acc2{}, acc3{};
+        const size_t row = size_t(le) * 1536 + bd + w_r;
+        const uint8_t *dp_row = dn_packed + row * 768;
+        const uint8_t *ds_row = dn_scale + row * 48;
+        uint4 wb_cur;
+        __builtin_memcpy(&wb_cur, dp_row + w_b * 16, 16);
+        uint8_t sc_cur = ds_row[w_b];
         for (int b0 = 0; b0 < 48; b0 += 2) {
             const int k0 = b0 * 32;
             for (int p = 0; p < h_passes; ++p) {
@@ -4440,13 +4458,10 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
                 __builtin_memcpy(&sH[hr][h_col], &hh, 16);
             }
             {
-                const size_t row = size_t(le) * 1536 + bd + w_r;
-                const _Float16 sd_h = _Float16(e8m0_to_f32(dn_scale[row * 48 + b0 + w_b]));
+                const _Float16 sd_h = _Float16(e8m0_to_f32(sc_cur));
                 const Half2 hsd = {sd_h, sd_h};
-                uint4 wb;
-                __builtin_memcpy(&wb, dn_packed + row * 768 + (b0 + w_b) * 16, 16);
                 Half2 *dst2 = reinterpret_cast<Half2 *>(&sD[w_r][w_b * 32]);
-                uint32_t words[4] = {wb.x, wb.y, wb.z, wb.w};
+                uint32_t words[4] = {wb_cur.x, wb_cur.y, wb_cur.z, wb_cur.w};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t w = words[j];
@@ -4457,6 +4472,11 @@ static __global__ void hy41_moe_mxfp4_down_grouped(
                 }
             }
             __syncthreads();
+            // Prefetch next down_proj packed weights overlapped with current WMMAs!
+            if (b0 + 2 < 48) {
+                __builtin_memcpy(&wb_cur, dp_row + (b0 + 2 + w_b) * 16, 16);
+                sc_cur = ds_row[b0 + 2 + w_b];
+            }
 
             const int wr = wave * 16 + r;
 #pragma unroll
