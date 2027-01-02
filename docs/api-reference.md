@@ -88,6 +88,8 @@ Run `python3 -B -m src.serve <family> <model> [flags]`.
 | `--mmproj PATH` | Glimmer (TP=2) | Path to `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` for native HIP vision (`image_url`). Requires 2 `--gpus` and `--max-concurrent > 1`. |
 | `--lora PATH` | NemoChonk, Glimmer (TP=2) | Path to a GGUF v3 LoRA adapter file (`F16` or `F32`, applied at runtime). NemoChonk also accepts comma-separated paths for multi-LoRA stacking. |
 | `--lora-scale FLOAT` | NemoChonk, Glimmer (TP=2) | Multiplier applied on top of `adapter.lora.alpha / rank` (or comma-separated per-adapter scales on NemoChonk). Default is `1.0`. |
+| `--abliterate PATH` | HY4.1 | Opt-in path to a refusal-direction `.npz` (`r_biproj`, `snr`) for load-time norm-preserving biprojected abliteration of `o_proj`, `sh_down`, and `r_up` weights (`0%` runtime overhead, `0` extra VRAM). |
+| `--abliterate-strength FLOAT` | HY4.1 | Abliteration projection strength multiplier (`0.0` to `2.0`, default `1.0`). |
 | `--serve-production` | All | Enables 262,144-token production serving. Enabled by default when `--supervisor` is omitted. |
 | `--gpus BDF[,BDF...]` | All | Comma-separated PCI addresses, primary GPU first. Auto-discovered from `/sys/bus/pci/devices` when `--supervisor` is omitted. |
 | `--host ADDR` | All | TCP bind address. Default is `127.0.0.1`. |

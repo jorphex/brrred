@@ -1,5 +1,6 @@
 #include "models/hy41/safetensors.hpp"
 #include "models/hy41/prefix_cache.hpp"
+#include "models/hy41/abliteration.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -259,12 +260,124 @@ void test_prefix_cache_image_spans() {
     expect_throws("OOB image span", [&]() { build_mrope_positions(35, {s0, s1}, pos3); });
 }
 
+std::vector<uint8_t> make_npy_f32(const std::string &shape_str, const std::vector<float> &vals) {
+    std::string dict = "{'descr': '<f4', 'fortran_order': False, 'shape': " + shape_str + ", }";
+    while ((10 + dict.size() + 1) % 64 != 0) dict.push_back(' ');
+    dict.push_back('\n');
+    std::vector<uint8_t> out(10 + dict.size() + vals.size() * 4, 0);
+    std::memcpy(out.data(), "\x93NUMPY\x01\x00", 8);
+    uint16_t hlen = uint16_t(dict.size());
+    std::memcpy(out.data() + 8, &hlen, 2);
+    std::memcpy(out.data() + 10, dict.data(), dict.size());
+    std::memcpy(out.data() + 10 + dict.size(), vals.data(), vals.size() * 4);
+    return out;
+}
+
+void write_zip_stored(const fs::path &p, const std::vector<std::pair<std::string, std::vector<uint8_t>>> &entries) {
+    std::vector<uint8_t> buf;
+    auto push_u16 = [&](uint16_t v) { buf.push_back(v & 0xFF); buf.push_back((v >> 8) & 0xFF); };
+    auto push_u32 = [&](uint32_t v) {
+        for (int b = 0; b < 4; ++b) buf.push_back(uint8_t((v >> (8 * b)) & 0xFF));
+    };
+    std::vector<uint32_t> offs;
+    for (const auto &[name, data] : entries) {
+        offs.push_back(uint32_t(buf.size()));
+        push_u32(0x04034B50u); push_u16(20); push_u16(0); push_u16(0); push_u16(0); push_u16(0);
+        push_u32(0); push_u32(uint32_t(data.size())); push_u32(uint32_t(data.size()));
+        push_u16(uint16_t(name.size())); push_u16(0);
+        buf.insert(buf.end(), name.begin(), name.end());
+        buf.insert(buf.end(), data.begin(), data.end());
+    }
+    const uint32_t cd_off = uint32_t(buf.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto &[name, data] = entries[i];
+        push_u32(0x02014B50u); push_u16(20); push_u16(20); push_u16(0); push_u16(0); push_u16(0); push_u16(0);
+        push_u32(0); push_u32(uint32_t(data.size())); push_u32(uint32_t(data.size()));
+        push_u16(uint16_t(name.size())); push_u16(0); push_u16(0); push_u16(0); push_u16(0);
+        push_u32(0); push_u32(offs[i]);
+        buf.insert(buf.end(), name.begin(), name.end());
+    }
+    const uint32_t cd_sz = uint32_t(buf.size()) - cd_off;
+    push_u32(0x06054B50u); push_u16(0); push_u16(0);
+    push_u16(uint16_t(entries.size())); push_u16(uint16_t(entries.size()));
+    push_u32(cd_sz); push_u32(cd_off); push_u16(0);
+    std::ofstream out(p, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(buf.data()), std::streamsize(buf.size()));
+}
+
+void test_abliteration_loader_and_math() {
+    using namespace engine::hy41;
+    TempDir td;
+
+    // 1. Disabled config returns empty no-op plan.
+    {
+        auto p = AbliterationPlan::load(AbliterationConfig{});
+        if (p.enabled || p.active_layers != 0) throw std::runtime_error("empty abliteration config should be disabled");
+    }
+
+    // 2. Valid synthetic .npz verifies ZIP/NPY parser, normalization, SNR-gating, and edge tapers.
+    std::vector<float> r_raw(42 * 3072, 0.0f);
+    std::vector<float> snr(42, 1.0f);
+    for (int l = 0; l < 42; ++l) {
+        r_raw[l * 3072 + (l % 3072)] = 3.0f;
+        r_raw[l * 3072 + ((l + 1) % 3072)] = 4.0f; // norm = 5.0
+        snr[l] = (l < 18) ? 2.0f : 10.0f;          // L16..17 rel=0.20 < 0.35 gate; L18..39 rel=1.0
+    }
+    const fs::path npz = td.path / "dirs.npz";
+    write_zip_stored(npz, {
+        {"r_biproj.npy", make_npy_f32("(42, 3072)", r_raw)},
+        {"snr.npy", make_npy_f32("(42,)", snr)},
+    });
+    AbliterationConfig cfg{npz.string(), 1.0f, 16, 39, 0.35f};
+    auto plan = AbliterationPlan::load(cfg);
+    if (!plan.enabled || plan.active_layers != 24) throw std::runtime_error("expected 24 active layers L16..39");
+    if (plan.alpha[15] != 0.0f || plan.alpha[40] != 0.0f) throw std::runtime_error("outside-window alpha must be 0");
+    if (std::fabs(plan.alpha[16] - (0.20f / 0.35f)) > 1e-5f) throw std::runtime_error("SNR-gated L16 alpha mismatch");
+    if (std::fabs(plan.alpha[30] - 1.0f) > 1e-5f) throw std::runtime_error("peak L30 alpha mismatch");
+    if (std::fabs(plan.alpha[38] - (2.0f / 3.0f)) > 1e-5f) throw std::runtime_error("L38 edge taper mismatch");
+    if (std::fabs(plan.alpha[39] - (1.0f / 3.0f)) > 1e-5f) throw std::runtime_error("L39 edge taper mismatch");
+    if (std::fabs(plan.dirs[30][30] - 0.6f) > 1e-6f || std::fabs(plan.dirs[30][31] - 0.8f) > 1e-6f)
+        throw std::runtime_error("r_biproj unit normalization mismatch");
+
+    // 3. Norm-preserving column orthogonalization identity: r^T W_new == 0 and ||W_new[:,j]|| == ||W[:,j]||.
+    const int R = 16, C = 8;
+    std::vector<float> r(R, 0.0f);
+    for (int i = 0; i < R; ++i) r[i] = float(i + 1);
+    double rn = 0.0;
+    for (float v : r) rn += v * v;
+    for (float &v : r) v /= float(std::sqrt(rn));
+    std::vector<float> W(R * C);
+    for (int i = 0; i < R * C; ++i) W[i] = std::sin(float(i) * 0.7f + 0.3f);
+    std::vector<float> orig_norms(C, 0.0f);
+    for (int j = 0; j < C; ++j) {
+        for (int i = 0; i < R; ++i) orig_norms[j] += W[i * C + j] * W[i * C + j];
+        orig_norms[j] = std::sqrt(orig_norms[j]);
+    }
+    apply_col_orth_f32(W.data(), R, C, r.data(), 1.0f);
+    for (int j = 0; j < C; ++j) {
+        float dot = 0.0f, nsq = 0.0f;
+        for (int i = 0; i < R; ++i) {
+            dot += r[i] * W[i * C + j];
+            nsq += W[i * C + j] * W[i * C + j];
+        }
+        if (std::fabs(dot) > 1e-5f) throw std::runtime_error("column not orthogonal to r at alpha=1");
+        if (std::fabs(std::sqrt(nsq) - orig_norms[j]) > 1e-5f) throw std::runtime_error("column L2 norm not preserved");
+    }
+
+    // 4. Reject bad bounds & missing files.
+    expect_throws("missing npz", [&]() { AbliterationPlan::load({(td.path / "nope.npz").string(), 1.0f, 16, 39, 0.35f}); });
+    expect_throws("bad strength > 2", [&]() { AbliterationPlan::load({npz.string(), 2.5f, 16, 39, 0.35f}); });
+    expect_throws("bad strength < 0", [&]() { AbliterationPlan::load({npz.string(), -0.5f, 16, 39, 0.35f}); });
+    expect_throws("bad layers", [&]() { AbliterationPlan::load({npz.string(), 1.0f, 0, 39, 0.35f}); });
+}
+
 } // namespace
 
 int main() {
     test_safetensors_bounds_and_parser();
     test_engram_coalesced_parity();
     test_prefix_cache_image_spans();
+    test_abliteration_loader_and_math();
     std::cout << "hy41 unit tests passed\n";
     return 0;
 }

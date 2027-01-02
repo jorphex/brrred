@@ -98,7 +98,8 @@ class _Hy41Resident:
     """Resident 3-GPU native HY4.1 Flash MXFP4 + DFly 2.1 subprocess (single-slot or multi-slot)."""
 
     def __init__(self, binary: Path, model_dir: Path, *, max_ctx: int = 262144, spec_k: int = 5,
-                 cache_ram_gb: int = 4, max_concurrent: int = 1, gpus: str | None = None):
+                 cache_ram_gb: int = 4, max_concurrent: int = 1, gpus: str | None = None,
+                 abliterate: Path | None = None, abliterate_strength: float = 1.0):
         self.binary = binary
         self.model_dir = model_dir
         self.max_ctx = max_ctx
@@ -106,6 +107,8 @@ class _Hy41Resident:
         self.cache_ram_gb = cache_ram_gb or 4
         self.max_concurrent = max_concurrent
         self.gpus = gpus
+        self.abliterate = abliterate
+        self.abliterate_strength = abliterate_strength
         self.lock = threading.Lock()
         self.stdin_lock = threading.Lock()
         self._q_lock = threading.Lock()
@@ -154,6 +157,9 @@ class _Hy41Resident:
                "--spec-k", str(self.spec_k), "--cache-ram-gb", str(self.cache_ram_gb), "--serve"]
         if self.max_concurrent > 1:
             cmd.extend(["--max-concurrent", str(self.max_concurrent)])
+        if self.abliterate is not None:
+            cmd.extend(["--abliterate", str(self.abliterate),
+                        "--abliterate-strength", f"{self.abliterate_strength:g}"])
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -669,7 +675,8 @@ class SupervisedModel(ChatModel):
                  prefill_chunk=None, swift_context=None, resident=False, reuse_prefix=False,
                  mirror=False, mirror_three=False, gpus=None, production=False, max_output_tokens=None,
                  checkpoint_step=0, cache_slots=1, cache_generated=False, sample_depth=None,
-                 cache_ram_gb=0, lora=None, lora_scale=1.0, max_concurrent=1, mmproj=None):
+                 cache_ram_gb=0, lora=None, lora_scale=1.0, max_concurrent=1, mmproj=None,
+                 abliterate=None, abliterate_strength=1.0):
         self.production = production
         self.total_slots = max_concurrent
         self.has_vision = mmproj is not None
@@ -790,7 +797,8 @@ class SupervisedModel(ChatModel):
             if hy41_production:
                 self.session = _Hy41Resident(binary, model, max_ctx=262144, spec_k=depth,
                                              cache_ram_gb=cache_ram_gb or 4, max_concurrent=max_concurrent,
-                                             gpus=gpus)
+                                             gpus=gpus, abliterate=abliterate,
+                                             abliterate_strength=abliterate_strength)
                 return
             from src.models.glimmer.client import Production
             self.command[1] = f"{family}-production"
@@ -905,6 +913,10 @@ def main(argv=None):
     model_group.add_argument("--lora", type=str, help="GGUF LoRA adapter file(s), comma-separated for stacking")
     model_group.add_argument("--lora-scale", type=str, default="1.0",
                              help="LoRA multiplier scale(s), comma-separated to match --lora (default 1.0)")
+    model_group.add_argument("--abliterate", type=Path,
+                             help="optional HY4.1 refusal-direction .npz applied in-place at load time (0 runtime overhead)")
+    model_group.add_argument("--abliterate-strength", type=float, default=1.0,
+                             help="HY4.1 abliteration strength multiplier (default 1.0, range 0..2)")
     model_group.add_argument("--gpus", action="append", metavar="BDF[,BDF...]",
                              help="comma-separated PCI addresses, primary GPU first (auto-discovered by default)")
     model_group.add_argument("--binary", type=Path,
@@ -1027,6 +1039,13 @@ def main(argv=None):
         lora_arg = ",".join(str(lp.absolute()) for lp in lora_paths)
         if len(lora_paths) == 1:
             lora_arg = lora_paths[0].absolute()
+    if args.abliterate is not None:
+        if not hy41_production:
+            parser.error("--abliterate requires HY4.1 --serve-production")
+        if not args.abliterate.is_file():
+            parser.error(f"--abliterate file not found: {args.abliterate}")
+        if not 0.0 <= args.abliterate_strength <= 2.0:
+            parser.error("--abliterate-strength must be in [0.0, 2.0]")
     if args.queue_size < 0:
         parser.error("--queue-size must be nonnegative")
     if args.max_concurrent > 1 and not (args.serve_production and args.family in ("glimmer", "hy41")):
@@ -1073,7 +1092,9 @@ def main(argv=None):
                             lora=lora_arg,
                             lora_scale=args.lora_scale,
                             max_concurrent=args.max_concurrent,
-                            mmproj=args.mmproj.absolute() if args.mmproj else None)
+                            mmproj=args.mmproj.absolute() if args.mmproj else None,
+                            abliterate=args.abliterate.absolute() if args.abliterate else None,
+                            abliterate_strength=args.abliterate_strength)
 
     shutdown_error = None
 

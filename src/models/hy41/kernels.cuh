@@ -160,6 +160,81 @@ static __global__ void hy41_quant_bf16_to_mxfp8(
     if (lane == 0) dst_s[blk] = sb;
 }
 
+// Load-time column-wise norm-preserving rank-1 orthogonalization in BF16 [rows, cols] (row-major).
+// Runs in-place on q_stage before hy41_quant_bf16_to_mxfp8 (0 extra VRAM, exact FP32 math).
+static __global__ void hy41_abliterate_bf16_cols(
+    uint16_t *__restrict__ W,
+    int rows,
+    int cols,
+    const float *__restrict__ r_unit,
+    float alpha) {
+    const int col = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (col >= cols) return;
+    float proj = 0.0f;
+    float orig_sq = 0.0f;
+    for (int i = 0; i < rows; ++i) {
+        const float w = bf16_to_f32(W[size_t(i) * cols + col]);
+        proj += r_unit[i] * w;
+        orig_sq += w * w;
+    }
+    const float new_sq = fmaxf(0.0f, orig_sq - alpha * (2.0f - alpha) * proj * proj);
+    const float col_scale = (orig_sq > 0.0f) ? (sqrtf(orig_sq) / (sqrtf(new_sq) + 1e-8f)) : 1.0f;
+    for (int i = 0; i < rows; ++i) {
+        const float w = bf16_to_f32(W[size_t(i) * cols + col]);
+        W[size_t(i) * cols + col] = f32_to_bf16((w - alpha * r_unit[i] * proj) * col_scale);
+    }
+}
+
+// Load-time column-wise norm-preserving rank-1 orthogonalization in-place on MXFP8 [rows, cols] (cols % 32 == 0).
+// 1 warp (32 lanes) owns 1 MXFP8 column-group of 32 columns across all `rows` -> 0 LDS, 0 extra VRAM.
+static __global__ void hy41_abliterate_mxfp8_cols(
+    uint8_t *__restrict__ W,
+    uint8_t *__restrict__ S,
+    int rows,
+    int cols,
+    const float *__restrict__ r_unit,
+    float alpha) {
+    const int grp = int(blockIdx.x);
+    const int n_grp = cols >> 5;
+    if (grp >= n_grp) return;
+    const int lane = int(threadIdx.x);
+    const int col = (grp << 5) + lane;
+    float proj = 0.0f;
+    float orig_sq = 0.0f;
+    for (int i = 0; i < rows; ++i) {
+        const float sc = e8m0_to_f32(S[size_t(i) * n_grp + grp]);
+        const float w = fp8_e4m3_to_f32(W[size_t(i) * cols + col]) * sc;
+        proj += r_unit[i] * w;
+        orig_sq += w * w;
+    }
+    const float new_sq = fmaxf(0.0f, orig_sq - alpha * (2.0f - alpha) * proj * proj);
+    const float col_scale = (orig_sq > 0.0f) ? (sqrtf(orig_sq) / (sqrtf(new_sq) + 1e-8f)) : 1.0f;
+    for (int i = 0; i < rows; ++i) {
+        const size_t s_idx = size_t(i) * n_grp + grp;
+        const size_t w_idx = size_t(i) * cols + col;
+        const float sc = e8m0_to_f32(S[s_idx]);
+        const float w = fp8_e4m3_to_f32(W[w_idx]) * sc;
+        const float wn = (w - alpha * r_unit[i] * proj) * col_scale;
+        float am = fabsf(wn);
+        for (int off = 16; off; off >>= 1) am = fmaxf(am, __shfl_xor(am, off, 32));
+        uint8_t sb = 0;
+        uint8_t qb = 0;
+        if (am > 0.0f) {
+            const float need = am * (1.0f / 448.0f);
+            uint32_t u;
+            __builtin_memcpy(&u, &need, 4);
+            int e = int((u >> 23) & 0xFFu);
+            if (u & 0x7FFFFFu) ++e;
+            if (e < 113) e = 113;
+            if (e > 254) e = 254;
+            sb = uint8_t(e);
+            qb = f32_to_fp8_e4m3(wn / e8m0_to_f32(sb));
+        }
+        W[w_idx] = qb;
+        if (lane == 0) S[s_idx] = sb;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RDNA4 BAR Spin-Barrier & peer copy
 // ---------------------------------------------------------------------------

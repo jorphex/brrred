@@ -40,6 +40,7 @@ int main(int argc, char **argv) try {
     int spec_k = 5;
     float conf_thresh = 0.72f;
     size_t cache_ram_gb = 4;
+    engine::hy41::AbliterationConfig ablit_cfg{};
     std::vector<int32_t> prompt_ids;
     struct PendingImg { int offset, gh, gw; std::string path; };
     std::vector<PendingImg> cli_images;
@@ -63,6 +64,20 @@ int main(int argc, char **argv) try {
             cache_ram_gb = size_t(std::max(0, std::atoi(argv[++i])));
         } else if (a == "--max-concurrent" && i + 1 < argc) {
             max_concurrent = std::max(1, std::min(4, std::atoi(argv[++i])));
+        } else if (a == "--abliterate" && i + 1 < argc) {
+            ablit_cfg.npz_path = argv[++i];
+        } else if (a == "--abliterate-strength" && i + 1 < argc) {
+            ablit_cfg.strength = float(std::atof(argv[++i]));
+        } else if (a == "--abliterate-layers" && i + 1 < argc) {
+            std::string spec = argv[++i];
+            auto sep = spec.find(':');
+            if (sep == std::string::npos) sep = spec.find('-');
+            if (sep == std::string::npos) {
+                std::fprintf(stderr, "invalid --abliterate-layers (expected min:max): %s\n", spec.c_str());
+                return 1;
+            }
+            ablit_cfg.layer_min = std::atoi(spec.substr(0, sep).c_str());
+            ablit_cfg.layer_max = std::atoi(spec.substr(sep + 1).c_str());
         } else if (a == "--serve") {
             serve_mode = true;
             use_spec = true;
@@ -85,7 +100,7 @@ int main(int argc, char **argv) try {
     }
 
     const auto t_load0 = Clock::now();
-    engine::hy41::Hy41Engine eng(model_dir, max_ctx, max_concurrent);
+    engine::hy41::Hy41Engine eng(model_dir, max_ctx, max_concurrent, ablit_cfg);
     eng.set_kv_pool_limit_gb(cache_ram_gb);
     const double load_s = std::chrono::duration<double>(Clock::now() - t_load0).count();
     std::fprintf(serve_mode ? stderr : stdout, "loaded in %.2f s (max_ctx=%d)\n", load_s, max_ctx);

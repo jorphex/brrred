@@ -162,6 +162,7 @@ struct PinnedBuf {
 
 #include "models/hy41/vision.hpp"
 #include "models/hy41/prefix_cache.hpp"
+#include "models/hy41/abliteration.hpp"
 
 namespace engine::hy41 {
 
@@ -397,6 +398,7 @@ public:
     std::vector<ImageSpan> img_spans_;
     std::vector<int32_t> init_dfly_top_g_;
     double engram_ms_ = 0.0;
+    AbliterationPlan ablit_;
     std::unique_ptr<Hy41VisionEncoder> vision_;
 
     void sync_rope_delta() {
@@ -1879,13 +1881,20 @@ public:
     }
 
 public:
-    Hy41Engine(const std::string &model_dir, int max_ctx = 131072, int vram_slots = 1)
+    Hy41Engine(const std::string &model_dir, int max_ctx = 131072, int vram_slots = 1,
+               const AbliterationConfig &ablit_cfg = {})
         : max_ctx_(max_ctx),
           vram_slots_(std::max(1, std::min(4, vram_slots))),
           slice_cap_(max_ctx),
           total_blocks_(max_ctx >> kKvBlockShift),
           blk_used_(total_blocks_, 0),
           vram_meta_(vram_slots_) {
+        ablit_ = AbliterationPlan::load(ablit_cfg);
+        if (ablit_.enabled) {
+            std::fprintf(stderr, "abliteration active: L%d..%d strength=%.2f (%d layers, %d tensors)\n",
+                         ablit_.layer_min, ablit_.layer_max, ablit_.strength,
+                         ablit_.active_layers, ablit_.active_layers * 3);
+        }
         detail::require(total_blocks_ <= kMaxKvBlocks, "max_ctx exceeds paged KV block table capacity (262144)");
         int ndev = 0;
         hip_check(hipGetDeviceCount(&ndev), "hipGetDeviceCount");
@@ -4250,14 +4259,32 @@ private:
         auto &rk = ranks_[r];
         rk.arena.dev = r;
         auto st = rk.stream;
-        PinnedUploader up(r, st);
+        DevBuf<float> d_ablit_r;
         DevBuf<uint16_t> q_stage(r, 4096ULL * kHidden); // 24 MiB temp BF16 staging for load-time MXFP8 quant
+        PinnedUploader up(r, st); // destroyed first -> syncs `st` before q_stage / d_ablit_r free
+        if (ablit_.enabled) {
+            d_ablit_r = DevBuf<float>(r, size_t(kLayers) * kHidden);
+            hip_check(hipMemcpy(d_ablit_r.data(), ablit_.dirs.data(),
+                                size_t(kLayers) * kHidden * sizeof(float),
+                                hipMemcpyHostToDevice));
+        }
 
         auto alloc_mxfp8 = [&](const std::string &name, size_t rows, size_t cols, size_t row_begin,
-                               DevBuf<uint8_t> &dst_w, DevBuf<uint8_t> &dst_s) {
+                               DevBuf<uint8_t> &dst_w, DevBuf<uint8_t> &dst_s,
+                               const float *ablit_r = nullptr, float ablit_alpha = 0.0f) {
             dst_w = rk.arena.alloc<uint8_t>(rows * cols);
             dst_s = rk.arena.alloc<uint8_t>(rows * (cols / 32));
             const size_t max_rows = (4096ULL * kHidden) / cols;
+            if (ablit_r && ablit_alpha > 0.0f) {
+                detail::require(rows <= max_rows && row_begin == 0, "abliteration requires full [3072, cols] matrix in q_stage");
+                up.upload_slice(sf, name, 0, rows * cols * 2, q_stage.data());
+                hy41_abliterate_bf16_cols<<<(int(cols) + 255) / 256, 256, 0, st>>>(
+                    q_stage.data(), int(rows), int(cols), ablit_r, ablit_alpha);
+                const size_t n_blk = rows * (cols / 32);
+                hy41_quant_bf16_to_mxfp8<<<(n_blk + 7) / 8, 256, 0, st>>>(
+                    q_stage.data(), dst_w.data(), dst_s.data(), n_blk);
+                return;
+            }
             for (size_t r0 = 0; r0 < rows; r0 += max_rows) {
                 const size_t rc = std::min(max_rows, rows - r0);
                 up.upload_slice(sf, name, (row_begin + r0) * cols * 2, rc * cols * 2, q_stage.data());
@@ -4431,6 +4458,11 @@ private:
                                     h_beg * 256, QD, 1, L.o_w.data());
                 up.upload_col_slice(sf, p + "self_attn.o_proj.weight_scale", kHidden, (tot_NH * 256) / 32,
                                     (h_beg * 256) / 32, QD / 32, 1, L.o_s.data());
+                if (ablit_.enabled && ablit_.alpha[il] > 0.0f) {
+                    hy41_abliterate_mxfp8_cols<<<QD / 32, 32, 0, st>>>(
+                        L.o_w.data(), L.o_s.data(), kHidden, QD,
+                        d_ablit_r.data() + size_t(il) * kHidden, ablit_.alpha[il]);
+                }
             }
 
             L.cache_cap = L.is_swa ? kSwaCacheCap : max_ctx_;
@@ -4465,8 +4497,11 @@ private:
             } else {
                 L.router_w   = alloc_bf16(p + "mlp.gate.weight", 512 * kHidden);
                 L.router_b   = alloc_f32(p + "mlp.gate.e_score_correction_bias", 512);
+                const float *ab_r = (ablit_.enabled && ablit_.alpha[il] > 0.0f)
+                                        ? (d_ablit_r.data() + size_t(il) * kHidden) : nullptr;
+                const float ab_a = ablit_.enabled ? ablit_.alpha[il] : 0.0f;
                 alloc_mxfp8(p + "mlp.routed_expert_down_proj.weight", 1536, kHidden, 0, L.r_down_w, L.r_down_s);
-                alloc_mxfp8(p + "mlp.routed_expert_up_proj.weight", kHidden, 1536, 0, L.r_up_w, L.r_up_s);
+                alloc_mxfp8(p + "mlp.routed_expert_up_proj.weight", kHidden, 1536, 0, L.r_up_w, L.r_up_s, ab_r, ab_a);
                 L.combine_ln = alloc_bf16(p + "mlp.combine_output_norm.weight", kHidden);
 
                 const size_t eb = kExpBegin[r], en = kExpEnd[r] - kExpBegin[r];
@@ -4481,7 +4516,7 @@ private:
 
                 alloc_mxfp8(p + "mlp.shared_experts.gate_proj.weight", 1536, kHidden, 0, L.sh_gate_w, L.sh_gate_s);
                 alloc_mxfp8(p + "mlp.shared_experts.up_proj.weight",   1536, kHidden, 0, L.sh_up_w,   L.sh_up_s);
-                alloc_mxfp8(p + "mlp.shared_experts.down_proj.weight", kHidden, 1536, 0, L.sh_down_w, L.sh_down_s);
+                alloc_mxfp8(p + "mlp.shared_experts.down_proj.weight", kHidden, 1536, 0, L.sh_down_w, L.sh_down_s, ab_r, ab_a);
             }
         }
 
