@@ -355,18 +355,24 @@ class HipDeterminismInvariantsTest(unittest.TestCase):
             "decode_exec hy41_spec_commit_state must precede final hy41_p2p_barrier",
         )
 
-        # 4. KV/DSA/img_sig state hygiene: reuse_prefix tracks idx_ring_valid_from, reset/invalidate
-        #    reset dfly_top_g, and prefill_with_images records img_sig_ before prefill.
+        # 4. KV/DSA/image-prefix state hygiene: reuse_prefix tracks idx_ring_valid_from and uses
+        #    prefix-aware clamp_prefix_for_images, reset/invalidate reset dfly_top_g,
+        #    prefill_with_images prepares img_spans_ before prefill, and hy41-target chunks image prefills.
         hy_eng = tp[tp.find("class Hy41Engine") :]
         reuse_body = _extract_function_body(hy_eng, "int reuse_prefix")
         self.assertIn("idx_ring_valid_from", reuse_body)
+        self.assertIn("clamp_prefix_for_images(", reuse_body)
         for fn in ("void reset", "void invalidate_vram_slot"):
             self.assertIn("reset_slot_dfly_top_g(", _extract_function_body(hy_eng, fn))
+        prep_body = _extract_function_body(hy_eng, "void prepare_image_prefill")
+        self.assertIn("img_spans_ = spans", prep_body)
         pwi_body = _extract_function_body(hy_eng, "int32_t prefill_with_images")
-        sig_pos = pwi_body.find("img_sig_ = img_sig")
+        prep_pos = pwi_body.find("prepare_image_prefill(")
         fwd_pos = pwi_body.find("forward_tile_with_engram(")
-        self.assertNotEqual(sig_pos, -1)
-        self.assertLess(sig_pos, fwd_pos, "prefill_with_images must set img_sig_ before prefill")
+        self.assertNotEqual(prep_pos, -1)
+        self.assertLess(prep_pos, fwd_pos, "prefill_with_images must call prepare_image_prefill before prefill")
+        self.assertIn("pick_best_vram_slot(", target)
+        self.assertIn("prefill_image_chunk(", target)
 
         # 5. IPC stdout purity: serve_mode must never emit non-protocol output to stdout.
         serve_start = target.find("if (serve_mode)")

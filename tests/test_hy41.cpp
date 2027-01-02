@@ -1,4 +1,5 @@
 #include "models/hy41/safetensors.hpp"
+#include "models/hy41/prefix_cache.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -196,11 +197,74 @@ void test_engram_coalesced_parity() {
     if (ref_b != got_b || ref_v != got_v) throw std::runtime_error("fetch_mod_batch_multi mismatch");
 }
 
+void test_prefix_cache_image_spans() {
+    using namespace engine::hy41;
+
+    // 1. Appending a new image (0 -> 1 and 1 -> 2) preserves the entire preceding prefix.
+    const ImageSpan img0{80000, (16 / 2) * ((16 / 2) + 1), 16, 16, 0x1111ULL};   // count = 72
+    const ImageSpan img1{115500, (64 / 2) * ((64 / 2) + 1), 64, 64, 0x2222ULL};  // count = 1056
+    if (clamp_prefix_for_images(115075, {}, {img1}) != 115075)
+        throw std::runtime_error("0->1 appended image should keep full prefix");
+    if (clamp_prefix_for_images(115075, {img0}, {img0, img1}) != 115075)
+        throw std::runtime_error("1->2 appended image should keep full prefix including img0");
+
+    // 2. Cross-chat text prompt reusing prefix before an image in a vision chat.
+    if (clamp_prefix_for_images(15472, {img0}, {}) != 15472)
+        throw std::runtime_error("text chat should reuse shared prefix before img0");
+    if (clamp_prefix_for_images(90000, {img0}, {}) != 80000)
+        throw std::runtime_error("text chat must clamp at removed image offset");
+
+    // 3. Pixel edit in img0 invalidates from img0.offset onward (never reuses stale image KV).
+    ImageSpan img0_edited = img0;
+    img0_edited.hash = 0x9999ULL;
+    if (clamp_prefix_for_images(115075, {img0}, {img0_edited, img1}) != 80000)
+        throw std::runtime_error("edited image must clamp at img0.offset");
+
+    // 4. Token match landing inside an image clamps cleanly to img.offset.
+    if (clamp_prefix_for_images(80010, {img0}, {img0}) != 80000)
+        throw std::runtime_error("mid-image raw_c must clamp to img.offset");
+
+    // 4b. align4 mode for multimodal requests keeps cached 4-aligned and never inside an image.
+    if (clamp_prefix_for_images(115075, {img0}, {img0, img1}, true) != 115072)
+        throw std::runtime_error("align4 must align appended-image prefix to multiple of 4");
+    const ImageSpan unaligned_img{101, 12, 6, 6, 0x3333ULL}; // ends at 113 (non-4-aligned!)
+    if (clamp_prefix_for_images(113, {unaligned_img}, {unaligned_img, img1}, true) != 100)
+        throw std::runtime_error("align4 must skip back past image ending at non-4-aligned pos");
+    if (!pos_inside_image_span({unaligned_img}, 105) || pos_inside_image_span({unaligned_img}, 101) ||
+        pos_inside_image_span({unaligned_img}, 113))
+        throw std::runtime_error("pos_inside_image_span boundary mismatch");
+
+    // 5. prefix_image_spans + compute_rope_delta must match build_mrope_positions exactly.
+    std::vector<int32_t> pos3;
+    const int rd0 = build_mrope_positions(100, {}, pos3);
+    if (rd0 != 0 || compute_rope_delta({}) != 0)
+        throw std::runtime_error("empty image rope_delta mismatch");
+
+    const ImageSpan s0{10, 12, 6, 6, 0xAAAAULL};  // rows=3, cols=4, count=12, step=4, delta=-8
+    const ImageSpan s1{30, 6, 4, 4, 0xBBBBULL};   // rows=2, cols=3, count=6,  step=3, delta=-3
+    const int rd1 = build_mrope_positions(50, {s0}, pos3);
+    if (rd1 != compute_rope_delta({s0}) || rd1 != -8)
+        throw std::runtime_error("1-image rope_delta mismatch");
+    const int rd2 = build_mrope_positions(36, {s0, s1}, pos3); // ends right at s1 end!
+    if (rd2 != compute_rope_delta({s0, s1}) || rd2 != -11)
+        throw std::runtime_error("2-image trailing rope_delta mismatch");
+    if (prefix_image_spans({s0, s1}, 25).size() != 1 || prefix_image_spans({s0, s1}, 36).size() != 2)
+        throw std::runtime_error("prefix_image_spans boundary mismatch");
+    if (!images_match_prefix({s0}, {s0, s1}, 25) || images_match_prefix({s0}, {s0, s1}, 36))
+        throw std::runtime_error("images_match_prefix mismatch");
+
+    // 6. Overlapping / OOB image spans rejected.
+    const ImageSpan bad_overlap{15, 6, 4, 4, 0xCCCCULL};
+    expect_throws("overlapping image spans", [&]() { build_mrope_positions(50, {s0, bad_overlap}, pos3); });
+    expect_throws("OOB image span", [&]() { build_mrope_positions(35, {s0, s1}, pos3); });
+}
+
 } // namespace
 
 int main() {
     test_safetensors_bounds_and_parser();
     test_engram_coalesced_parity();
+    test_prefix_cache_image_spans();
     std::cout << "hy41 unit tests passed\n";
     return 0;
 }

@@ -117,7 +117,7 @@ int main(int argc, char **argv) try {
         std::fflush(stdout);
         std::string line;
         std::vector<PendingImg> pending_imgs;
-        uint64_t last_img_sig = 0;
+        std::vector<engine::hy41::ImageSpan> last_img_spans;
         int req_n_lp = 0;
         auto emit_tok = [&](int32_t t) {
             if (req_n_lp > 0 && !eng.last_logprobs().empty()) {
@@ -224,12 +224,14 @@ int main(int argc, char **argv) try {
                 int eff_k = 0;
                 int req_n_lp = 0;
                 int32_t cur_tok = 0;
-                uint64_t img_sig = 0;
+                std::vector<engine::hy41::ImageSpan> img_spans;
                 double pp_tps = 0.0;
                 Clock::time_point t_tg0;
                 bool cancelled = false;
                 bool prefilling = false;
                 std::vector<int32_t> prompt_ids;
+                std::vector<engine::hy41::ImageInput> enc_imgs;
+                std::vector<int32_t> pos3_full;
                 int pp_off = 0;
                 Clock::time_point t_pp0;
                 int vram_slot = -1; // >=0: resident in VRAM slice (0 ms swap); -1: host-spilled (long_mode)
@@ -361,15 +363,6 @@ int main(int argc, char **argv) try {
                 return mask;
             };
 
-            auto pick_free_vram_slot = [&]() -> int {
-                for (int vs = 0; vs < eng.vram_slots(); ++vs) {
-                    bool used = false;
-                    for (const auto &s : active) if (s.vram_slot == vs) { used = true; break; }
-                    if (!used) return vs;
-                }
-                return -1;
-            };
-
             auto save_resident_if_any = [&]() {
                 if (resident_id < 0) return;
                 for (auto &s : active) {
@@ -468,12 +461,26 @@ int main(int argc, char **argv) try {
                     const auto t_pp0 = Clock::now();
                     int cached = 0;
                     int32_t first_tok = -1;
-                    uint64_t sig = 0;
+                    std::vector<engine::hy41::ImageSpan> req_spans;
+                    std::vector<std::vector<uint8_t>> rgbs;
                     int assigned_vs = -1;
+                    bool slot_claimed = false;
                     try {
+                        if (!qr.imgs.empty()) {
+                            std::stable_sort(qr.imgs.begin(), qr.imgs.end(),
+                                             [](const PendingImg &a, const PendingImg &b) { return a.offset < b.offset; });
+                            rgbs.resize(qr.imgs.size());
+                            req_spans.reserve(qr.imgs.size());
+                            for (size_t i = 0; i < qr.imgs.size(); ++i) {
+                                const auto &pi = qr.imgs[i];
+                                const int count = (pi.gh >> 1) * ((pi.gw >> 1) + 1);
+                                const uint64_t h = read_rgb_hash(pi.path, pi.offset, pi.gh, pi.gw, rgbs[i]);
+                                req_spans.push_back(engine::hy41::ImageSpan{pi.offset, count, pi.gh, pi.gw, h});
+                            }
+                        }
                         const uint8_t amask = active_vram_mask();
                         if (!long_mode) {
-                            assigned_vs = pick_free_vram_slot();
+                            assigned_vs = eng.pick_best_vram_slot(qr.ids.data(), n_p, req_spans, amask);
                             if (assigned_vs < 0 || !eng.can_fit_vram_slot(assigned_vs, n_p + 1, amask)) {
                                 enter_long_mode(-1);
                                 assigned_vs = -1;
@@ -485,51 +492,19 @@ int main(int argc, char **argv) try {
                             save_resident_if_any();
                             eng.select_vram_slot(0);
                         }
+                        slot_claimed = true;
                         eng.set_sampling(qr.sp);
                         const uint8_t reuse_mask = (!long_mode && assigned_vs >= 0) ? uint8_t(amask | (1u << assigned_vs)) : 0u;
-                        if (qr.imgs.empty()) {
-                            cached = eng.reuse_prefix(qr.ids.data(), n_p, 0, reuse_mask);
-                            if (!long_mode && assigned_vs >= 0 &&
-                                !eng.ensure_slot_blocks(assigned_vs, n_p + 1, reuse_mask)) {
-                                enter_long_mode(-1);
-                                assigned_vs = -1;
-                                eng.set_sampling(qr.sp);
-                                cached = eng.reuse_prefix(qr.ids.data(), n_p);
-                            }
-                            if (!long_mode && assigned_vs >= 0 && !active.empty() &&
-                                (n_p - cached) > engine::hy41::Hy41Engine::kMaxTile) {
-                                ActiveSlot slot{};
-                                slot.id = qr.id;
-                                slot.n_p = n_p;
-                                slot.cached = cached;
-                                slot.emitted = 0;
-                                slot.limit = std::min(qr.req_max, max_ctx - n_p);
-                                slot.eff_k = (qr.sp.n_logprobs > 0) ? 0 : qr.req_k;
-                                slot.req_n_lp = qr.sp.n_logprobs;
-                                slot.prefilling = true;
-                                slot.prompt_ids = std::move(qr.ids);
-                                slot.pp_off = cached;
-                                slot.t_pp0 = t_pp0;
-                                slot.vram_slot = assigned_vs;
-                                active.push_back(std::move(slot));
-                                resident_id = qr.id;
-                                continue;
-                            }
-                            first_tok = eng.prefill(qr.ids.data() + cached, n_p - cached, true);
-                        } else {
-                            std::vector<std::vector<uint8_t>> rgbs(qr.imgs.size());
-                            for (size_t i = 0; i < qr.imgs.size(); ++i)
-                                sig ^= read_rgb_hash(qr.imgs[i].path, qr.imgs[i].offset, qr.imgs[i].gh, qr.imgs[i].gw, rgbs[i]) + 0x9e3779b97f4a7c15ULL + (sig << 6) + (sig >> 2);
-                            if (sig == 0) sig = 1ULL;
-                            cached = eng.reuse_prefix(qr.ids.data(), n_p, sig, reuse_mask);
-                            if (!long_mode && assigned_vs >= 0 &&
-                                !eng.ensure_slot_blocks(assigned_vs, n_p + 1, reuse_mask)) {
-                                enter_long_mode(-1);
-                                assigned_vs = -1;
-                                eng.set_sampling(qr.sp);
-                                cached = eng.reuse_prefix(qr.ids.data(), n_p, sig);
-                            }
-                            std::vector<engine::hy41::ImageInput> enc_imgs;
+                        cached = eng.reuse_prefix(qr.ids.data(), n_p, req_spans, reuse_mask);
+                        if (!long_mode && assigned_vs >= 0 &&
+                            !eng.ensure_slot_blocks(assigned_vs, n_p + 1, reuse_mask)) {
+                            enter_long_mode(-1);
+                            assigned_vs = -1;
+                            eng.set_sampling(qr.sp);
+                            cached = eng.reuse_prefix(qr.ids.data(), n_p, req_spans);
+                        }
+                        std::vector<engine::hy41::ImageInput> enc_imgs;
+                        if (!qr.imgs.empty()) {
                             enc_imgs.reserve(qr.imgs.size());
                             for (size_t i = 0; i < qr.imgs.size(); ++i) {
                                 const auto &pi = qr.imgs[i];
@@ -539,7 +514,35 @@ int main(int argc, char **argv) try {
                                 if (pi.offset + count > cached) img.embeds = eng.encode_image(rgbs[i].data(), pi.gh, pi.gw);
                                 enc_imgs.push_back(std::move(img));
                             }
-                            first_tok = eng.prefill_with_images(qr.ids.data(), n_p, cached, enc_imgs, true, sig);
+                        }
+                        if (!long_mode && assigned_vs >= 0 &&
+                            (n_p - cached) > engine::hy41::Hy41Engine::kMaxTile) {
+                            ActiveSlot slot{};
+                            slot.id = qr.id;
+                            slot.n_p = n_p;
+                            slot.cached = cached;
+                            slot.emitted = 0;
+                            slot.limit = std::min(qr.req_max, max_ctx - n_p);
+                            slot.eff_k = (qr.sp.n_logprobs > 0) ? 0 : qr.req_k;
+                            slot.req_n_lp = qr.sp.n_logprobs;
+                            slot.prefilling = true;
+                            slot.prompt_ids = std::move(qr.ids);
+                            if (!enc_imgs.empty()) {
+                                eng.prepare_image_prefill(n_p, cached, enc_imgs, req_spans, slot.pos3_full);
+                                slot.enc_imgs = std::move(enc_imgs);
+                            }
+                            slot.img_spans = std::move(req_spans);
+                            slot.pp_off = cached;
+                            slot.t_pp0 = t_pp0;
+                            slot.vram_slot = assigned_vs;
+                            active.push_back(std::move(slot));
+                            resident_id = qr.id;
+                            continue;
+                        }
+                        if (enc_imgs.empty()) {
+                            first_tok = eng.prefill(qr.ids.data() + cached, n_p - cached, true);
+                        } else {
+                            first_tok = eng.prefill_with_images(qr.ids.data(), n_p, cached, enc_imgs, true, req_spans);
                         }
                     } catch (const std::exception &e) {
                         const std::string emsg = sanitize_err(e.what());
@@ -547,8 +550,10 @@ int main(int argc, char **argv) try {
                         std::printf("ERR %lld %s\n", (long long)qr.id, emsg.c_str());
                         std::fflush(stdout);
                         if (std::strstr(e.what(), "illegal memory access") || std::strstr(e.what(), "launch failure")) std::_Exit(1);
-                        eng.invalidate_vram_slot(assigned_vs >= 0 ? assigned_vs : 0);
-                        resident_id = -1;
+                        if (slot_claimed) {
+                            eng.invalidate_vram_slot(assigned_vs >= 0 ? assigned_vs : 0);
+                            resident_id = -1;
+                        }
                         continue;
                     }
                     const double pp_s = std::chrono::duration<double>(Clock::now() - t_pp0).count();
@@ -557,7 +562,7 @@ int main(int argc, char **argv) try {
                     std::fflush(stdout);
                     const int limit = std::min(qr.req_max, max_ctx - n_p);
                     if (first_tok == 120025 || limit <= 1) {
-                        try { eng.save_kv_snapshot(sig); } catch (const std::exception &e) {
+                        try { eng.save_kv_snapshot(req_spans); } catch (const std::exception &e) {
                             std::fprintf(stderr, "hy41 snapshot error (req %lld): %s\n", (long long)qr.id, e.what());
                         }
                         const char *why = (first_tok == 120025) ? "stop" : "length";
@@ -574,7 +579,7 @@ int main(int argc, char **argv) try {
                         slot.eff_k = (qr.sp.n_logprobs > 0) ? 0 : qr.req_k;
                         slot.req_n_lp = qr.sp.n_logprobs;
                         slot.cur_tok = first_tok;
-                        slot.img_sig = sig;
+                        slot.img_spans = std::move(req_spans);
                         slot.pp_tps = pp_tps;
                         slot.t_tg0 = Clock::now();
                         slot.vram_slot = assigned_vs;
@@ -591,7 +596,8 @@ int main(int argc, char **argv) try {
                         if (active[i].cancelled) {
                             const auto &s = active[i];
                             if (s.prefilling) {
-                                if (s.vram_slot >= 0) eng.invalidate_vram_slot(s.vram_slot);
+                                if (s.vram_slot >= 0 || resident_id == s.id)
+                                    eng.invalidate_vram_slot(s.vram_slot >= 0 ? s.vram_slot : 0);
                                 std::printf("DONE %lld %d %d 0 cancel 0.0 0.0\n",
                                             (long long)s.id, s.n_p, s.cached);
                             } else {
@@ -684,7 +690,7 @@ int main(int argc, char **argv) try {
                                 const double tg_tps = (tg_s > 0.0 && s.emitted > 1) ? double(s.emitted - 1) / tg_s : 0.0;
                                 try {
                                     eng.select_vram_slot(s.vram_slot);
-                                    eng.save_kv_snapshot(s.img_sig);
+                                    eng.save_kv_snapshot(s.img_spans);
                                 } catch (const std::exception &e) {
                                     std::fprintf(stderr, "hy41 snapshot error (req %lld): %s\n", (long long)s.id, e.what());
                                 }
@@ -780,7 +786,7 @@ int main(int argc, char **argv) try {
                             const double tg_s = std::chrono::duration<double>(Clock::now() - slot.t_tg0).count();
                             const double tg_tps = (tg_s > 0.0 && slot.emitted > 1) ? double(slot.emitted - 1) / tg_s : 0.0;
                             if (!slot.cancelled) {
-                                try { eng.save_kv_snapshot(slot.img_sig); } catch (const std::exception &e) {
+                                try { eng.save_kv_snapshot(slot.img_spans); } catch (const std::exception &e) {
                                     std::fprintf(stderr, "hy41 snapshot error (req %lld): %s\n", (long long)slot.id, e.what());
                                 }
                             }
@@ -797,11 +803,16 @@ int main(int argc, char **argv) try {
                     }
                 }
 
-                // Phase 2: Advance 1 prefill chunk (<= 1024 tokens) for the first prefilling slot
+                // Phase 2: Advance 1 prefill chunk (<= 1024 tokens) for the prefilling slot with
+                // shortest remaining prefill (SRPT), so short follow-ups finish in ~1s instead of
+                // waiting behind a long cold prefill.
                 if (has_prefilling) {
                     int pp_idx = -1;
+                    int best_rem = INT32_MAX;
                     for (size_t i = 0; i < active.size(); ++i) {
-                        if (active[i].prefilling) { pp_idx = int(i); break; }
+                        if (!active[i].prefilling) continue;
+                        const int r = active[i].n_p - active[i].pp_off;
+                        if (r < best_rem) { best_rem = r; pp_idx = int(i); }
                     }
                     if (pp_idx >= 0) {
                         auto &ps = active[pp_idx];
@@ -821,7 +832,10 @@ int main(int argc, char **argv) try {
                             const int next_ck = ((ps.pp_off / engine::hy41::Hy41Engine::kSwaCkptStep) + 1) * engine::hy41::Hy41Engine::kSwaCkptStep;
                             if (ps.pp_off + t > next_ck) t = next_ck - ps.pp_off;
                             const bool is_final = (ps.pp_off + t == ps.n_p);
-                            const int32_t tok = eng.prefill_chunk(ps.prompt_ids.data() + ps.pp_off, t, is_final);
+                            const int32_t tok = ps.enc_imgs.empty()
+                                ? eng.prefill_chunk(ps.prompt_ids.data() + ps.pp_off, t, is_final)
+                                : eng.prefill_image_chunk(ps.prompt_ids.data(), ps.pp_off, t, is_final,
+                                                          ps.pos3_full, ps.n_p, ps.enc_imgs);
                             ps.pp_off += t;
                             if (is_final) {
                                 const double pp_s = std::chrono::duration<double>(Clock::now() - ps.t_pp0).count();
@@ -829,13 +843,17 @@ int main(int argc, char **argv) try {
                                 ps.prefilling = false;
                                 ps.prompt_ids.clear();
                                 ps.prompt_ids.shrink_to_fit();
+                                ps.enc_imgs.clear();
+                                ps.enc_imgs.shrink_to_fit();
+                                ps.pos3_full.clear();
+                                ps.pos3_full.shrink_to_fit();
                                 emit_tok_id(ps.id, ps.req_n_lp, tok);
                                 std::fflush(stdout);
                                 ps.cur_tok = tok;
                                 ps.emitted = 1;
                                 ps.t_tg0 = Clock::now();
                                 if (tok == 120025 || ps.limit <= 1) {
-                                    try { eng.save_kv_snapshot(ps.img_sig); } catch (const std::exception &e) {
+                                    try { eng.save_kv_snapshot(ps.img_spans); } catch (const std::exception &e) {
                                         std::fprintf(stderr, "hy41 snapshot error (req %lld): %s\n", (long long)ps.id, e.what());
                                     }
                                     const char *why = (tok == 120025) ? "stop" : "length";
@@ -936,17 +954,22 @@ int main(int argc, char **argv) try {
                 int cached = 0;
                 int32_t first_tok = -1;
                 if (pending_imgs.empty()) {
-                    last_img_sig = 0;
+                    last_img_spans.clear();
                     cached = eng.reuse_prefix(ids.data(), n_p);
                     first_tok = eng.prefill(ids.data() + cached, n_p - cached, true);
                 } else {
+                    std::stable_sort(pending_imgs.begin(), pending_imgs.end(),
+                                     [](const PendingImg &a, const PendingImg &b) { return a.offset < b.offset; });
                     std::vector<std::vector<uint8_t>> rgbs(pending_imgs.size());
-                    uint64_t sig = 0;
+                    std::vector<engine::hy41::ImageSpan> req_spans;
+                    req_spans.reserve(pending_imgs.size());
                     for (size_t i = 0; i < pending_imgs.size(); ++i) {
-                        sig ^= read_rgb_hash(pending_imgs[i].path, pending_imgs[i].offset, pending_imgs[i].gh, pending_imgs[i].gw, rgbs[i]) + 0x9e3779b97f4a7c15ULL + (sig << 6) + (sig >> 2);
+                        const auto &pi = pending_imgs[i];
+                        const int count = (pi.gh >> 1) * ((pi.gw >> 1) + 1);
+                        const uint64_t h = read_rgb_hash(pi.path, pi.offset, pi.gh, pi.gw, rgbs[i]);
+                        req_spans.push_back(engine::hy41::ImageSpan{pi.offset, count, pi.gh, pi.gw, h});
                     }
-                    if (sig == 0) sig = 1ULL;
-                    cached = eng.reuse_prefix(ids.data(), n_p, sig);
+                    cached = eng.reuse_prefix(ids.data(), n_p, req_spans);
                     std::vector<engine::hy41::ImageInput> enc_imgs;
                     enc_imgs.reserve(pending_imgs.size());
                     for (size_t i = 0; i < pending_imgs.size(); ++i) {
@@ -961,9 +984,9 @@ int main(int argc, char **argv) try {
                         }
                         enc_imgs.push_back(std::move(img));
                     }
-                    last_img_sig = sig;
+                    last_img_spans = req_spans;
                     pending_imgs.clear();
-                    first_tok = eng.prefill_with_images(ids.data(), n_p, cached, enc_imgs, true, sig);
+                    first_tok = eng.prefill_with_images(ids.data(), n_p, cached, enc_imgs, true, req_spans);
                 }
                 const double pp_s = std::chrono::duration<double>(Clock::now() - t_pp0).count();
                 const double pp_tps = (pp_s > 0.0) ? double(n_p - cached) / pp_s : 0.0;
@@ -1002,7 +1025,7 @@ int main(int argc, char **argv) try {
                 }
                 const double tg_s = std::chrono::duration<double>(Clock::now() - t_tg0).count();
                 const double tg_tps = (tg_s > 0.0 && emitted > 1) ? double(emitted - 1) / tg_s : 0.0;
-                if (!g_cancel_req) eng.save_kv_snapshot(last_img_sig);
+                if (!g_cancel_req) eng.save_kv_snapshot(last_img_spans);
                 const char *why = hit_stop ? "stop" : (g_cancel_req ? "cancel" : "length");
                 std::printf("DONE %d %d %d %s %.1f %.1f\n", n_p, cached, emitted, why, pp_tps, tg_tps);
                 std::fflush(stdout);

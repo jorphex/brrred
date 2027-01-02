@@ -161,6 +161,7 @@ struct PinnedBuf {
 } // namespace engine::hy41
 
 #include "models/hy41/vision.hpp"
+#include "models/hy41/prefix_cache.hpp"
 
 namespace engine::hy41 {
 
@@ -393,7 +394,7 @@ public:
     int swa_valid_from_ = 0;
     int idx_ring_valid_from_ = 0;
     int rope_delta_ = 0;
-    uint64_t img_sig_ = 0;
+    std::vector<ImageSpan> img_spans_;
     std::vector<int32_t> init_dfly_top_g_;
     double engram_ms_ = 0.0;
     std::unique_ptr<Hy41VisionEncoder> vision_;
@@ -1007,7 +1008,7 @@ public:
         int swa_valid_from = 0;
         int idx_ring_valid_from = 0;
         int rope_delta = 0;
-        uint64_t img_sig = 0;
+        std::vector<ImageSpan> img_spans;
         std::vector<int32_t> history;
         std::vector<SwaCheckpoint> swa_ckpts;
         SamplingParams sampling;
@@ -1024,7 +1025,7 @@ public:
         int swa_valid_from = 0;
         int idx_ring_valid_from = 0;
         int rope_delta = 0;
-        uint64_t img_sig = 0;
+        std::vector<ImageSpan> img_spans;
         std::array<std::vector<uint8_t>, kLayers> kv_cache;
         std::array<std::vector<float>, kLayers> kv_scales;
         std::array<std::vector<uint16_t>, kLayers> idx_pool_k; // raw _Float16 bytes for MLA layers
@@ -1980,7 +1981,7 @@ public:
         swa_valid_from_ = 0;
         idx_ring_valid_from_ = 0;
         rope_delta_ = 0;
-        img_sig_ = 0;
+        img_spans_.clear();
         history_.clear();
         live_swa_ckpts_.clear();
         release_slot_blocks(active_vram_slot_, 0);
@@ -2006,7 +2007,7 @@ public:
         int swa_valid_from = 0;
         int idx_ring_valid_from = 0;
         int rope_delta = 0;
-        uint64_t img_sig = 0;
+        std::vector<ImageSpan> img_spans;
         std::array<std::vector<uint8_t>, kLayers> kv_cache;
         std::array<std::vector<float>, kLayers> kv_scales;
         std::array<std::vector<uint16_t>, kLayers> idx_pool_k;
@@ -2071,7 +2072,7 @@ public:
             for (int os = 0; os < vram_slots_ && free_blocks() < extra; ++os) {
                 if (os == s || (active_mask & (1u << os)) || slot_blks_[os].empty()) continue;
                 select_vram_slot(os);
-                if (pos_ >= 128) save_kv_snapshot(img_sig_);
+                if (pos_ >= 128) save_kv_snapshot(img_spans_);
                 reset();
             }
             if (active_vram_slot_ != saved_active) select_vram_slot(saved_active);
@@ -2228,7 +2229,7 @@ public:
         mo.swa_valid_from = swa_valid_from_;
         mo.idx_ring_valid_from = idx_ring_valid_from_;
         mo.rope_delta = rope_delta_;
-        mo.img_sig = img_sig_;
+        mo.img_spans = std::move(img_spans_);
         mo.history = std::move(history_);
         mo.swa_ckpts = std::move(live_swa_ckpts_);
         mo.sampling = sampling_;
@@ -2240,7 +2241,7 @@ public:
         swa_valid_from_ = mn.swa_valid_from;
         idx_ring_valid_from_ = mn.idx_ring_valid_from;
         rope_delta_ = mn.rope_delta;
-        img_sig_ = mn.img_sig;
+        img_spans_ = std::move(mn.img_spans);
         history_ = std::move(mn.history);
         live_swa_ckpts_ = std::move(mn.swa_ckpts);
         sampling_ = mn.sampling;
@@ -2282,7 +2283,8 @@ public:
             reset();
         } else {
             auto &m = vram_meta_[s];
-            m.pos = 0; m.swa_valid_from = 0; m.idx_ring_valid_from = 0; m.rope_delta = 0; m.img_sig = 0;
+            m.pos = 0; m.swa_valid_from = 0; m.idx_ring_valid_from = 0; m.rope_delta = 0;
+            m.img_spans.clear();
             m.history.clear(); m.swa_ckpts.clear(); m.gen_counts.clear();
             release_slot_blocks(s, 0);
             reset_slot_dfly_top_g(s);
@@ -2294,7 +2296,7 @@ public:
         const size_t rb = ring_off(active_vram_slot_);
         const int prev_saved = st.valid ? st.saved_pos : 0;
         const bool is_delta = st.valid && prev_saved > 0 && prev_saved <= pos_ &&
-                              st.img_sig == img_sig_ && st.rope_delta == rope_delta_ &&
+                              images_match_prefix(st.img_spans, img_spans_, prev_saved) &&
                               st.history.size() >= size_t(prev_saved) &&
                               std::equal(st.history.begin(), st.history.begin() + prev_saved, history_.begin());
         st.history = history_;
@@ -2302,7 +2304,7 @@ public:
         st.swa_valid_from = (pos_ > kSwaCacheCap) ? std::max(swa_valid_from_, pos_ - kSwaWindow) : swa_valid_from_;
         st.idx_ring_valid_from = idx_ring_valid_from_;
         st.rope_delta = rope_delta_;
-        st.img_sig = img_sig_;
+        st.img_spans = img_spans_;
         st.swa_ckpts = live_swa_ckpts_;
         st.sampling = sampling_;
         st.gen_counts = gen_counts_;
@@ -2373,10 +2375,9 @@ public:
     void restore_slot_state(const SlotKvState &st) {
         // Compute shared prefix already resident in VRAM across all 3 GPUs (skips identical MLA KV & pools!).
         int common = 0;
-        if (img_sig_ == st.img_sig && rope_delta_ == st.rope_delta) {
-            const int lim = std::min(pos_, st.pos);
-            while (common < lim && history_[common] == st.history[common]) ++common;
-        }
+        const int lim = std::min(pos_, st.pos);
+        while (common < lim && history_[common] == st.history[common]) ++common;
+        common = clamp_prefix_for_images(common, img_spans_, st.img_spans);
         const int prev_pos = pos_;
         const int prev_swa_valid_from = swa_valid_from_;
         history_ = st.history;
@@ -2384,7 +2385,7 @@ public:
         swa_valid_from_ = st.swa_valid_from;
         idx_ring_valid_from_ = st.idx_ring_valid_from;
         rope_delta_ = st.rope_delta;
-        img_sig_ = st.img_sig;
+        img_spans_ = st.img_spans;
         live_swa_ckpts_ = st.swa_ckpts;
         sampling_ = st.sampling;
         gen_counts_ = st.gen_counts;
@@ -2487,10 +2488,79 @@ public:
         sync_all();
     }
 
+    static std::pair<int, int> eval_prefix_match(int snap_pos, int swa_valid_from, int idx_ring_valid_from,
+                                                 int raw_c, const std::vector<SwaCheckpoint> &ckpts,
+                                                 const std::vector<ImageSpan> &src_imgs = {}) {
+        // Returns (usable_pos, ckpt_index) where ckpt_index == -1 means direct SWA ring hit!
+        if (raw_c <= 0) return {0, -1};
+        int direct = raw_c;
+        // Tighten DSA ring guard: require both <=4 rewind AND intact partial-pool entries in 16-slot ring.
+        if ((snap_pos - direct) > 4 || (direct & ~3) < idx_ring_valid_from) direct &= ~3;
+        if (direct > 0 && pos_inside_image_span(src_imgs, direct)) {
+            direct = clamp_prefix_for_images(direct, src_imgs, src_imgs, true);
+        }
+        // Direct hit requires every SWA key in [max(0, direct - kSwaWindow + 1) .. direct - 1] to be intact.
+        if (direct > 0 && std::max(0, direct - kSwaWindow + 1) < swa_valid_from) direct = 0;
+
+        int best_ck_pos = 0, best_ck_idx = -1;
+        for (int i = 0; i < int(ckpts.size()); ++i) {
+            if (ckpts[i].pos <= raw_c && ckpts[i].pos > best_ck_pos &&
+                !pos_inside_image_span(src_imgs, ckpts[i].pos)) {
+                best_ck_pos = ckpts[i].pos;
+                best_ck_idx = i;
+            }
+        }
+        if (direct >= best_ck_pos) return {direct, -1};
+        return {best_ck_pos, best_ck_idx};
+    }
+
+    // Pick the best free VRAM slot for an incoming request:
+    // 1) Prefer a non-destructive direct continuation (discards <= 1024 tail tokens of an idle slot -> 0 ms hit).
+    // 2) Otherwise prefer an empty / smallest free slot so we don't clobber a large idle conversation
+    //    (reuse_prefix will D2D-clone any shared prefix in <1 ms while preserving the larger slot).
+    int pick_best_vram_slot(const int32_t *prompt, int n_p,
+                            const std::vector<ImageSpan> &req_imgs,
+                            uint8_t active_mask) const {
+        int best_cont = -1, best_cont_match = 0, best_cont_blks = INT32_MAX;
+        int best_fallback = -1, best_fallback_blks = INT32_MAX;
+        for (int vs = 0; vs < vram_slots_; ++vs) {
+            if (active_mask & (1u << vs)) continue;
+            const int blks = slot_blocks(vs);
+            if (blks < best_fallback_blks) {
+                best_fallback_blks = blks;
+                best_fallback = vs;
+            }
+            const bool is_cur = (vs == active_vram_slot_);
+            const auto &hist = is_cur ? history_ : vram_meta_[vs].history;
+            const int spos = is_cur ? pos_ : vram_meta_[vs].pos;
+            const int swa_vf = is_cur ? swa_valid_from_ : vram_meta_[vs].swa_valid_from;
+            const int idx_vf = is_cur ? idx_ring_valid_from_ : vram_meta_[vs].idx_ring_valid_from;
+            const auto &ispans = is_cur ? img_spans_ : vram_meta_[vs].img_spans;
+            const auto &ckpts = is_cur ? live_swa_ckpts_ : vram_meta_[vs].swa_ckpts;
+            if (hist.empty() || spos <= 0 || n_p <= 1) continue;
+            int raw_c = 0;
+            const int lim = std::min({int(hist.size()), spos, n_p - 1});
+            while (raw_c < lim && hist[raw_c] == prompt[raw_c]) ++raw_c;
+            raw_c = clamp_prefix_for_images(raw_c, ispans, req_imgs, !req_imgs.empty());
+            auto [p, ck] = eval_prefix_match(spos, swa_vf, idx_vf, raw_c, ckpts, ispans);
+            (void)ck;
+            if (p > 0 && (spos - p) <= 1024) {
+                if (p > best_cont_match || (p == best_cont_match && blks < best_cont_blks)) {
+                    best_cont = vs;
+                    best_cont_match = p;
+                    best_cont_blks = blks;
+                }
+            }
+        }
+        return (best_cont >= 0) ? best_cont : best_fallback;
+    }
+
     // Save current GPU-0 KV + DSA pools into host-RAM LRU cache (identical across all 3 GPUs!).
     // Replaces any existing snapshot that is a strict prefix of this conversation (prevents self-eviction across tool rounds!).
-    void save_kv_snapshot(uint64_t img_sig = 0) {
-        img_sig_ = img_sig;
+    void save_kv_snapshot() { save_kv_snapshot(img_spans_); }
+    void save_kv_snapshot(const std::vector<ImageSpan> &img_spans) {
+        if (pos_inside_image_span(img_spans, pos_)) return; // never persist mid-image KV
+        img_spans_ = prefix_image_spans(img_spans, pos_);
         if (pos_ < 128 || kv_pool_limit_bytes_ == 0) return;
         // Pre-check byte budget before D2H copy and eviction so an oversized snapshot never wipes kv_pool_.
         {
@@ -2507,15 +2577,15 @@ public:
             for (const auto &ck : live_swa_ckpts_) est_b += ck.bytes;
             if (est_b > kv_pool_limit_bytes_) return;
         }
-        // Skip if an identical or longer snapshot already covers this exact history
+        // Skip if an identical snapshot already covers this exact history+images; replace strict ancestor prefixes.
         int replace_idx = -1;
         for (int i = 0; i < int(kv_pool_.size()); ++i) {
             auto &s = kv_pool_[i];
-            if (s.img_sig != img_sig) continue;
-            if (s.tokens == history_) { s.lru = ++kv_pool_tick_; return; }
+            if (s.tokens == history_ && s.img_spans == img_spans_) { s.lru = ++kv_pool_tick_; return; }
             if (s.tokens.size() < history_.size() &&
-                std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())) {
-                // Keep replacing the longest ancestor prefix of the same conversation
+                std::equal(s.tokens.begin(), s.tokens.end(), history_.begin()) &&
+                images_match_prefix(s.img_spans, img_spans_, int(s.tokens.size()))) {
+                // Keep replacing the longest ancestor prefix of the same conversation (even when new images were appended!)
                 if (replace_idx < 0 || s.tokens.size() > kv_pool_[replace_idx].tokens.size())
                     replace_idx = i;
             }
@@ -2526,7 +2596,7 @@ public:
         snap.swa_valid_from = swa_valid_from_;
         snap.idx_ring_valid_from = idx_ring_valid_from_;
         snap.rope_delta = rope_delta_;
-        snap.img_sig = img_sig;
+        snap.img_spans = img_spans_;
         snap.lru = ++kv_pool_tick_;
         size_t total_b = 0;
         const size_t sb = swa_off(active_vram_slot_);
@@ -2575,49 +2645,34 @@ public:
     }
 
     // Exact multi-turn + multi-session KV prefix reuse (checks active GPU KV + 2K SWA checkpoints + host-RAM LRU pool!).
-    int reuse_prefix(const int32_t *prompt, int n_p, uint64_t img_sig = 0, uint8_t active_mask = 0) {
+    // Uses prefix-aware ImageSpan matching so appending a new image reuses the entire preceding conversation prefix.
+    int reuse_prefix(const int32_t *prompt, int n_p,
+                     const std::vector<ImageSpan> &req_imgs = {},
+                     uint8_t active_mask = 0) {
         if (n_p <= 1) { reset(); return 0; }
-        auto eval_match = [](int snap_pos, int swa_valid_from, int idx_ring_valid_from, int raw_c,
-                             const std::vector<SwaCheckpoint> &ckpts) -> std::pair<int, int> {
-            // Returns (usable_pos, ckpt_index) where ckpt_index == -1 means direct SWA ring hit!
-            if (raw_c <= 0) return {0, -1};
-            int direct = raw_c;
-            // Tighten DSA ring guard: require both <=4 rewind AND intact partial-pool entries in 16-slot ring.
-            if ((snap_pos - direct) > 4 || (direct & ~3) < idx_ring_valid_from) direct &= ~3;
-            // Direct hit requires every SWA key in [max(0, direct - kSwaWindow + 1) .. direct - 1] to be intact.
-            if (direct > 0 && std::max(0, direct - kSwaWindow + 1) < swa_valid_from) direct = 0;
-
-            int best_ck_pos = 0, best_ck_idx = -1;
-            for (int i = 0; i < int(ckpts.size()); ++i) {
-                if (ckpts[i].pos <= raw_c && ckpts[i].pos > best_ck_pos) {
-                    best_ck_pos = ckpts[i].pos;
-                    best_ck_idx = i;
-                }
-            }
-            if (direct >= best_ck_pos) return {direct, -1};
-            return {best_ck_pos, best_ck_idx};
-        };
 
         // 1. Check live GPU KV cache in current slot (direct ring or 2K SWA checkpoint)
         int best_src = -1; // -1 = live current slot, -2..-5 = other VRAM slot -(best_src + 2), >=0 = kv_pool_[best_src]
         int best_pos = 0;
         int best_ck = -1;
-        if (!history_.empty() && pos_ > 0 && img_sig_ == img_sig) {
+        if (!history_.empty() && pos_ > 0) {
             int raw_c = 0;
             const int lim = std::min({int(history_.size()), pos_, n_p - 1});
             while (raw_c < lim && history_[raw_c] == prompt[raw_c]) ++raw_c;
-            auto [p, ck] = eval_match(pos_, swa_valid_from_, idx_ring_valid_from_, raw_c, live_swa_ckpts_);
+            raw_c = clamp_prefix_for_images(raw_c, img_spans_, req_imgs, !req_imgs.empty());
+            auto [p, ck] = eval_prefix_match(pos_, swa_valid_from_, idx_ring_valid_from_, raw_c, live_swa_ckpts_, img_spans_);
             if (p > best_pos) { best_pos = p; best_ck = ck; best_src = -1; }
         }
         // 1b. Check other resident VRAM slices (0.3 ms GPU D2D clone, zero PCIe/host traffic!)
         for (int os = 0; os < vram_slots_; ++os) {
             if (os == active_vram_slot_) continue;
             const auto &m = vram_meta_[os];
-            if (m.history.empty() || m.pos <= 0 || m.img_sig != img_sig) continue;
+            if (m.history.empty() || m.pos <= 0) continue;
             int raw_c = 0;
             const int lim = std::min({int(m.history.size()), m.pos, n_p - 1});
             while (raw_c < lim && m.history[raw_c] == prompt[raw_c]) ++raw_c;
-            auto [p, ck] = eval_match(m.pos, m.swa_valid_from, m.idx_ring_valid_from, raw_c, m.swa_ckpts);
+            raw_c = clamp_prefix_for_images(raw_c, m.img_spans, req_imgs, !req_imgs.empty());
+            auto [p, ck] = eval_prefix_match(m.pos, m.swa_valid_from, m.idx_ring_valid_from, raw_c, m.swa_ckpts, m.img_spans);
             if (p > best_pos && can_fit_vram_slot(active_vram_slot_, p, uint8_t(active_mask | (1u << active_vram_slot_) | (1u << os)))) {
                 best_pos = p; best_ck = ck; best_src = -(os + 2);
             }
@@ -2625,11 +2680,12 @@ public:
         // 2. Check host-RAM LRU pool for a longer match (e.g. switching between conversations!)
         for (int i = 0; i < int(kv_pool_.size()); ++i) {
             const auto &s = kv_pool_[i];
-            if (s.img_sig != img_sig || s.pos <= 0) continue;
+            if (s.pos <= 0) continue;
             int raw_c = 0;
             const int lim = std::min({int(s.tokens.size()), s.pos, n_p - 1});
             while (raw_c < lim && s.tokens[raw_c] == prompt[raw_c]) ++raw_c;
-            auto [p, ck] = eval_match(s.pos, s.swa_valid_from, s.idx_ring_valid_from, raw_c, s.swa_ckpts);
+            raw_c = clamp_prefix_for_images(raw_c, s.img_spans, req_imgs, !req_imgs.empty());
+            auto [p, ck] = eval_prefix_match(s.pos, s.swa_valid_from, s.idx_ring_valid_from, raw_c, s.swa_ckpts, s.img_spans);
             if (p > best_pos && can_fit_vram_slot(active_vram_slot_, p, uint8_t(active_mask | (1u << active_vram_slot_)))) {
                 best_pos = p; best_ck = ck; best_src = i;
             }
@@ -2677,8 +2733,8 @@ public:
             for (const auto &ck : m.swa_ckpts) if (ck.pos <= best_pos) live_swa_ckpts_.push_back(ck);
             pos_ = best_pos;
             if (best_pos < 2048) reset_slot_dfly_top_g(active_vram_slot_);
-            rope_delta_ = (img_sig == 0) ? 0 : m.rope_delta;
-            img_sig_ = img_sig;
+            img_spans_ = prefix_image_spans(m.img_spans, best_pos);
+            rope_delta_ = compute_rope_delta(img_spans_);
             sync_rope_delta();
             history_.assign(m.history.begin(), m.history.begin() + best_pos);
             return best_pos;
@@ -2745,15 +2801,16 @@ public:
             for (const auto &ck : snap.swa_ckpts) if (ck.pos <= best_pos) live_swa_ckpts_.push_back(ck);
             pos_ = best_pos;
             if (best_pos < 2048) reset_slot_dfly_top_g(active_vram_slot_);
-            rope_delta_ = (img_sig == 0) ? 0 : snap.rope_delta;
-            img_sig_ = img_sig;
+            img_spans_ = prefix_image_spans(snap.img_spans, best_pos);
+            rope_delta_ = compute_rope_delta(img_spans_);
             sync_rope_delta();
             history_.assign(snap.tokens.begin(), snap.tokens.begin() + best_pos);
             // Re-insert snap into kv_pool_ unless an identical/longer snapshot was just saved during reclaim.
             bool covered = false;
             for (const auto &ex : kv_pool_) {
-                if (ex.img_sig == snap.img_sig && ex.tokens.size() >= snap.tokens.size() &&
-                    std::equal(snap.tokens.begin(), snap.tokens.end(), ex.tokens.begin())) {
+                if (ex.tokens.size() >= snap.tokens.size() &&
+                    std::equal(snap.tokens.begin(), snap.tokens.end(), ex.tokens.begin()) &&
+                    images_match_prefix(snap.img_spans, ex.img_spans, int(snap.tokens.size()))) {
                     covered = true;
                     break;
                 }
@@ -2784,7 +2841,9 @@ public:
         pos_ = best_pos;
         if (best_pos < 2048) reset_slot_dfly_top_g(active_vram_slot_);
         release_slot_blocks(active_vram_slot_, best_pos);
-        if (img_sig == 0 && rope_delta_ != 0) { rope_delta_ = 0; sync_rope_delta(); }
+        img_spans_ = prefix_image_spans(img_spans_, best_pos);
+        const int new_rd = compute_rope_delta(img_spans_);
+        if (new_rd != rope_delta_) { rope_delta_ = new_rd; sync_rope_delta(); }
         history_.resize(size_t(best_pos));
         return best_pos;
     }
@@ -3547,53 +3606,104 @@ public:
         return forward_tile_with_engram(tok_ids, T, want_next_token, raw, val, nullptr);
     }
 
-    // Prefill with optional multimodal images (injects visual embeddings + exact interleaved 3D M-RoPE).
-    int32_t prefill_with_images(const int32_t *full_ids, int n_p, int cached,
-                                const std::vector<ImageInput> &images, bool want_next_token,
-                                uint64_t img_sig = 0) {
-        if (images.empty()) return prefill(full_ids + cached, n_p - cached, want_next_token);
-        if (img_sig != 0) img_sig_ = img_sig;
-        const int n_rem = n_p - cached;
-        detail::require(n_rem >= 1 && pos_ + n_rem <= max_ctx_, "context window exceeded");
-
-        // Build full 3D M-RoPE position table [3, n_p] matching vLLM HYV4VLForConditionalGeneration::get_mrope_input_positions
-        std::vector<int32_t> pos3_full(size_t(3) * n_p, 0);
-        int start_pos = 0, start_idx = 0;
-        for (const auto &img : images) {
-            const int rows = img.gh >> 1;
-            const int cols = (img.gw >> 1) + 1;
-            const int count = rows * cols;
-            detail::require(img.offset >= start_pos && img.offset + count <= n_p, "image span out of bounds");
+    // Prepare M-RoPE positions, rope_delta_, and img_spans_ for a multimodal prompt before chunked or full prefill.
+    void prepare_image_prefill(int n_p, int cached,
+                               const std::vector<ImageInput> &images,
+                               const std::vector<ImageSpan> &img_spans,
+                               std::vector<int32_t> &pos3_full) {
+        std::vector<ImageSpan> spans = img_spans;
+        if (spans.empty() && !images.empty()) {
+            spans.reserve(images.size());
+            for (const auto &img : images) {
+                const int rows = img.gh >> 1;
+                const int cols = (img.gw >> 1) + 1;
+                spans.push_back(ImageSpan{img.offset, rows * cols, img.gh, img.gw, 1ULL});
+            }
+        }
+        detail::require(spans.size() == images.size(), "image span count mismatch");
+        for (size_t i = 0; i < images.size(); ++i) {
+            const auto &img = images[i];
+            const int count = (img.gh >> 1) * ((img.gw >> 1) + 1);
             if (img.offset + count > cached) {
                 detail::require(int(img.embeds.size()) == count * kHidden, "image embedding size mismatch");
             }
-            for (int p = start_pos; p < img.offset; ++p) {
-                pos3_full[0 * n_p + p] = start_idx;
-                pos3_full[1 * n_p + p] = start_idx;
-                pos3_full[2 * n_p + p] = start_idx;
-                ++start_idx;
-            }
-            for (int r = 0; r < rows; ++r) {
-                for (int c = 0; c < cols; ++c) {
-                    const int p = img.offset + r * cols + c;
-                    pos3_full[0 * n_p + p] = start_idx;
-                    pos3_full[1 * n_p + p] = start_idx + r;
-                    pos3_full[2 * n_p + p] = start_idx + c;
-                }
-            }
-            start_idx += std::max(rows, cols);
-            start_pos = img.offset + count;
         }
-        for (int p = start_pos; p < n_p; ++p) {
-            pos3_full[0 * n_p + p] = start_idx;
-            pos3_full[1 * n_p + p] = start_idx;
-            pos3_full[2 * n_p + p] = start_idx;
-            ++start_idx;
-        }
-        int max_pos = 0;
-        for (int32_t v : pos3_full) if (v > max_pos) max_pos = v;
-        rope_delta_ = max_pos + 1 - n_p;
+        rope_delta_ = build_mrope_positions(n_p, spans, pos3_full);
+        img_spans_ = spans;
         sync_rope_delta();
+    }
+
+    // Single-tile overlapped multimodal prefill chunk (T <= kMaxTile) for interleaved multi-slot scheduling.
+    int32_t prefill_image_chunk(const int32_t *full_ids, int abs0, int T, bool want_next_token,
+                                const std::vector<int32_t> &pos3_full, int n_p,
+                                const std::vector<ImageInput> &images) {
+        detail::require(T >= 1 && T <= kMaxTile, "chunk tile size out of bounds");
+        detail::require(pos_ + T <= max_ctx_, "context window exceeded");
+        const int base_pos = pos_;
+        std::vector<int32_t> full_hist = history_;
+        full_hist.insert(full_hist.end(), full_ids + abs0, full_ids + abs0 + T);
+        std::array<std::vector<uint16_t>, 4> raw;
+        std::array<std::vector<uint8_t>, 4> val;
+        std::array<std::promise<void>, 4> ready_prom;
+        std::array<std::future<void>, 4> ready_fut;
+        for (int m = 0; m < 4; ++m) ready_fut[m] = ready_prom[m].get_future();
+        std::thread producer([&]() {
+            int m = 0;
+            try {
+                for (; m < 4; ++m) {
+                    raw[m].resize(size_t(T) * 16 * 96);
+                    val[m].resize(T);
+                    engram_host_.fetch(m, full_hist.data(), base_pos, T, raw[m].data(), val[m].data());
+                    ready_prom[m].set_value();
+                }
+            } catch (...) {
+                auto ep = std::current_exception();
+                for (; m < 4; ++m) ready_prom[m].set_exception(ep);
+            }
+        });
+        struct JoinGuard {
+            std::thread &t;
+            ~JoinGuard() { if (t.joinable()) t.join(); }
+        } producer_guard{producer};
+
+        std::vector<int32_t> pos3_tile(size_t(3) * T);
+        for (int a = 0; a < 3; ++a)
+            std::memcpy(pos3_tile.data() + size_t(a) * T, pos3_full.data() + size_t(a) * n_p + abs0, size_t(T) * 4);
+
+        std::vector<float> vis_tile;
+        std::vector<int32_t> vis_t;
+        for (const auto &img : images) {
+            const int count = (img.gh >> 1) * ((img.gw >> 1) + 1);
+            const int lo = std::max(abs0, img.offset);
+            const int hi = std::min(abs0 + T, img.offset + count);
+            if (lo < hi) {
+                const size_t old_n = vis_t.size();
+                vis_t.resize(old_n + size_t(hi - lo));
+                vis_tile.resize((old_n + size_t(hi - lo)) * kHidden);
+                for (int p = lo; p < hi; ++p) vis_t[old_n + (p - lo)] = p - abs0;
+                std::memcpy(vis_tile.data() + old_n * kHidden,
+                            img.embeds.data() + size_t(lo - img.offset) * kHidden,
+                            size_t(hi - lo) * kHidden * sizeof(float));
+            }
+        }
+        int32_t next_tok = forward_tile_with_engram(
+            full_ids + abs0, T, want_next_token, raw, val, &ready_fut,
+            pos3_tile.data(), vis_t.empty() ? nullptr : &vis_tile, vis_t.empty() ? nullptr : &vis_t);
+        producer.join();
+        if (pos_ >= kSwaCkptStep && (pos_ % kSwaCkptStep) == 0) capture_swa_checkpoint(pos_);
+        return next_tok;
+    }
+
+    // Prefill with optional multimodal images (injects visual embeddings + exact interleaved 3D M-RoPE).
+    int32_t prefill_with_images(const int32_t *full_ids, int n_p, int cached,
+                                const std::vector<ImageInput> &images, bool want_next_token,
+                                const std::vector<ImageSpan> &img_spans = {}) {
+        if (images.empty()) return prefill(full_ids + cached, n_p - cached, want_next_token);
+        const int n_rem = n_p - cached;
+        detail::require(n_rem >= 1 && pos_ + n_rem <= max_ctx_, "context window exceeded");
+
+        std::vector<int32_t> pos3_full;
+        prepare_image_prefill(n_p, cached, images, img_spans, pos3_full);
 
         const int base_pos = pos_;
         std::vector<int32_t> full_hist = history_;
