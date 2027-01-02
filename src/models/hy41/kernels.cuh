@@ -5503,20 +5503,26 @@ static __global__ void hy41_argmax_pairs(
     }
 }
 
-// In-graph 3-rank greedy argmax reduction on GPU 0 for T=1..8 verify rows (1 pinned D2H + 1 sync instead of 3!).
+// In-graph 3-rank greedy argmax reduction on GPU 0 for T=1..8 verify rows with coherent host completion!
 static __global__ void hy41_verify_argmax3(
     const float *__restrict__ v0, const int32_t *__restrict__ i0,
     const float *__restrict__ v1, const int32_t *__restrict__ i1,
     const float *__restrict__ v2, const int32_t *__restrict__ i2,
-    int32_t *__restrict__ out_best_id, int T) {
+    int32_t *__restrict__ out_best_id, int T,
+    uint32_t *done_seq = nullptr, const uint32_t *req_seq = nullptr) {
     const int t = threadIdx.x;
-    if (t >= T) return;
-    float bv = v0[t]; int32_t bi = i0[t];
-    float v = v1[t]; int32_t id = i1[t];
-    if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
-    v = v2[t]; id = i2[t];
-    if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
-    out_best_id[t] = bi;
+    if (t < T) {
+        float bv = v0[t]; int32_t bi = i0[t];
+        float v = v1[t]; int32_t id = i1[t];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+        v = v2[t]; id = i2[t];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+        out_best_id[t] = bi;
+    }
+    if (done_seq && req_seq) {
+        __threadfence_system();
+        if (t == 0) __hip_atomic_store(done_seq, *req_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5668,7 +5674,9 @@ static __global__ void hy41_dfly_argmax3_write(
     const float *__restrict__ v2, const int32_t *__restrict__ i2,
     int32_t *__restrict__ out_tok,
     volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
-    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0,
+    int32_t *__restrict__ host_tok = nullptr,
+    uint32_t *done_seq = nullptr, const uint32_t *req_seq = nullptr) {
     hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     float bv = *v0; int32_t bi = *i0;
     float c1 = *v1; int32_t j1 = *i1;
@@ -5676,6 +5684,11 @@ static __global__ void hy41_dfly_argmax3_write(
     if (c1 > bv || (c1 == bv && j1 < bi)) { bv = c1; bi = j1; }
     if (c2 > bv || (c2 == bv && j2 < bi)) { bv = c2; bi = j2; }
     *out_tok = bi;
+    if (host_tok) *host_tok = bi;
+    if (done_seq && req_seq) {
+        __threadfence_system();
+        __hip_atomic_store(done_seq, *req_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6032,16 +6045,25 @@ static __global__ void hy41_dfly_argmax3_write_batch(
     int M, int j,
     int32_t *__restrict__ out_chain,
     volatile uint32_t *p2p_flags = nullptr, int p2p_rank = 0,
-    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0) {
+    const uint32_t *p2p_bar = nullptr, uint32_t p2p_k = 0,
+    int32_t *__restrict__ host_chain = nullptr,
+    uint32_t *done_seq = nullptr, const uint32_t *req_seq = nullptr) {
     hy41_p2p_sync_blk(p2p_flags, p2p_rank, p2p_bar, p2p_k);
     const int m = threadIdx.x;
-    if (m >= M || j >= slot_k[m]) return;
-    float bv = v0[m]; int32_t bi = i0[m];
-    float c1 = v1[m]; int32_t j1 = i1[m];
-    float c2 = v2[m]; int32_t j2 = i2[m];
-    if (c1 > bv || (c1 == bv && j1 < bi)) { bv = c1; bi = j1; }
-    if (c2 > bv || (c2 == bv && j2 < bi)) { bv = c2; bi = j2; }
-    out_chain[slot_off[m] + j] = bi;
+    if (m < M && j < slot_k[m]) {
+        float bv = v0[m]; int32_t bi = i0[m];
+        float c1 = v1[m]; int32_t j1 = i1[m];
+        float c2 = v2[m]; int32_t j2 = i2[m];
+        if (c1 > bv || (c1 == bv && j1 < bi)) { bv = c1; bi = j1; }
+        if (c2 > bv || (c2 == bv && j2 < bi)) { bv = c2; bi = j2; }
+        const int idx = slot_off[m] + j;
+        out_chain[idx] = bi;
+        if (host_chain) host_chain[idx] = bi;
+    }
+    if (done_seq && req_seq) {
+        __threadfence_system();
+        if (m == 0) __hip_atomic_store(done_seq, *req_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
 }
 
 static __global__ void hy41_argmax_local(

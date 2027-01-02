@@ -627,9 +627,36 @@ public:
         int32_t bt_commit_vs[4];
         int32_t bt_commit_tok[4];
         int32_t bt_commit_tg[4];
+        // Coherent host-visible GPU 0 outputs + monotonic completion flags (0 D2H hipMemcpyAsync / interrupt sync!)
+        int32_t out_dfly_chain[kDflyBlock];
+        float out_dfly_conf[kDflyK];
+        int32_t out_ver_best[kDflyBlock];
+        uint32_t dfly_req_seq;
+        uint32_t dfly_done_seq;
+        uint32_t ver_req_seq;
+        uint32_t ver_done_seq;
         uint16_t raw[4 * kDflyBlock * 16 * 96];
         uint8_t val[4 * kDflyBlock];
     };
+    uint32_t dfly_done_seq_ = 0;
+    uint32_t ver_done_seq_ = 0;
+
+    void wait_coherent_seq(uint32_t *flag, uint32_t target, const char *ctx) {
+        int spins = 0;
+        while (__atomic_load_n(flag, __ATOMIC_ACQUIRE) != target) {
+            __builtin_ia32_pause();
+            if (++spins >= 200000) {
+                spins = 0;
+                hip_check(hipSetDevice(0));
+                hipError_t e = hipStreamQuery(ranks_[0].stream);
+                if (e == hipSuccess) {
+                    if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) == target) break;
+                    throw std::runtime_error(std::string(ctx) + ": stream idle before coherent completion flag");
+                }
+                if (e != hipErrorNotReady) hip_check(e, ctx);
+            }
+        }
+    }
     PinnedBuf<StepHostIO> h_step_;
     PinnedBuf<VerifyEngramIO> h_ver_eng_;
     std::vector<std::pair<int32_t, float>> last_logprobs_;
@@ -1446,7 +1473,8 @@ public:
                 ranks_[0].arg_val.data(), ranks_[0].arg_idx.data(),
                 ranks_[1].arg_val.data(), ranks_[1].arg_idx.data(),
                 ranks_[2].arg_val.data(), ranks_[2].arg_idx.data(),
-                rk.ver_best_id.data(), T);
+                h_ver_eng_.data()->out_ver_best, T,
+                &h_ver_eng_.data()->ver_done_seq, &h_ver_eng_.data()->ver_req_seq);
         }
         return k;
     }
@@ -1542,7 +1570,7 @@ public:
                 rk.dfly_Hf.data() + size_t(j) * kHidden,
                 (r == 0) ? rk.dfly_conf_w.data() : nullptr,
                 (r == 0) ? rk.dfly_conf_b.data() : nullptr,
-                (r == 0) ? rk.dfly_conf.data() : nullptr, j,
+                (r == 0) ? h_ver_eng_.data()->out_dfly_conf : nullptr, j,
                 p2p_flags_, r, d_bar, ++k);
             float *blk_v = rk.dfly_slot_logits.data();
             int32_t *blk_i = reinterpret_cast<int32_t *>(rk.dfly_slot_logits.data() + 2048);
@@ -1550,12 +1578,16 @@ public:
                 rk.dfly_lc.data(), rk.dfly_lc_o_p.data(), rk.dfly_lc_o_s.data(),
                 rk.dfly_base_logits.data() + size_t(j) * kVocabCount[r], kVocabCount[r], kVocabBegin[r], blk_v, blk_i);
             hy41_argmax_pairs<<<1, 256, 0, st>>>(blk_v, blk_i, lc_blks, rk.dfly_arg_val.data(), rk.dfly_arg_idx.data());
+            const bool is_last = (r == 0 && j + 1 == K_draft);
             hy41_dfly_argmax3_write<<<1, 1, 0, st>>>(
                 ranks_[0].dfly_arg_val.data(), ranks_[0].dfly_arg_idx.data(),
                 ranks_[1].dfly_arg_val.data(), ranks_[1].dfly_arg_idx.data(),
                 ranks_[2].dfly_arg_val.data(), ranks_[2].dfly_arg_idx.data(),
                 rk.dfly_chain.data() + j + 1,
-                p2p_flags_, r, d_bar, ++k);
+                p2p_flags_, r, d_bar, ++k,
+                (r == 0) ? (h_ver_eng_.data()->out_dfly_chain + j + 1) : nullptr,
+                is_last ? &h_ver_eng_.data()->dfly_done_seq : nullptr,
+                is_last ? &h_ver_eng_.data()->dfly_req_seq : nullptr);
         }
         return k;
     }
@@ -1566,6 +1598,10 @@ public:
         if (!h_ver_eng_.host()) {
             h_ver_eng_ = PinnedBuf<VerifyEngramIO>(0, 1, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocCoherent);
             for (int m = 0; m < 4; ++m) h_ver_eng_.host()->ready[m] = 1u;
+            h_ver_eng_.host()->dfly_req_seq = 0u;
+            h_ver_eng_.host()->dfly_done_seq = 0u;
+            h_ver_eng_.host()->ver_req_seq = 0u;
+            h_ver_eng_.host()->ver_done_seq = 0u;
         }
     }
 
@@ -1761,7 +1797,7 @@ public:
                 rk.dfly_lc.data(), rk.dfly_lc_slot_sc.data(), rk.dfly_Hf.data(),
                 (r == 0) ? rk.dfly_conf_w.data() : nullptr,
                 (r == 0) ? rk.dfly_conf_b.data() : nullptr,
-                (r == 0) ? rk.dfly_conf.data() : nullptr,
+                (r == 0) ? h_ver_eng_.data()->out_dfly_conf : nullptr,
                 d_slot_off, d_slot_k, M, j,
                 p2p_flags_, r, d_bar, ++k);
             if (M == 1) {
@@ -1782,12 +1818,16 @@ public:
                     rk.dfly_base_logits.data(), d_slot_off, d_slot_k, j, kVocabCount[r], kVocabBegin[r], rk.dfly_slot_logits.data());
             }
             hy41_argmax_pairs_batch<<<M, 256, 0, st>>>(rk.dfly_slot_logits.data(), lc_blks, rk.dfly_arg_val.data(), rk.dfly_arg_idx.data());
+            const bool is_last = (r == 0 && j + 1 == k_max);
             hy41_dfly_argmax3_write_batch<<<1, 32, 0, st>>>(
                 ranks_[0].dfly_arg_val.data(), ranks_[0].dfly_arg_idx.data(),
                 ranks_[1].dfly_arg_val.data(), ranks_[1].dfly_arg_idx.data(),
                 ranks_[2].dfly_arg_val.data(), ranks_[2].dfly_arg_idx.data(),
                 d_slot_off, d_slot_k, M, j, rk.dfly_chain.data(),
-                p2p_flags_, r, d_bar, ++k);
+                p2p_flags_, r, d_bar, ++k,
+                (r == 0) ? h_ver_eng_.data()->out_dfly_chain : nullptr,
+                is_last ? &h_ver_eng_.data()->dfly_done_seq : nullptr,
+                is_last ? &h_ver_eng_.data()->dfly_req_seq : nullptr);
         }
         return k;
     }
@@ -2761,6 +2801,8 @@ public:
         ve->dfly_pos = a;
         ve->dfly_bar_base = bar_seq_;
         bar_seq_ += dfly_bar_steps_[K_draft];
+        const uint32_t d_seq = ++dfly_done_seq_;
+        ve->dfly_req_seq = d_seq;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
@@ -2771,10 +2813,9 @@ public:
         engram_host_.fetch_all4_decode(history_.data(), a, io->h_eng_anchor, io->h_eng_anchor_val);
 
         io->chain[0] = anchor_tok;
-        hip_check(hipSetDevice(0));
-        hip_check(hipMemcpyAsync(io->chain + 1, ranks_[0].dfly_chain.data() + 1, size_t(K_draft) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
-        hip_check(hipMemcpyAsync(io->conf, ranks_[0].dfly_conf.data(), size_t(K_draft) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
-        hip_check(hipStreamSynchronize(ranks_[0].stream), "dfly_sync");
+        wait_coherent_seq(&ve->dfly_done_seq, d_seq, "dfly_sync");
+        for (int i = 1; i <= K_draft; ++i) io->chain[i] = ve->out_dfly_chain[i];
+        for (int i = 0; i < K_draft; ++i) io->conf[i] = ve->out_dfly_conf[i];
         draft_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
 
         // Confidence-gated dynamic K_use in [1, K_draft] -> verify T = K_use + 1 tokens!
@@ -2808,6 +2849,8 @@ public:
         ve->ver_pos = a;
         ve->ver_bar_base = bar_seq_;
         bar_seq_ += verify_bar_steps_[B_ver];
+        const uint32_t v_seq = ++ver_done_seq_;
+        ve->ver_req_seq = v_seq;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
@@ -2824,9 +2867,8 @@ public:
         int n_acc = 0;
         int32_t bonus = 0;
         if (sampling_.is_greedy_nopenalty()) {
-            hip_check(hipSetDevice(0));
-            hip_check(hipMemcpyAsync(io->ver_best, ranks_[0].ver_best_id.data(), size_t(B_ver) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
-            hip_check(hipStreamSynchronize(ranks_[0].stream), "verify_sync");
+            wait_coherent_seq(&ve->ver_done_seq, v_seq, "verify_sync");
+            for (int i = 0; i < B_ver; ++i) io->ver_best[i] = ve->out_ver_best[i];
             verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             while (n_acc < K_use && io->ver_best[n_acc] == io->chain[n_acc + 1]) {
                 out_tokens.push_back(io->chain[n_acc + 1]);
@@ -3062,6 +3104,8 @@ public:
             const auto td0 = std::chrono::steady_clock::now();
             ve->dfb_bar_base = bar_seq_;
             bar_seq_ += dfly_batch_bar_steps_[B_tot_dfly][M][k_max];
+            const uint32_t d_seq = ++dfly_done_seq_;
+            ve->dfly_req_seq = d_seq;
             __atomic_thread_fence(__ATOMIC_RELEASE);
             for (int r = 0; r < 3; ++r) {
                 hip_check(hipSetDevice(r));
@@ -3069,10 +3113,11 @@ public:
             }
             // Overlap ALL S slots' anchor Engram NVMe fetches in ONE pool_->run() while GPUs run batched DFly!
             engram_host_.fetch_all4_decode_multi(S, anchor_hist_ptr, pos_a, io->h_eng_anchor_s, io->h_eng_anchor_val_s);
-            hip_check(hipSetDevice(0));
-            hip_check(hipMemcpyAsync(io->chain, ranks_[0].dfly_chain.data(), size_t(B_tot_dfly) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
-            hip_check(hipMemcpyAsync(io->conf, ranks_[0].dfly_conf.data(), size_t(B_tot_dfly) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
-            hip_check(hipStreamSynchronize(ranks_[0].stream), "dfly_batch_sync");
+            wait_coherent_seq(&ve->dfly_done_seq, d_seq, "dfly_batch_sync");
+            for (int i = 0; i < B_tot_dfly; ++i) {
+                io->chain[i] = ve->out_dfly_chain[i];
+                io->conf[i] = ve->out_dfly_conf[i];
+            }
             draft_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
 
             for (int m = 0; m < M; ++m) {
@@ -3168,6 +3213,8 @@ public:
 
         ve->bt_bar_base = bar_seq_;
         bar_seq_ += batch_bar_steps_[T_tot];
+        const uint32_t v_seq = ++ver_done_seq_;
+        ve->ver_req_seq = v_seq;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         for (int r = 0; r < 3; ++r) {
             hip_check(hipSetDevice(r));
@@ -3182,14 +3229,15 @@ public:
 
         // Phase C: Readback, verify/sample, and 1-shot multi-slot commit (0 select_vram_slot swaps!)
         const bool use_gpu_topk = (!all_greedy && all_can_topk && max_top_k > 0);
-        hip_check(hipSetDevice(0));
-        hip_check(hipMemcpyAsync(io->ver_best, ranks_[0].ver_best_id.data(), size_t(T_tot) * 4, hipMemcpyDeviceToHost, ranks_[0].stream));
         if (all_greedy) {
-            hip_check(hipStreamSynchronize(ranks_[0].stream), "batch_verify_sync");
+            wait_coherent_seq(&ve->ver_done_seq, v_seq, "batch_verify_sync");
+            for (int i = 0; i < T_tot; ++i) io->ver_best[i] = ve->out_ver_best[i];
         } else if (use_gpu_topk) {
             extract_gpu_topk_to_host(T_tot, max_top_k);
+            for (int i = 0; i < T_tot; ++i) io->ver_best[i] = ve->out_ver_best[i];
         } else {
             copy_logits_to_host(T_tot);
+            for (int i = 0; i < T_tot; ++i) io->ver_best[i] = ve->out_ver_best[i];
         }
         verify_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
 
@@ -3303,7 +3351,6 @@ public:
         const int pos0 = pos_;
         history_.push_back(tok_id);
 
-        auto *io = ensure_step_io();
         auto *ve = h_ver_eng_.host();
         for (int mod = 0; mod < 4; ++mod) __atomic_store_n(&ve->ready[mod], 0u, __ATOMIC_RELAXED);
         struct EngramReleaseGuard {
@@ -3317,6 +3364,8 @@ public:
         ve->ver_pos = pos0;
         ve->ver_bar_base = bar_seq_;
         bar_seq_ += decode_bar_steps_;
+        const uint32_t v_seq = ++ver_done_seq_;
+        ve->ver_req_seq = v_seq;
         __atomic_thread_fence(__ATOMIC_RELEASE);
 
         // Launch all 3 GPU graphs immediately (0 H2D hipMemcpyAsync via coherent VerifyEngramIO!)
@@ -3334,10 +3383,8 @@ public:
 
         int32_t best_id = 0;
         if (sampling_.is_greedy_nopenalty()) {
-            hip_check(hipSetDevice(0));
-            hip_check(hipMemcpyAsync(io->ver_best, ranks_[0].ver_best_id.data(), 4, hipMemcpyDeviceToHost, ranks_[0].stream));
-            hip_check(hipStreamSynchronize(ranks_[0].stream));
-            best_id = io->ver_best[0];
+            wait_coherent_seq(&ve->ver_done_seq, v_seq, "decode_sync");
+            best_id = ve->out_ver_best[0];
         } else {
             copy_logits_to_host(1);
             best_id = sample_row(h_logits_.host());
