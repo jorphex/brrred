@@ -2111,6 +2111,42 @@ static __global__ void hy41_gemv_mxfp8_rdown_shgu_m(
         if (n >= N0) return;
         const uint4 *w16 = reinterpret_cast<const uint4 *>(Wr + size_t(n) * K);
         const uint8_t *sr = Sr + size_t(n) * nblk;
+        if constexpr (M == 1) {
+            float acc_lo = 0.0f;
+            for (int b = hl; b < nblk; b += 32) {
+                const float sc = e8m0_to_f32(sr[b]);
+                const uint4 wa = w16[2 * b], wb = w16[2 * b + 1];
+                const int xb = b << 3;
+                float s = dot_fp8_u32_f4(wa.x, x4[xb + 0])
+                        + dot_fp8_u32_f4(wa.y, x4[xb + 1])
+                        + dot_fp8_u32_f4(wa.z, x4[xb + 2])
+                        + dot_fp8_u32_f4(wa.w, x4[xb + 3])
+                        + dot_fp8_u32_f4(wb.x, x4[xb + 4])
+                        + dot_fp8_u32_f4(wb.y, x4[xb + 5])
+                        + dot_fp8_u32_f4(wb.z, x4[xb + 6])
+                        + dot_fp8_u32_f4(wb.w, x4[xb + 7]);
+                acc_lo = fmaf(sc, s, acc_lo);
+            }
+            float acc_hi = 0.0f;
+            for (int b = hl + 16; b < nblk; b += 32) {
+                const float sc = e8m0_to_f32(sr[b]);
+                const uint4 wa = w16[2 * b], wb = w16[2 * b + 1];
+                const int xb = b << 3;
+                float s = dot_fp8_u32_f4(wa.x, x4[xb + 0])
+                        + dot_fp8_u32_f4(wa.y, x4[xb + 1])
+                        + dot_fp8_u32_f4(wa.z, x4[xb + 2])
+                        + dot_fp8_u32_f4(wa.w, x4[xb + 3])
+                        + dot_fp8_u32_f4(wb.x, x4[xb + 4])
+                        + dot_fp8_u32_f4(wb.y, x4[xb + 5])
+                        + dot_fp8_u32_f4(wb.z, x4[xb + 6])
+                        + dot_fp8_u32_f4(wb.w, x4[xb + 7]);
+                acc_hi = fmaf(sc, s, acc_hi);
+            }
+            float a = acc_lo + acc_hi;
+            for (int off = 8; off; off >>= 1) a += __shfl_xor(a, off, 16);
+            if (hl == 0) Yr[n] = a;
+            return;
+        }
         float acc_lo[M], acc_hi[M];
 #pragma unroll
         for (int m = 0; m < M; ++m) { acc_lo[m] = 0.0f; acc_hi[m] = 0.0f; }
